@@ -1915,6 +1915,46 @@ fn a_transcript_that_is_not_json_is_refused() {
 }
 
 #[test]
+fn the_cli_lays_out_an_edited_transcript_again_without_the_speech_models() {
+    let root = scratch("cli-relayout");
+    let paths = ready(&root);
+    let settings = Settings {
+        speaker_count: 1,
+        subtitle_format: SubtitleFormat::Srt,
+        ..bottom_anchored()
+    };
+    pipeline::run_job(
+        &root.join("clip.mp4"),
+        &paths,
+        &settings,
+        &mac(),
+        &CancelToken::default(),
+        &mut |_| {},
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("data")).unwrap();
+    fs::write(
+        root.join("data/settings.json"),
+        serde_json::to_vec(&settings).unwrap(),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_transcribe-app"))
+        .arg("--relayout")
+        .arg(root.join("clip.transcript.json"))
+        .arg(root.join("again"))
+        .env("TRANSCRIBE_DATA_DIR", root.join("data"))
+        .env("TRANSCRIBE_RESOURCE_DIR", root.join("resources"))
+        .env("HF_HUB_CACHE", root.join("hub"))
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    assert_eq!(stderr(&output), "");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(root.join("again.srt").is_file());
+    assert!(root.join("again.transcript.json").is_file());
+}
+
+#[test]
 fn the_cli_runs_a_whole_job_and_prints_the_outcome() {
     let root = scratch("cli-success");
     ready(&root);
