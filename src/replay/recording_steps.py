@@ -54,11 +54,14 @@ from pathlib import Path
 from types import FrameType
 
 from replay import caption_absence as absence
-from replay import packet_clock
+from replay import packet_clock, video_config
 from replay import replay_cleanup_plan as cleanup_plan
 from replay import source_comment_clean as comments
+from replay import source_stack as stacked
+from replay import source_vertical as vertical
 from replay.code_dependency_inventory import capture
 from replay.core import ReplayError
+from replay.edit_completion import load_config
 from replay.recordings import record
 from replay.stages import Stage, execution_lock
 from replay.workflow import load_stages
@@ -132,6 +135,9 @@ def recording_name(recording: str) -> str:
 
 
 CAPTION_ABSENCE = "caption-absence-v1"
+SPEAKER_GATE = "speaker-gate-v1"
+REPAIR_PYTHON = Path("edits/.venv-voice-repair/bin/python")
+SPEAKER_MODEL = Path("edits/models/wavlm-base-plus-sv")
 HASH_BLOCK = 1 << 24
 ENV = "/usr/bin/env"
 STOP_GRACE_SECONDS = 15
@@ -456,6 +462,9 @@ def clocks(pipeline: Pipeline, run: Runner) -> dict[str, object]:
 
 def cleanup_bootstrap(pipeline: Pipeline, run: Runner) -> dict[str, object]:
     work, log = pipeline.work, pipeline.logs / "cleanup-bootstrap.log"
+    cropped = absence.left_out(pipeline.path_of("editRoot"), work / CAPTION_ABSENCE)
+    if cropped is not None:
+        return {"captionFree": cropped}
     request_root, bootstrap = work / "cleanup-preparation-v1", work / "cleanup-bootstrap-v1"
     request = request_root / "BOOTSTRAP-REQUEST-v1.json"
     clear_partial(request_root, request)
@@ -561,14 +570,32 @@ def clear_partial_chunks(work: Path, media: Path) -> None:
             log.rename(log.with_name(f"{log.stem}.interrupted-{time.time_ns()}.log"))
 
 
+def laid_out(pipeline: Pipeline) -> Path:
+    """The source to compose, in the stack layout the recording asks for now."""
+    edit_root, source = pipeline.path_of("editRoot"), pipeline.path_of("source")
+    stack = stacked.intent(edit_root)
+    if stack is None:
+        return source
+    storage = load_config(edit_root).storage_root
+    if storage is None:
+        raise ReplayError("A stacked recording needs its storage root")
+    return stacked.relaid(
+        stack,
+        source,
+        storage.parent / vertical.DIRECTORY / edit_root.name,
+        ffmpeg=pipeline.text("ffmpeg"),
+        ffprobe=pipeline.text("ffprobe"),
+    )
+
+
 def cleanup(pipeline: Pipeline, run: Runner) -> dict[str, object]:
     bootstrap = record(read_receipt(pipeline, "cleanup-bootstrap").get("outputs", {}))
     log, description = pipeline.logs / "cleanup.log", pipeline.description
     edit_root = pipeline.path_of("editRoot")
     if "captionFree" in bootstrap:
         if not comments.intent(edit_root):
-            # Nothing to remove: the measured source is composed unchanged.
-            return {"captionFree": bootstrap["captionFree"], "cleanSource": pipeline.text("source")}
+            # Nothing to remove: the measured source is composed unchanged, in its layout.
+            return {"captionFree": bootstrap["captionFree"], "cleanSource": str(laid_out(pipeline))}
         # The recording asks for its chat comment boxes to be filled instead.
         run(
             module(pipeline, "source_comment_clean", str(edit_root), pipeline.text("source"),
@@ -757,7 +784,7 @@ def separation(pipeline: Pipeline, run: Runner) -> dict[str, object]:
             log,
         )  # fmt: skip
     vocals = namespace / "pipeline" / "vocals.wav"
-    if not vocals.exists():
+    if not vocals.exists() and not (namespace / SPEAKER_GATE / "receipt.json").exists():
         resume = ["--resume"] if (namespace / "pipeline").exists() else []
         command = module(pipeline, "separation_window_pipeline", str(plan), *resume, provider=True)
         run([*provider_environment(namespace), *command], log)
@@ -768,7 +795,39 @@ def separation(pipeline: Pipeline, run: Runner) -> dict[str, object]:
         remove(target)
         for target in (namespace / "pipeline" / "chunks", namespace / "model-input.wav")
     )
-    return {"plan": pin(plan), "vocals": pin(vocals), "retiredSeparationBytes": retired}
+    gate = speaker_gate(pipeline, run, vocals)
+    return {"plan": pin(plan), "vocals": pin(separated_voice(work)), **gate,
+            "retiredSeparationBytes": retired}  # fmt: skip
+
+
+def separated_voice(work: Path) -> Path:
+    """The voice stem: the speaker gate's copy when the recording has one, else the separated."""
+    gated = work / "separation-v1" / SPEAKER_GATE / "vocals.wav"
+    return gated if gated.exists() else work / "separation-v1" / "pipeline" / "vocals.wav"
+
+
+def speaker_gate(pipeline: Pipeline, run: Runner, vocals: Path) -> dict[str, object]:
+    """``cut.speakerOnly``: the stem with only the recording's own speaker, before anything reads
+    it. Otherwise nothing. The raw stem stays until ``retire_intermediates``, so that the gate can
+    run again without separating again."""
+    cut = record(video_config.value(pipeline.path_of("editRoot"), "cut", {}))
+    if cut.get("speakerOnly") is not True:
+        return {}
+    directory = pipeline.work / "separation-v1" / SPEAKER_GATE
+    receipt = directory / "receipt.json"
+    if not receipt.exists():
+        captions = record(json.loads((pipeline.path.parent / "captions.json").read_text("utf-8")))
+        onset = record(captions["voiceOnset"])
+        checkout = Path.cwd().resolve()
+        run(
+            [*provider_environment(pipeline.work / "separation-v1"), str(checkout / REPAIR_PYTHON),
+             "-B", "-m", "replay.voice_speaker_gate", str(vocals), str(directory),
+             "--speaker", str(checkout / SPEAKER_MODEL), "--vad-binary", str(onset["binary"]),
+             "--vad-binary-sha256", str(onset["binarySha256"]), "--vad-model", str(onset["model"]),
+             "--vad-model-sha256", str(onset["modelSha256"]), "--ffmpeg", pipeline.text("ffmpeg")],
+            pipeline.logs / "separation.log",
+        )  # fmt: skip
+    return {"speakerGate": pin(receipt)}
 
 
 def asr(pipeline: Pipeline, run: Runner) -> dict[str, object]:
@@ -873,7 +932,7 @@ def recognized(pipeline: Pipeline, run: Runner, config: Path, prepared: Path, lo
         return
     prepared.mkdir(mode=0o700, parents=True, exist_ok=True)
     settings = record(json.loads(config.read_text(encoding="utf-8")))
-    vocals = pipeline.work / "separation-v1" / "pipeline" / "vocals.wav"
+    vocals = separated_voice(pipeline.work)
     ffmpeg = str(record(settings["ffmpeg"])["path"])
     run(module(pipeline, "asr_context_streams", "mono", str(vocals), ffmpeg,
                str(prepared / "mono.wav"), str(prepared / "mono-receipt.json")), log)  # fmt: skip
@@ -893,9 +952,11 @@ def retire_intermediates(pipeline: Pipeline, _run: Runner) -> dict[str, object]:
     """Delete intermediates whose consumers passed; the receipts of those consumers are inputs."""
     cleaned = record(read_receipt(pipeline, "cleanup").get("outputs"))
     namespace = pipeline.work / "separation-v1"
+    gated = (namespace / SPEAKER_GATE / "receipt.json").exists()
     targets = (
         namespace / "pipeline" / "chunks",
         namespace / "model-input.wav",
+        *((namespace / "pipeline" / "vocals.wav",) if gated else ()),
         *((Path(str(cleaned["chunkMedia"])),) if "chunkMedia" in cleaned else ()),
     )
     removed = [

@@ -491,8 +491,22 @@ is refused). Example (a YouTube recording):
 ```
 
 - `orientation`: `"source"` keeps the frame; `{"aspect": [9, 16], "follow": "character"}` crops
-  around the character (`source-vertical`).
+  around the character (`source-vertical`). A `stack` recomposes the source for the 1080x1920
+  canvas (`source_stack`): each panel, top to bottom, is a `crop` (x, y, width, height in even source
+  pixels) scaled to the canvas's width and its own `height`, the heights adding up to 1920, with
+  nothing added around a panel. To centre a character near the frame's edge, crop as far on each
+  side of it as the frame allows; the panel then enlarges it (a blurred fill beside a narrower panel
+  was rejected, 2026-11-08). `leftOut` names the boxes the panels must not show, the source's
+  burned-in captions. No caption
+  survey runs then: what it could find is text the picture keeps, such as a game's dialogue. The gate
+  checks the boxes again (`caption_absence.left_out`). To change the panels later, edit the file and
+  run `recording_queue redo QUEUE ID --from cleanup-bootstrap`: only the picture is made again, and
+  audio, recognition, cuts and captions are kept (`source_stack.relaid`).
 - `speakers`: one speaker (several use the multi-speaker flow); `name` and `icon` feed the nameplate.
+- `captions.fill`: the caption face in that one colour (`#RRGGBB`) instead of style 20's gradient,
+  keeping its white and black edges and its shadow. Only the caption plan reads it, so the viewers
+  and `caption-burn` draw it; `redo --from caption-plan` applies a new colour until the run's
+  intermediates are retired.
 - `captions.palette`: the gradient colours (`caption_palette`). `captions.layout`: the delivery
   frame, every line starting at `originX` (`align: left`) or centred, each caption run anchored as
   low as it fits in `[regionTop, regionBottom]` without crossing `regionRight`, person track
@@ -504,11 +518,17 @@ is refused). Example (a YouTube recording):
   to it (`delivery-audio-v1/`); cuts and onsets still come from the voice. `audio.loudness`
   replaces `voiceLoudness`, whose gain is measured on the voice. The gate's `bgm_removal` passes a
   kept mix only when compose and finish record the intent, named in `declaredIntents`.
+- `cut.speakerOnly`: for a recording with other voices, such as a game's vocal songs, the separated
+  voice keeps only the recording's own speaker before anything reads it
+  (`voice_speaker_gate`: Silero VAD, then WavLM x-vectors against the dominant voice; zeros in place of
+  stretches of another voice lasting 5 s and of faint unvoiced sound). The quiet cuts then remove
+  those stretches and recognition has nothing to transcribe there. Its receipt lists every gated
+  span: check them, since the speaker's own comments over a song go too.
 - `cut.nonSpeech` and `cleanup.sourceCaptions` accept only `true` (the pipeline always does both);
   `cleanup.commentBoxes` removes chat comment boxes (`source_comment_clean`).
 - `clips: false` makes the clips step record a skip instead of computing clip points.
 - `channelLabel` sets the viewers' label of the original's YouTube channel at upload.
-- `asrGlossary` replaces the defaults' glossary for this recording.
+- `asrGlossary` replaces the defaults' glossary for this recording. Its words also stay whole across caption page and line breaks ([caption revisions](caption-plan.md#caption-revisions)).
 
 Copy into `captions.json`/`pipeline.json` happens at prepare (write-once): change the file before
 the first launch, or move the written settings aside before their steps run.

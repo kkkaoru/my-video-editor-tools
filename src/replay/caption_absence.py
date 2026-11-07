@@ -1,5 +1,10 @@
 """Measured absence of burned-in source captions, for a source whose cleanup profile finds none.
 
+A recording whose stacked layout leaves its captions out of the picture (``video_config.stack``)
+needs no survey: what a survey could find there is the text the picture keeps, such as a game's
+dialogue, which is not to be removed. Its summary records that layout, which ``verify`` compares
+with the recording's configuration again.
+
 The cleanup bootstrap refuses a blanket mask when its profile OCR sees no variable Japanese
 subtitle band. That sparse profile alone is not proof. Here the same profile OCR and the same
 verifier (``replay_cleanup_plan.verify_profile``) run on a copy of the bootstrap request that
@@ -17,6 +22,7 @@ from pathlib import Path
 
 from replay import replay_cleanup_plan as plan
 from replay import subtitle_cleanup_workflow as cleanup
+from replay import video_config
 from replay.core import ReplayError
 from replay.edit_completion import NO_CAPTION_BAND
 from replay.recordings import record
@@ -27,6 +33,7 @@ SURVEY_SAMPLES = 240
 NO_BANDS = "No variable Japanese subtitle bands"
 # The reason the delivery gate accepts for an uncaptioned source.
 REASON = NO_CAPTION_BAND
+CROPPED = "source-captions-left-out-by-the-layout"
 
 
 def pin(path: Path) -> dict[str, str]:
@@ -89,12 +96,43 @@ def summary(
     }
 
 
+def left_out(edit_root: Path, root: Path) -> dict[str, str] | None:
+    """The pinned summary of a layout that leaves the source's captions out; None without one."""
+    present, orientation = video_config.setting(edit_root, "orientation")
+    if not present or orientation in ("source", video_config.REFRAME):
+        return None
+    if not video_config.stack(orientation)[1]:
+        return None
+    summary_path = root / "summary.json"
+    if not summary_path.exists():
+        root.mkdir(mode=0o700, exist_ok=True)
+        document = {"version": 1, "reason": CROPPED, "editRoot": str(edit_root),
+                    "orientation": orientation}  # fmt: skip
+        summary_path.write_text(json.dumps(document, indent=1) + "\n", encoding="utf-8")
+    return pin(summary_path)
+
+
+def layout_failure(recorded: Mapping[str, object]) -> str | None:
+    """Why a recorded layout no longer leaves the captions out, or ``None``."""
+    try:
+        loaded = video_config.load(Path(str(recorded.get("editRoot"))))
+        current = record(loaded).get("orientation")
+        left = video_config.stack(current)[1]
+    except (OSError, ValueError, ReplayError) as error:
+        return f"the layout does not leave the captions out ({error})"
+    if current != recorded.get("orientation") or not left:
+        return "the layout that leaves the captions out changed"
+    return None
+
+
 def verify(pinned: Mapping[str, object]) -> str | None:
     """Why a pinned absence summary no longer holds, or ``None`` when the full check passes."""
     path = Path(str(pinned.get("path")))
     if not path.is_file() or pin(path) != pinned:
         return "the caption absence summary is missing or changed"
     recorded = record(json.loads(path.read_text(encoding="utf-8")))
+    if recorded.get("reason") == CROPPED:
+        return layout_failure(recorded)
     request = Path(str(record(recorded.get("request")).get("path")))
     try:
         measured = summary(request, Path(str(recorded.get("survey"))), verified=band_free)

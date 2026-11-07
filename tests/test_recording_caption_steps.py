@@ -1408,9 +1408,24 @@ def test_a_voice_the_judge_finds_recoloured_is_de_essed_less_deeply(tmp_path: Pa
     assert outputs["judge"] == steps.pin(tmp_path / "replay-123/voice-repair-v1/judge-4db.json")
 
 
-def test_a_voice_failing_the_judge_at_every_depth_is_refused(tmp_path: Path) -> None:
-    with pytest.raises(ReplayError, match="every depth"):
-        deesser_judged(tmp_path, Recolouring(tmp_path, failures=3))
+def test_a_voice_failing_the_judge_at_every_depth_stays_as_it_was(tmp_path: Path) -> None:
+    deesser_judged(tmp_path, Recolouring(tmp_path, failures=3))
+    outputs = json.loads((tmp_path / "steps/voice-repair.json").read_text("utf-8"))["outputs"]
+    assert outputs["voice"] == steps.pin(tmp_path / "replay-123/separation-v1/pipeline/vocals.wav")
+    assert outputs["deesserRefused"] is True
+    assert "judge" not in outputs
+
+
+def test_a_repaired_voice_the_judge_refuses_without_de_essing_stops_the_step(
+    tmp_path: Path,
+) -> None:
+    path = repairing(tmp_path)
+    settings = json.loads((tmp_path / "captions.json").read_text(encoding="utf-8"))
+    (tmp_path / "captions.json").write_text(
+        json.dumps({**settings, "voiceDeesser": True, "voiceJudge": True}), "utf-8"
+    )
+    with pytest.raises(ReplayError, match="repaired voice fails the voice judge"):
+        run_through(path, Recolouring(tmp_path, failures=4), "voice-repair")
 
 
 def test_a_judge_that_crashes_without_a_report_is_not_a_failing_voice(tmp_path: Path) -> None:

@@ -99,6 +99,65 @@ def test_a_survey_with_a_band_is_refused(tmp_path: Path, monkeypatch: pytest.Mon
         absence.summary(request, tmp_path / "survey")
 
 
+def stacked_config(root: Path, left_out: list[list[int]]) -> Path:
+    root.mkdir(exist_ok=True)
+    path = root / "video-config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "orientation": {
+                    "stack": [
+                        {"crop": [0, 8, 4, 4], "height": 960},
+                        {"crop": [0, 8, 4, 4], "height": 960},
+                    ],
+                    "leftOut": left_out,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_only_a_layout_that_leaves_captions_out_needs_no_survey(tmp_path: Path) -> None:
+    root = tmp_path / "edit"
+    root.mkdir()
+    assert absence.left_out(root, tmp_path / "absence") is None
+    (root / "video-config.json").write_text(
+        '{"version": 1, "orientation": "source"}', encoding="utf-8"
+    )
+    assert absence.left_out(root, tmp_path / "absence") is None
+    stacked_config(root, [])
+    assert absence.left_out(root, tmp_path / "absence") is None
+    assert (tmp_path / "absence").exists() is False
+
+
+def test_a_layout_that_leaves_captions_out_is_summarised_and_verified_again(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "edit"
+    config = stacked_config(root, [[0, 0, 4, 8]])
+    pinned = absence.left_out(root, tmp_path / "absence")
+    assert pinned is not None
+    assert absence.left_out(root, tmp_path / "absence") == pinned
+    summary = json.loads(Path(pinned["path"]).read_text(encoding="utf-8"))
+    assert summary["reason"] == "source-captions-left-out-by-the-layout"
+    assert absence.verify(pinned) is None
+    # Another setting may change; the layout may not.
+    data = json.loads(config.read_text(encoding="utf-8"))
+    config.write_text(json.dumps({**data, "clips": False}), encoding="utf-8")
+    assert absence.verify(pinned) is None
+    stacked_config(root, [[0, 0, 4, 6]])
+    assert absence.verify(pinned) == "the layout that leaves the captions out changed"
+    stacked_config(root, [])
+    assert absence.verify(pinned) == "the layout that leaves the captions out changed"
+    config.write_text("not json", encoding="utf-8")
+    failure = absence.verify(pinned)
+    assert failure is not None
+    assert failure.startswith("the layout does not leave the captions out (")
+
+
 def test_a_pinned_summary_is_verified_again(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

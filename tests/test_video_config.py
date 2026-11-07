@@ -86,6 +86,27 @@ def test_the_config_reaches_captions_json_and_keeps_the_voice_by_default(tmp_pat
     )
 
 
+def test_a_stack_gives_its_panels_and_what_it_leaves_out() -> None:
+    assert video_config.stack({
+        "stack": [{"crop": [0, 8, 4, 4], "height": 1000}, {"crop": [4, 8, 2, 4], "height": 920}],
+        "leftOut": [[0, 0, 6, 8]],
+    }) == ([((0, 8, 4, 4), 1000), ((4, 8, 2, 4), 920)], [(0, 0, 6, 8)])  # fmt: skip
+
+
+def test_a_stack_panel_holds_a_crop_and_a_height_only() -> None:
+    with pytest.raises(ReplayError, match="each a crop and a height"):
+        video_config.stack({
+            "stack": [{"crop": [0, 8, 4, 4], "height": 960},
+                      {"crop": [4, 8, 2, 4], "height": 960, "width": 812}],
+        })  # fmt: skip
+
+
+def test_a_caption_fill_stays_out_of_captions_json(tmp_path: Path) -> None:
+    root = write(tmp_path / "edit", {"version": 1, "captions": {"fill": "#C0C4E1"}})
+    assert video_config.value(root, "fill", None) == "#C0C4E1"
+    assert "plainFill" not in caption_layout.captions_settings({"version": 1}, root)
+
+
 def test_a_setting_held_by_both_the_config_and_its_side_file_is_refused(tmp_path: Path) -> None:
     root = write(tmp_path / "edit", {"version": 1, "orientation": "source"})
     (root / "reframe.json").write_text("{}", encoding="utf-8")
@@ -99,6 +120,64 @@ def test_a_setting_held_by_both_the_config_and_its_side_file_is_refused(tmp_path
         ([], "object with version 1"),
         ({"version": 1, "colour": 1}, "unknown keys colour"),
         ({"version": 1, "orientation": "portrait"}, "orientation is"),
+        ({"version": 1, "orientation": {"stack": "panels"}}, "orientation is"),
+        ({"version": 1, "orientation": {"stack": [], "other": 1}}, "orientation is"),
+        (
+            {"version": 1, "orientation": {"stack": [{"crop": [0, 0, 2, 2], "height": 1920}]}},
+            "at least two panels",
+        ),
+        (
+            {
+                "version": 1,
+                "orientation": {
+                    "stack": [
+                        {"crop": [0, 0, 2, 2], "height": 960},
+                        {"crop": [0, 0, 2, 2], "height": 950},
+                    ]
+                },
+            },
+            "add up to 1920",
+        ),
+        (
+            {
+                "version": 1,
+                "orientation": {
+                    "stack": [
+                        {"crop": [1, 0, 2, 2], "height": 960},
+                        {"crop": [0, 0, 2, 2], "height": 960},
+                    ]
+                },
+            },
+            "even source pixels",
+        ),
+        (
+            {
+                "version": 1,
+                "orientation": {
+                    "stack": [
+                        {"crop": [0, 0, 2, 2], "height": 960},
+                        {"crop": [0, 0, 2, 2], "height": 960},
+                    ],
+                    "leftOut": "top",
+                },
+            },
+            "leftOut is a list",
+        ),
+        (
+            {
+                "version": 1,
+                "orientation": {
+                    "stack": [
+                        {"crop": [0, 0, 4, 4], "height": 960},
+                        {"crop": [0, 8, 4, 4], "height": 960},
+                    ],
+                    "leftOut": [[0, 2, 4, 2]],
+                },
+            },
+            "shows what leftOut",
+        ),
+        ({"version": 1, "captions": {"fill": "white"}}, "captions.fill"),
+        ({"version": 1, "cut": {"speakerOnly": "yes"}}, "cut.speakerOnly must be true or false"),
         ({"version": 1, "speakers": {"count": 3}}, "multi-speaker"),
         ({"version": 1, "speakers": {"icon": "/i"}}, "icon needs the speaker's name"),
         ({"version": 1, "speakers": {"bad": 1}}, "speakers takes only"),

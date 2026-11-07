@@ -37,6 +37,7 @@ Each title's rules are the ones `MotionCaptionTitle.validate()` checks:
 - Titles never overlap. Touching (`end == next start`) is allowed.
 - `x` and `y` follow Motion's convention: the first line's baseline centre (its start when left-aligned), with the origin at the canvas centre and y pointing up. Lines advance by the font's ascent plus descent.
 - A title's own `style` replaces the plan's `style`. The builder sets it when that title's part had a different style.
+- A recording's `captions.fill` (`video-config.json`) makes the face a single colour: both gradient colours are the fill, and the edges and shadow stay.
 
 ## Nameplate
 

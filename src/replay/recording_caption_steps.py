@@ -131,14 +131,16 @@ VOICE_LOUDNESS_KEYS = frozenset({"targetLufs", "truePeakDbtp"})
 # (``replay.caption_voice_onset``).
 # No setting delivers ML resynthesis (Sidon, deleted): on 2026-10-31 the user heard the spans it
 # replaced as unnaturally processed (``replay.voice_judge``'s timbre shift now fails them).
+# shortcut: plainFill is unread and only in youtube-n9aJ72etN0Q's file, drop it with that recording
 OPTIONAL = frozenset(
     {"palette", "nativeRender", "voiceLoudness", "layout", "deliveryAudio", "voiceRepair",
-     "voiceDeesser", "voiceJudge", "voiceOnset"}
+     "voiceDeesser", "voiceJudge", "voiceOnset", "plainFill"}
 )  # fmt: skip
 # Settings the pipeline defaults may carry for every new recording (the intents are per recording).
 UNCAPTIONED_PARTS = "uncaptioned-parts.json"  # compose's empty part list
-DEFAULT_OPTIONAL = OPTIONAL - {"palette", "layout", "deliveryAudio"}
+DEFAULT_OPTIONAL = OPTIONAL - {"palette", "layout", "deliveryAudio", "plainFill"}
 DELIVERY_AUDIO = "delivery-audio-v1"
+BGM_MARK = ".bgm.json"
 MAXIMUM_RATE_CHANGE = "0.5"  # caption_native_continuation's, for the voice's tempo audio
 SECTIONS = (
     ("placement", PLACEMENT_KEYS),
@@ -155,8 +157,8 @@ ALIGNER_PYTHON = Path("edits/.venv-ctc-alignment/bin/python")
 ALIGNER_MODEL = Path("edits/models/japanese-wav2vec2-large-rs35kh-2162c9ed")
 # The voice repair's environment (``--extra voice-repair``: Polars, scipy, WavLM on the CPU)
 # and its speaker model; the repair itself is computation only.
-REPAIR_PYTHON = Path("edits/.venv-voice-repair/bin/python")
-SPEAKER_MODEL = Path("edits/models/wavlm-base-plus-sv")
+REPAIR_PYTHON = front.REPAIR_PYTHON
+SPEAKER_MODEL = front.SPEAKER_MODEL
 VOICE_REPAIR = "voice-repair-v1"
 VOICE_DEESSER = "voice-deesser-v1"
 DEESSER_DEPTHS_DB = (8.0, 4.0, 2.0)  # the first is voice_deesser.MAX_REDUCTION_DB
@@ -590,7 +592,7 @@ def placement_region(
 
 
 def separated_voice(pipeline: Pipeline) -> Path:
-    return pipeline.work / "separation-v1" / "pipeline" / "vocals.wav"
+    return front.separated_voice(pipeline.work)
 
 
 def aligner_environment(scratch: Path) -> list[str]:
@@ -650,7 +652,11 @@ def voice_repair(pipeline: Pipeline, run: Runner) -> dict[str, object]:
         report = judged(pipeline, run, deessed, f"judge{suffix}.json")
         if report is not None:
             return {"voice": pin(deessed), **outputs, "judge": pin(report)}
-    raise ReplayError("The de-essed voice fails the voice judge at every depth")
+    # No depth keeps the voice's colour (n9aJ72etN0Q, 2026-11-08: one of 24 windows, 1.06 dB at
+    # 2 dB): harsh sibilants are the lesser fault, and an optional correction stops no recording.
+    if voice != separated and judged(pipeline, run, voice, "judge-undeessed.json") is None:
+        raise ReplayError("The repaired voice fails the voice judge")
+    return {"voice": pin(voice), **outputs, "deesserRefused": True}
 
 
 def judged(pipeline: Pipeline, run: Runner, voice: Path, name: str) -> Path | None:

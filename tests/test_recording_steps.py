@@ -8,10 +8,12 @@ import threading
 import time
 from collections.abc import Sequence
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from replay import recording_steps as steps
+from replay import source_stack
 from replay.code_dependency_inventory import capture
 from replay.core import ReplayError
 from replay.recordings import record
@@ -690,6 +692,174 @@ def test_separation_retires_its_windows_once_the_vocals_exist(
     assert outputs["vocals"]["path"].endswith("vocals.wav")
 
 
+class GateProducers(Producers):
+    """The speaker gate writes its copy and receipt."""
+
+    def __call__(self, command: Sequence[str], log: Path) -> None:
+        self.commands.append(list(command))
+        directory = Path(command[command.index("replay.voice_speaker_gate") + 2])
+        directory.mkdir(parents=True)
+        (directory / "vocals.wav").write_bytes(b"gated")
+        (directory / "receipt.json").write_text("{}", encoding="utf-8")
+
+
+def gate_recording(tmp_path: Path) -> tuple[Path, Path]:
+    path = configure(tmp_path)
+    clocked(path, tmp_path)
+    (tmp_path / "edit").mkdir()
+    (tmp_path / "edit/video-config.json").write_text(
+        '{"version": 1, "cut": {"speakerOnly": true}}', encoding="utf-8"
+    )
+    (tmp_path / "captions.json").write_text(
+        json.dumps({"voiceOnset": {"binary": "/vad", "binarySha256": "b" * 64, "model": "/silero",
+                                   "modelSha256": "c" * 64}}),
+        encoding="utf-8",
+    )  # fmt: skip
+    namespace = tmp_path / "replay-123/separation-v1"
+    (namespace / "pipeline").mkdir(parents=True)
+    (namespace / "PIPELINE-PLAN-v1.json").write_text("{}", encoding="utf-8")
+    (namespace / "pipeline/vocals.wav").write_bytes(b"vocals")
+    return path, namespace
+
+
+def test_only_the_speaker_s_voice_stays_when_the_recording_asks(tmp_path: Path) -> None:
+    path, namespace = gate_recording(tmp_path)
+    producers = GateProducers(tmp_path)
+    receipt = steps.execute("separation", path, run=producers)
+    command = producers.commands[0]
+    assert command[command.index("replay.voice_speaker_gate") + 1 :] == [
+        str(namespace / "pipeline/vocals.wav"), str(namespace / "speaker-gate-v1"),
+        "--speaker", str(Path.cwd().resolve() / "edits/models/wavlm-base-plus-sv"),
+        "--vad-binary", "/vad", "--vad-binary-sha256", "b" * 64,
+        "--vad-model", "/silero", "--vad-model-sha256", "c" * 64, "--ffmpeg", "/ffmpeg",
+    ]  # fmt: skip
+    outputs = json.loads(receipt.read_text("utf-8"))["outputs"]
+    assert outputs["vocals"]["path"] == str(namespace / "speaker-gate-v1/vocals.wav")
+    assert outputs["speakerGate"]["path"] == str(namespace / "speaker-gate-v1/receipt.json")
+    assert (namespace / "pipeline/vocals.wav").exists() is True
+    assert (
+        steps.separated_voice(tmp_path / "replay-123") == namespace / "speaker-gate-v1/vocals.wav"
+    )
+
+
+def test_a_finished_gate_is_not_redone_and_nothing_is_separated_again(tmp_path: Path) -> None:
+    path, namespace = gate_recording(tmp_path)
+    (namespace / "pipeline/vocals.wav").unlink()
+    (namespace / "speaker-gate-v1").mkdir()
+    (namespace / "speaker-gate-v1/vocals.wav").write_bytes(b"gated")
+    (namespace / "speaker-gate-v1/receipt.json").write_text("{}", encoding="utf-8")
+    producers = Producers(tmp_path)
+    receipt = steps.execute("separation", path, run=producers)
+    assert producers.commands == []
+    outputs = json.loads(receipt.read_text("utf-8"))["outputs"]
+    assert outputs["vocals"]["path"] == str(namespace / "speaker-gate-v1/vocals.wav")
+
+
+def test_a_layout_that_leaves_the_captions_out_runs_no_survey(tmp_path: Path) -> None:
+    path = configure(tmp_path)
+    clocked(path, tmp_path)
+    (tmp_path / "edit").mkdir()
+    (tmp_path / "edit/video-config.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "orientation": {
+                    "stack": [
+                        {"crop": [0, 8, 4, 4], "height": 960},
+                        {"crop": [0, 8, 4, 4], "height": 960},
+                    ],
+                    "leftOut": [[0, 0, 4, 8]],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    producers = Producers(tmp_path)
+    receipt = steps.execute("cleanup-bootstrap", path, run=producers)
+    assert producers.commands == []
+    outputs = json.loads(receipt.read_text("utf-8"))["outputs"]
+    assert outputs["captionFree"]["path"].endswith("caption-absence-v1/summary.json")
+
+
+def test_a_stacked_cleanup_composes_the_layout_asked_for_now(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = configure(tmp_path)
+    edit_root = tmp_path / "edit"
+    edit_root.mkdir()
+    (edit_root / "video-config.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "orientation": {
+                    "stack": [
+                        {"crop": [0, 8, 4, 4], "height": 960},
+                        {"crop": [2, 8, 2, 4], "height": 960},
+                    ],
+                    "leftOut": [[0, 0, 4, 8]],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "steps/cleanup-bootstrap.json").write_text(
+        json.dumps({"outputs": {"captionFree": {"path": "/summary.json"}}}), encoding="utf-8"
+    )
+    calls = []
+
+    def relaid(stack: object, source: Path, directory: Path, *, ffmpeg: str, ffprobe: str) -> Path:
+        calls.append((stack, source, directory, ffmpeg, ffprobe))
+        return Path("/laid/source.mp4")
+
+    monkeypatch.setattr(source_stack, "relaid", relaid)
+    monkeypatch.setattr(
+        steps,
+        "load_config",
+        lambda _root: SimpleNamespace(storage_root=Path("/ssd/edited-deliveries/edit")),
+    )
+    pipeline = steps.load(path)
+    outputs = steps.cleanup(pipeline, Producers(tmp_path))
+    assert outputs == {"captionFree": {"path": "/summary.json"}, "cleanSource": "/laid/source.mp4"}
+    assert calls == [
+        (
+            source_stack.Stack(
+                panels=(((0, 8, 4, 4), 960), ((2, 8, 2, 4), 960)),
+                left_out=((0, 0, 4, 8),),
+            ),
+            tmp_path / "source.mp4",
+            Path("/ssd/edited-deliveries/source-vertical/edit"),
+            "/ffmpeg",
+            "/ffprobe",
+        )
+    ]
+
+
+def test_a_stacked_recording_without_storage_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = configure(tmp_path)
+    edit_root = tmp_path / "edit"
+    edit_root.mkdir()
+    (edit_root / "video-config.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "orientation": {
+                    "stack": [
+                        {"crop": [0, 8, 4, 4], "height": 960},
+                        {"crop": [0, 8, 4, 4], "height": 960},
+                    ],
+                    "leftOut": [[0, 0, 4, 8]],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(steps, "load_config", lambda _root: SimpleNamespace(storage_root=None))
+    with pytest.raises(ReplayError, match="needs its storage root"):
+        steps.laid_out(steps.load(path))
+
+
 def test_an_interrupted_separation_resumes(tmp_path: Path) -> None:
     path = configure(tmp_path)
     clocked(path, tmp_path)
@@ -1051,6 +1221,26 @@ def test_a_caption_free_cleanup_retires_only_separation_intermediates(tmp_path: 
         ],
         "bytes": 3,
     }
+
+
+def test_the_raw_stem_retires_once_the_speaker_gate_replaced_it(tmp_path: Path) -> None:
+    path = configure(tmp_path)
+    namespace = tmp_path / "replay-123/separation-v1"
+    (namespace / "pipeline").mkdir(parents=True)
+    (namespace / "speaker-gate-v1").mkdir()
+    (namespace / "pipeline/vocals.wav").write_bytes(b"raw")
+    (namespace / "speaker-gate-v1/vocals.wav").write_bytes(b"gated")
+    (namespace / "speaker-gate-v1/receipt.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "steps/asr.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "steps/cleanup.json").write_text(
+        json.dumps({"outputs": {"captionFree": {}, "cleanSource": "/s.mp4"}}), encoding="utf-8"
+    )
+    receipt = steps.execute("retire-intermediates", path, run=Producers(tmp_path))
+    assert json.loads(receipt.read_text("utf-8"))["outputs"] == {
+        "removed": [{"path": str(namespace / "pipeline/vocals.wav"), "bytes": 3}],
+        "bytes": 3,
+    }
+    assert (namespace / "speaker-gate-v1/vocals.wav").read_bytes() == b"gated"
 
 
 def test_intermediates_retire_only_after_their_consumers_passed(tmp_path: Path) -> None:

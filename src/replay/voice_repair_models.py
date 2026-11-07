@@ -22,6 +22,7 @@ from replay.core import ReplayError
 
 Samples = npt.NDArray[np.float32]
 Similarity = Callable[[Samples, Samples, int], float]
+Embedding = Callable[[Samples, int], npt.NDArray[np.float64]]
 Resample = Callable[[Samples, int, int], npt.ArrayLike]
 
 # The digests of the speaker model's local files (revision feb593a6, fetched 2026-10-20).
@@ -56,8 +57,8 @@ def resampled(resample: Resample, samples: Samples, source: int, target: int) ->
     return np.asarray(resample(samples, target // common, source // common), np.float32)
 
 
-def load_similarity(directory: Path) -> Similarity:
-    """Cosine similarity of two clips' WavLM x-vectors (1 is the same voice)."""
+def load_embedding(directory: Path) -> Embedding:
+    """A clip's WavLM x-vector."""
     verified_speaker(directory)
     torch = importlib.import_module("torch")
     transformers = importlib.import_module("transformers")
@@ -70,6 +71,13 @@ def load_similarity(directory: Path) -> Similarity:
         with torch.inference_mode():
             vector = model(torch.from_numpy(audio)[None].to(DEVICE)).embeddings[0]
             return np.asarray(vector.float().cpu().numpy(), np.float64)
+
+    return embedding
+
+
+def load_similarity(directory: Path) -> Similarity:
+    """Cosine similarity of two clips' WavLM x-vectors (1 is the same voice)."""
+    embedding = load_embedding(directory)
 
     def similarity(first: Samples, second: Samples, rate: int) -> float:
         a, b = embedding(first, rate), embedding(second, rate)

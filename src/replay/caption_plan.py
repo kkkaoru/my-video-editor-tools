@@ -33,7 +33,7 @@ from pathlib import Path
 
 import regex
 
-from replay import caption_layout, caption_render_native, caption_safe_zone
+from replay import caption_layout, caption_render_native, caption_safe_zone, video_config
 from replay.core import ReplayError
 from replay.recordings import record
 
@@ -112,6 +112,17 @@ def style(value: object) -> dict[str, object]:
         if not isinstance(data[key], str) or not data[key]:
             raise ReplayError(f"Caption style {key} must be a string")
     return data
+
+
+def dressed(value: object, fill: object) -> dict[str, object]:
+    """A validated style; with a recording's ``fill`` (``video-config.json`` captions.fill) its
+    face is that one colour instead of the gradient. Its edges and shadow stay."""
+    data = style(value)
+    if fill is None:
+        return data
+    if not isinstance(fill, str) or COLOUR.fullmatch(fill) is None:
+        raise ReplayError("A caption fill must be a #RRGGBB colour")
+    return {**data, "gradientTop": fill, "gradientBottom": fill}
 
 
 def title(value: object) -> dict[str, object]:
@@ -424,7 +435,8 @@ def build(
         Path(str(native["binary"])), str(native["binarySha256"])
     )
     parts = recorded_parts(work, root)
-    width, height, rate, frames = probed(movie, str(read_json(root / "pipeline.json")["ffprobe"]))
+    pipeline = read_json(root / "pipeline.json")
+    width, height, rate, frames = probed(movie, str(pipeline["ffprobe"]))
     if composed_frames(root) != frames:
         raise ReplayError(f"{movie} is not the compose plan's length")
     end = 0
@@ -436,12 +448,14 @@ def build(
     if end > frames:
         raise ReplayError("The caption parts run past the delivery")
     documents = inspected(parts, binary, run or caption_render_native.run_checked)
-    common = style(documents[0]["style"])
+    edit_root = pipeline.get("editRoot")
+    fill = None if edit_root is None else video_config.value(Path(str(edit_root)), "fill", None)
+    common = dressed(documents[0]["style"], fill)
     titles: list[dict[str, object]] = []
     for part, document in zip(parts, documents, strict=True):
         if (document["width"], document["height"], document["rate"]) != (width, height, rate):
             raise ReplayError(f"{part['name']} is not on the delivery's canvas and rate")
-        own = style(document["style"])
+        own = dressed(document["style"], fill)
         offset = int(str(part["offsetFrame"]))
         for item in rows(document["titles"], "titles"):
             shown = title(item)
@@ -454,6 +468,7 @@ def build(
                 "endFrame": int(str(shown["endFrame"])) + offset,
                 "graphemeFrames": onsets,
                 **({"style": own} if own != common and "style" not in shown else {}),
+                **({"style": dressed(shown["style"], fill)} if "style" in shown else {}),
             })  # fmt: skip
     plate, icon = (None, None)
     layout = captions.get("layout")

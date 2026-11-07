@@ -164,6 +164,26 @@ def test_build_puts_every_title_on_the_delivery_clock(
     }  # fmt: skip
 
 
+def test_a_recording_s_fill_gives_one_colour_and_keeps_the_edges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work, movie = recording(tmp_path)
+    edit_root = tmp_path / "edit"
+    put(edit_root / "video-config.json", {"version": 1, "captions": {"fill": "#C0C4E1"}})
+    put(work.parent / "pipeline.json", {"ffprobe": "probe", "editRoot": str(edit_root)})
+    ffprobe(monkeypatch, VIDEO)
+    plan, _icon = caption_plan.build(work, movie, run=inspect)
+    plain = {"gradientTop": "#C0C4E1", "gradientBottom": "#C0C4E1"}
+    assert plan["style"] == {**STYLE, **plain}
+    assert plan["titles"][1]["style"] == {**STYLE, "fontSize": 90.0, **plain}  # type: ignore[index]
+
+
+def test_a_title_s_own_style_takes_the_fill_too() -> None:
+    assert caption_plan.dressed(STYLE, None) == STYLE
+    with pytest.raises(ReplayError, match="fill must be"):
+        caption_plan.dressed(STYLE, "white")
+
+
 def test_build_without_composed_alpha_is_not_burned(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

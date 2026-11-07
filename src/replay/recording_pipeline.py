@@ -74,6 +74,7 @@ from replay import recording_steps as steps
 from replay import recording_viewer_steps as viewer
 from replay import source_decodable as decodable
 from replay import source_lead_in as lead_in
+from replay import source_stack as stacked
 from replay import source_vertical as vertical
 from replay.core import ReplayError
 from replay.delivery_output_names import STAMP_FORMAT, delivery_stem
@@ -373,8 +374,9 @@ def zero_origin_source(defaults: dict[str, object], edit_root: Path) -> Path:
     (``source-decodable``); it only feeds the pipeline, since a YouTube config binds its original
     beside its publication record. A source smaller than the delivery canvas is processed at its
     own size: composition scales it up last (``fit``). A recording whose edit root holds the
-    editing intent ``reframe.json`` is cropped around its character (``source-vertical``) between
-    the decodable and lead-in copies.
+    editing intent ``reframe.json`` is cropped around its character, and one whose orientation is
+    a stack is recomposed from its panels (both ``source-vertical``), between the decodable and
+    lead-in copies.
     """
     config = load_config(edit_root)
     if config.storage_root is None:
@@ -384,19 +386,22 @@ def zero_origin_source(defaults: dict[str, object], edit_root: Path) -> Path:
         config.source, config.storage_root.parent / decodable.DIRECTORY / edit_root.name, **tools
     )
     aspect = vertical.intent(edit_root)
-    framed = (
-        readable
-        if aspect is None
-        else vertical.prepared(
+    panels = stacked.intent(edit_root)
+    directory = config.storage_root.parent / vertical.DIRECTORY / edit_root.name
+    if panels is not None:
+        framed = stacked.prepared(readable, directory, panels, **tools)
+    elif aspect is not None:
+        framed = vertical.prepared(
             readable,
-            config.storage_root.parent / vertical.DIRECTORY / edit_root.name,
+            directory,
             **tools,
             python=str(defaults["python"]),
             yolo=record(defaults["yolo"]),
             native=str(defaults["native"]),
             aspect=aspect,
         )
-    )
+    else:
+        framed = readable
     derived = lead_in.prepared(
         framed, config.storage_root.parent / lead_in.DIRECTORY / edit_root.name, **tools
     )
@@ -508,6 +513,8 @@ def write_captions(path: Path, settings: dict[str, object]) -> None:
     """
     if path.exists():
         existing = record(json.loads(path.read_text(encoding="utf-8")))
+        # shortcut: only youtube-n9aJ72etN0Q was prepared with this key, drop it with that recording
+        existing.pop("plainFill", None)
         kept = {
             key: value
             for key, value in settings.items()

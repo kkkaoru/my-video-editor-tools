@@ -73,7 +73,7 @@ def intent(edit_root: Path) -> tuple[int, int] | None:
     (``video-config.json`` orientation, else ``reframe.json``)."""
     present, orientation = video_config.setting(edit_root, "orientation")
     if present:
-        return None if orientation == "source" else (9, 16)
+        return (9, 16) if orientation == video_config.REFRAME else None
     path = edit_root / INTENT
     if not path.exists():
         return None

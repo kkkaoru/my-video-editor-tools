@@ -236,6 +236,17 @@ def test_prepare_keeps_captions_that_predate_optional_default_keys(tmp_path: Pat
         pipeline.prepare("42", later, checkout=tmp_path)
 
 
+def test_prepare_keeps_captions_that_hold_the_retired_plain_fill(tmp_path: Path) -> None:
+    edit_root(tmp_path)
+    layout = pipeline.prepare("42", defaults(tmp_path), checkout=tmp_path)
+    captions = layout.directory / "captions.json"
+    data = json.loads(captions.read_text(encoding="utf-8"))
+    held = json.dumps({**data, "plainFill": "#FFFFFF"})
+    captions.write_text(held, encoding="utf-8")
+    assert pipeline.prepare("42", defaults(tmp_path), checkout=tmp_path) == layout
+    assert captions.read_text(encoding="utf-8") == held
+
+
 def test_run_executes_every_step_then_skips_them_all(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -611,6 +622,49 @@ def test_a_reframe_intent_crops_the_decodable_copy_before_the_lead_in(
         (tmp_path / "deliveries/source-decodable/replay-42/source.mp4",
          tmp_path / "deliveries/source-vertical/replay-42", "/py/n", {"step": "2"}, (9, 16))
     ]  # fmt: skip
+
+
+def test_a_stacked_orientation_is_recomposed_between_the_decodable_and_lead_in_copies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = edit_root(tmp_path)
+    monkeypatch.undo()
+    (root / "video-config.json").write_text(
+        json.dumps({
+            "version": 1,
+            "orientation": {"stack": [{"crop": [0, 8, 4, 4], "height": 960},
+                                      {"crop": [0, 8, 4, 4], "height": 960}]},
+        }),
+        encoding="utf-8",
+    )  # fmt: skip
+    calls: list[tuple[Path, Path, object]] = []
+
+    def prepared(
+        source: Path, directory: Path, panels: object, *, ffmpeg: str, ffprobe: str
+    ) -> Path:
+        calls.append((source, directory, panels))
+        return directory / source.name
+
+    class Config:
+        source = tmp_path / "source.mp4"
+        storage_root: Path | None = tmp_path / "deliveries/youtube-x"
+
+    monkeypatch.setattr(
+        "replay.source_decodable.prepared", lambda source, directory, **_k: directory / source.name
+    )
+    monkeypatch.setattr("replay.source_stack.prepared", prepared)
+    monkeypatch.setattr("replay.source_vertical.prepared", lambda *_a, **_k: pytest.fail("crop"))
+    monkeypatch.setattr("replay.source_lead_in.prepared", lambda source, *_a, **_k: source)
+    monkeypatch.setattr(pipeline, "load_config", lambda _root: Config)
+    monkeypatch.setattr(pipeline, "bind_source", lambda _r, _s: pytest.fail("rebound"))
+    data: dict[str, object] = {"ffmpeg": "/ffmpeg", "ffprobe": "/ffprobe"}
+    assert pipeline.zero_origin_source(data, root) == (
+        tmp_path / "deliveries/source-vertical/replay-42/source.mp4"
+    )
+    assert calls[0][:2] == (
+        tmp_path / "deliveries/source-decodable/replay-42/source.mp4",
+        tmp_path / "deliveries/source-vertical/replay-42",
+    )
 
 
 def test_caption_render_waits_on_compressor_without_a_gpu_lease() -> None:
