@@ -34,6 +34,12 @@ resolution or output creation. Stable-ID locks, completion checks, filename rule
 media host scope and byte limits are unchanged. Omitting the option retains the
 normal all-observed-recordings behavior.
 
+`download-all` retries the catalog and each recording by itself, up to `DOWNLOAD_RETRIES` (3) more
+times and `RETRY_WAIT_SECONDS` (30) apart, after a network failure or a media host's refusal. Each
+retry starts that recording over from a freshly resolved URL; partial segments are not kept. Its
+log names only the failure's class. Anything the API answered, a rejected session above all, stops
+at once.
+
 ## Filename convention
 
 Normal `download-all` acquisitions use `YYYY-MM-DD_HH-mm-ss_JST_replay-ID.mp4`, for example `2024-01-01_09-00-00_JST_replay-123.mp4`. The prefix uses the replay API's `start_time` Unix seconds, converted to fixed Japan Standard Time (UTC+09:00), independent of the machine timezone. It is not the notification arrival time, filesystem date, or the API's separate `create_time` field. The stable replay ID avoids collisions for broadcasts starting within the same second.
@@ -122,6 +128,10 @@ skips the read-back (files uploaded earlier are still read back in full). `pytho
 replay.r2_fetch RECORDING --role delivery` checks the disk floor, downloads into a
 hidden partial file in the target folder, verifies the SHA-256, restores mode and
 mtime, links it into place without overwriting and restores the recorded links.
+
+An original offloaded this way stays complete for acquisition: `recordings` lists it as completed
+and `download-all` skips it, only while its entry names the job's path and size. Any other missing
+completed file still stops them with `Completed replay file is missing or changed`.
 
 `edit_completion check` reports such a delivery as `offloaded (R2, sha256 verified
 at …)` with state `offloaded` and a `fetch required` stage: it is never a pass, and

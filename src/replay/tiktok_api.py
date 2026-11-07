@@ -27,6 +27,10 @@ CLIENT_VERSION_CODE = "460942"
 CLIENT_VERSION_NAME = "46.9.42"
 
 
+class APINetworkError(ReplayError):
+    """The API was not reached or did not finish answering; nothing was rejected."""
+
+
 @dataclass(frozen=True)
 class Credentials:
     session_id: str = field(repr=False)
@@ -66,7 +70,7 @@ class TikTokAPI:
                     if len(body) > MAX_API_BYTES:
                         raise ReplayError("TikTok API response exceeds the size limit.")
         except httpx.HTTPError as error:
-            raise ReplayError(
+            raise APINetworkError(
                 "TikTok API network error; credentials and URLs were not logged."
             ) from error
         try:

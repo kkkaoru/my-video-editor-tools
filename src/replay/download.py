@@ -21,6 +21,10 @@ MAX_PLAYLIST_BYTES = 2 * 1024 * 1024
 MAX_REDIRECTS = 5
 
 
+class MediaResponseError(ReplayError):
+    """The media host answered without the file; a freshly resolved URL may succeed."""
+
+
 class Downloader:
     def __init__(
         self,
@@ -63,11 +67,11 @@ class Downloader:
                     url = urljoin(url, location)
                     continue
                 if response.status_code in (401, 403, 410):
-                    raise ReplayError(
+                    raise MediaResponseError(
                         "Access denied or URL expired; replay in the app and recapture."
                     )
                 if response.status_code != 200:
-                    raise ReplayError(
+                    raise MediaResponseError(
                         f"Expected full HTTP 200 response, got {response.status_code}."
                     )
                 yield response

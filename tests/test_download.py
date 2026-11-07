@@ -8,7 +8,12 @@ import httpx
 import pytest
 
 from replay.core import Candidate, ReplayError, Scope
-from replay.download import MAX_PLAYLIST_BYTES, Downloader, variant_bandwidth
+from replay.download import (
+    MAX_PLAYLIST_BYTES,
+    Downloader,
+    MediaResponseError,
+    variant_bandwidth,
+)
 
 
 @pytest.fixture
@@ -72,7 +77,7 @@ def test_http_errors(tmp_path: Path, status: int) -> None:
             scope=Scope(("cdn.test",)),
             candidate=Candidate("https://cdn.test/a?secret=x", {}, "video"),
         )
-        with pytest.raises(ReplayError) as error:
+        with pytest.raises(MediaResponseError) as error:
             downloader.download(tmp_path / "out.mp4")
         assert "secret" not in str(error.value)
         assert not (tmp_path / "out.mp4").exists()

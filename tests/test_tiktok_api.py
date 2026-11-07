@@ -6,7 +6,7 @@ import pytest
 
 from replay.core import ReplayError
 from replay.recordings import Notice
-from replay.tiktok_api import Credentials, TikTokAPI
+from replay.tiktok_api import APINetworkError, Credentials, TikTokAPI
 
 
 def test_validate_session_reads_one_page_without_resolving() -> None:
@@ -209,7 +209,7 @@ def test_network_error_is_redacted() -> None:
     handler = Mock(side_effect=httpx.ConnectError("secret URL"))
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
         api = TikTokAPI(client=client, credentials=Credentials("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
-        with pytest.raises(ReplayError, match="network error") as caught:
+        with pytest.raises(APINetworkError, match="network error") as caught:
             list(api.notices(anchor_id="99"))
     assert "secret URL" not in str(caught.value)
 

@@ -1,19 +1,27 @@
 """Acquire authorized recordings with fresh API URLs and stable-ID locks."""
 
+import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypedDict
+from time import sleep
+from typing import Final, TypedDict
 
 import httpx
 
+from replay import delivery_offload
 from replay.core import Candidate, ReplayError, Scope, save_candidate
-from replay.download import Downloader
+from replay.download import Downloader, MediaResponseError
 from replay.jobs import already_complete, prepared_download_once
 from replay.recordings import Notice, UnavailableReplay, numeric_id, recording_filename
-from replay.tiktok_api import TikTokAPI
+from replay.tiktok_api import APINetworkError, TikTokAPI
 
 DEFAULT_MEDIA_HOSTS = ("v16m.tiktokcdn.com", "sf16-videoarch-live-tos-sign.tiktokcdn.com")
+DOWNLOAD_RETRIES: Final[int] = 3
+RETRY_WAIT_SECONDS: Final[float] = 30.0
+# Nothing answered, or the media host refused a URL the next attempt resolves afresh. What the
+# authorized API answered (a rejected session above all) is never asked again.
+RETRIED_FAILURES: Final = (httpx.HTTPError, APINetworkError, MediaResponseError)
 
 
 class RecordingRow(TypedDict):
@@ -41,6 +49,34 @@ class DownloadSummary:
     unavailable: int = 0
 
 
+def _retrying[T](operation: Callable[[], T]) -> T:
+    """Run an acquisition step, and again from its start after a failure worth retrying."""
+    for retry in range(1, DOWNLOAD_RETRIES + 1):
+        try:
+            return operation()
+        except RETRIED_FAILURES as error:
+            # Only the class name: an httpx message can carry a signed URL.
+            print(f"{type(error).__name__}; retry {retry}/{DOWNLOAD_RETRIES}.", flush=True)
+            sleep(RETRY_WAIT_SECONDS)
+    return operation()
+
+
+def _offloaded(jobs: Path, replay_id: str) -> bool:
+    """A completed original that disk relief moved to R2 after proving the copy equal."""
+    path = jobs / f"{replay_id}.json"
+    if not path.exists():
+        return False
+    data: object = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("status") != "complete":
+        return False
+    output: object = data.get("output")
+    if not isinstance(output, str) or Path(output).exists():
+        return False
+    root = delivery_offload.edit_root(replay_id)
+    entry = delivery_offload.offloaded(root, Path(output), "original")
+    return entry is not None and entry.bytes == data.get("size")
+
+
 def recording_rows(api: TikTokAPI, *, anchor_id: str, jobs: Path) -> list[RecordingRow]:
     notices = tuple(api.notices(anchor_id=anchor_id))
     rows: list[RecordingRow] = []
@@ -53,13 +89,18 @@ def recording_rows(api: TikTokAPI, *, anchor_id: str, jobs: Path) -> list[Record
                 "available": replay.available,
                 "duration": replay.duration,
                 "start_time": replay.start_time,
-                "completed": already_complete(jobs / f"{notice.replay_id}.json"),
+                "completed": _offloaded(jobs, notice.replay_id)
+                or already_complete(jobs / f"{notice.replay_id}.json"),
             }
         )
     return rows
 
 
 def acquire_one(api: TikTokAPI, *, notice: Notice, options: DownloadOptions) -> bool:
+    jobs = options.store.parent / "jobs"
+    if _offloaded(jobs, notice.replay_id):
+        return False
+
     def prepare() -> tuple[Path, Callable[[], None]]:
         # Both filename and URL resolution occur after locking and deduplication.
         replay = api.resolve(notice)
@@ -82,8 +123,8 @@ def acquire_one(api: TikTokAPI, *, notice: Notice, options: DownloadOptions) -> 
 
         return output, fetch
 
-    return prepared_download_once(
-        root=options.store.parent / "jobs", replay_id=notice.replay_id, prepare=prepare
+    return _retrying(
+        lambda: prepared_download_once(root=jobs, replay_id=notice.replay_id, prepare=prepare)
     )
 
 
@@ -99,7 +140,7 @@ def acquire_all(
     if replay_id is not None:
         numeric_id(replay_id)
     # Finish pagination before any media transfer, so partial lists are not treated as complete.
-    notices = tuple(api.notices(anchor_id=anchor_id))
+    notices = _retrying(lambda: tuple(api.notices(anchor_id=anchor_id)))
     if replay_id is not None:
         notices = tuple(notice for notice in notices if notice.replay_id == replay_id)
         if not notices:
