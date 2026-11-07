@@ -14,6 +14,7 @@ interface BuiltState {
 }
 
 const APP_DIR: string = join(import.meta.dirname, "../..");
+const SHARED_TARGET: string = join(APP_DIR, "../../edits/work/transcribe-app/target");
 const WATCHED: string[] = [
   "src",
   "public",
@@ -49,7 +50,12 @@ export const mayBuild = (newest: number, built: number, appOpen: boolean): boole
   newest > built && !appOpen;
 
 function rebuild(): void {
-  const build = spawnSync("bunx", ["tauri", "build", "--bundles", "app"], { cwd: APP_DIR, stdio: "inherit" });
+  const build = spawnSync("bunx", ["tauri", "build", "--bundles", "app"], {
+    cwd: APP_DIR,
+    stdio: "inherit",
+    // Without it the bundle lands in src-tauri/target, whose release folder prune-build.sh removes as a leftover.
+    env: { ...process.env, CARGO_TARGET_DIR: SHARED_TARGET },
+  });
   spawnSync("bash", [join(APP_DIR, "scripts/verify/prune-build.sh")], { stdio: "inherit" });
   console.log(
     build.status === 0
