@@ -1,0 +1,134 @@
+# Cover song video
+
+`python -m replay.cover_song <stage> --config CONFIG.json` turns a sung acapella video and a
+reference song into a 9:16 video with the song's backing, a tuned and mixed lead and one-line
+lyrics. The config, media and Logic project stay under ignored `edits/work/`.
+
+## Stages
+
+| Stage | Result |
+| --- | --- |
+| `separate` | Vocal and backing stems of the source and the song (Mel-RoFormer) |
+| `analyze`, `align` | Song position and clock of the acapella |
+| Logic bounce | Backing of the section, see below; no stage drives the app |
+| `section` | Backing and guide stretched to the acapella clock |
+| `tune` | Dereverberated, repaired and pitch-corrected lead |
+| `transcribe`, `captions` | Lyric timing from the transcribe app's headless run and `--relayout` |
+| `mix` | Final mix and processed stems, balanced per lyric line, so it needs `captions` first |
+| `render` | The finished video |
+| `verify` | Pitch and timing against the guide, printed without a verdict |
+| `check` | Pass or fail of the finished mix and caption timing; exits 1 on a failure |
+
+Only `transcribe`, `captions`, `tune`, `mix`, `render`, `verify` and `check` have run on real material through
+this CLI. `separate`, `analyze`, `align` and `section` are tested with mocks only. Downloading the
+sources and making the stems' mixture files are outside the stages.
+
+`tune` moves each phrase as a whole and cuts between phrases at the quietest frame, so a cut does not
+open a hole in a vowel. `align.syllable_spans` lists source-time ranges to fit to the song syllable by
+syllable: inside them the voice is stretched until its onsets land on the guide's. These ranges are
+editing intent chosen by ear, so the list stays empty unless a passage sounds off.
+`align.rhythm_spans` works the same way for a passage whose note lengths should follow the song: it
+also lands sound ends and note starts on the guide's, so a held note gets as long as the song's.
+Syllable spans suit a passage already close to the song; rhythm spans reach further. Inside either, a
+sounding frame stretches 20% at most and a quiet one much more, so a big move happens between sounds
+instead of squeezing the vowels around them.
+`align.hold_spans` lists source-time ranges of one sustained sound to lengthen by 35%, past that limit,
+for a line's last vowel that stops short of the song's. The delay stays until the next cut, so the next
+phrase keeps its time; leave enough quiet before it.
+
+A note with little other held pitch around it is speech, and so is a phrase whose notes sit two
+semitones or more from the song's, so `tune` leaves their pitch alone. Correcting them gains no melody
+and slid spoken lines by over a semitone, which sounded processed. Where no shift applies, the voice
+skips the pitch tool, which costs detail even at zero shift, and also the tinny-band cut, because the
+high formant of a spoken vowel is part of the word.
+
+The voice keeps its dynamics: there is no compressor in `mix`, because a fast one lifted consonants and
+breath by up to 10 dB and halved the level range. `tune` only lowers what sounds tinny, measured from
+the voice itself: harmonics that outweigh the mids on high notes, and a fixed peak above 3 kHz.
+`mix.lead_db` sets the vocal level instead, so check it against the backing after changing the lead.
+
+`mix` runs twice to balance the lyric lines without moving anything inside one. The first run measures;
+the second brings each line's voice to the mean of all lines, which holds the total level, and sets the
+backing by how far the line's quiet voice stands above it. The backing rises only under a clear surplus,
+because a line's average can hide a quiet end, and by 1.5 dB at most. The backing's voice band also
+ducks under a soft voice, so it does not come back on the end of a word. `mix.lifts` lists source-time
+`[start, stop]` spans to raise by 3 dB on top of the line's gain, editing intent for a soft opening
+chosen by ear, so it stays empty unless one sounds too quiet. Overlapping spans add up, so a syllable
+that is still too soft takes a second, shorter span.
+
+`tests/test_cover_mix_quality.py` runs the real graph on synthetic tones and holds these properties:
+the voice's range, no lift in the tinny bands, no distortion, the limit, level lines, the backing's
+ducking and its top. Change those numbers only with a measured reason.
+
+`render` shows each lyric line on one row with the same font size. The size comes from the widest
+line and the side margin, so a line too long for a readable size is an error instead of a wrap.
+Each line appears 0.1 s ahead of its voice, because text that appears with the voice reads as late. Only
+the display moves: `mix` keeps balancing on the lines fitted to the voice.
+
+## Judging a mix
+
+`check` turns each fault a listener reported into a number, so run it after `render` and before
+listening. `tests/test_cover_check.py` holds each rule on synthetic signals, passing and failing.
+
+| Rule | Fault heard | Measure | Limit |
+| --- | --- | --- | --- |
+| `buried_note` | Voice under the backing | Voice over backing, 300 Hz-5 kHz, per sound of 80 ms or more | at least 11 dB |
+| `buried_end` | The end of a word lost, a last vowel too short | The same over the last 40% of the sound | at least 7 dB |
+| `line_spread` | Volume swinging between lines | Loudest line minus softest | at most 1.5 dB |
+| `weak_opening` | A line's first word too soft | First 0.25 s against the line's median | at least -1.5 dB |
+| `peak` | Limiter missing | Largest sample of either channel | at most 0.85 |
+| `lost_dynamics` | Flat voice, distortion | Sounding level range lost against the raw voice | at most 4 dB |
+| `top_lift` | Tinny voice | Top bands above 5.5 kHz against the mids, compared with the raw voice | at most +3 dB |
+| `backing_top_loss` | Harp and high notes missing | Backing above 8 kHz against the mids, compared with the bounce | at most 1 dB |
+| `processed_tilt` | Processed voice, lost detail | Per line, 2.1-3.6 kHz against 1.5-2.1 kHz, compared with the raw voice | at most +3.5 dB |
+| `squeezed_sound` | Cramped vowel | Rate of the sounding frames, 1st percentile | at least 0.79 |
+| `timing` | Lines off the song | Per line, typical distance of sound starts and ends from the guide's | at most 60 ms |
+| `caption_late`, `caption_early` | Captions late or early | Time from the displayed frame to the voice | 40 to 200 ms ahead |
+| `caption_overlap` | Two lines on screen | Overlap of neighbouring screens | none |
+
+The limits come from one song, so a second song may need them moved, with a measured reason. Each cell
+is that version's measure on the song they were set on, and a bold cell fails. Older versions' lyric
+line times were not kept, so `line_spread`, `weak_opening` and `timing` used the approved version's. A
+dash marks a measure that needs what was not kept: the timing plan of V9 and V10, and the captions of
+V9 to V13.
+
+| Rule | V9 | V10 | V11 | V12 | V13 | V14 | V15 (approved) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `buried_note` | **8.7** | **3.0** | **8.9** | **8.2** | **8.2** | 11.9 | 11.9 |
+| `buried_end` | 9.8 | **2.1** | **6.4** | **3.8** | **4.3** | 7.4 | 7.4 |
+| `line_spread` | **2.6** | **4.4** | 0.0 | 0.5 | 0.8 | 0.8 | 0.8 |
+| `weak_opening` | -1.0 | **-3.5** | **-3.5** | **-2.5** | -0.2 | -0.2 | -0.2 |
+| `lost_dynamics` | **8.8** | 1.8 | 2.4 | 2.3 | 2.4 | 2.6 | 2.6 |
+| `top_lift` | **8.4** | 1.0 | 2.4 | 1.8 | 1.7 | 1.7 | 1.7 |
+| `processed_tilt` | - | - | **5.2** | 2.4 | 2.8 | 2.8 | 2.8 |
+| `timing` | **70** | **70** | **80** | **85** | 45 | 45 | 45 |
+| `caption_late` | - | - | - | - | - | **-37** | 47 |
+
+`peak`, `backing_top_loss`, `squeezed_sound`, `caption_early` and `caption_overlap` failed none of the
+stored versions, so only the synthetic tests show that they can fail. A clipped sound the listener
+reported stayed under the peak limit in every stored mix: `peak` catches a missing limiter, not that.
+
+A pass does not replace listening. Five reported faults have no rule. For room reverb and the rhythm of
+a single phrase inside a line, the measures tried did not separate the rejected versions from the
+approved one. A doubled voice, a light voice and a clipped low note were not measured on their own,
+because the stems of those versions were not kept. Reject a mix by ear whatever `check` says, then look
+for a measure before moving a limit.
+
+## Bouncing the backing in Logic Pro
+
+Apple's generic steps are in [apple-logic-pro](../.agents/skills/apple-logic-pro/SKILL.md). This is
+what produced the backing, through Executor's `ui_*` tools on `app: "logicPro"`:
+
+1. `ファイル > 新規`, then `app_open_document` with the backing stem.
+2. In the import dialog press `プロジェクトを変更` so the project takes the file's tempo.
+3. Extend the project end so it covers the section. Without a region reaching the end, or with the
+   project too short, the bounce menu stays disabled. Which control sets the end was not confirmed.
+4. `ファイル > 別名で保存…` under the work folder. Never import into `名称未設定`.
+5. `ファイル > バウンス > プロジェクトまたは選択範囲…`. Choose WAVE, normalize off and offline in the
+   dialog, press OK and then save in the panel under a new name.
+6. Compare the bounce with the stem before using it as `paths.backing_bounce`.
+
+The dialog's element paths differ between Logic versions, so read them with `ui_inspect` first.
+
+Status: these steps ran once, by hand through the tools, and produced the backing in use. A second
+run was not possible yet: the bounce menu stayed disabled while the user was working on the Mac.

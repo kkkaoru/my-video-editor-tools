@@ -75,6 +75,21 @@ For those UI-only tasks, use the native background `ui_*` tools first; identify 
 remaining gap and only then use `apple-pro-apps-ui` (Peekaboo) under shared rules. Read the actual current key-command set; don't remap it or assume
 factory shortcuts. Verify bounce range, sample rate, bit depth and output artifact.
 
+Lessons from driving a bounce through the `ui_*` tools:
+
+- `ファイル > バウンス` and the save items are disabled while the project window is
+  not Logic's key window, and `enabled` is the truth. Read it with `ui_menu_list`
+  before selecting. Bringing Logic to the front alone may not enable them; pressing
+  the inspector toggle twice, or opening and closing a project settings dialog
+  followed by focusing the app, has worked. Stop after two or three tries, and do
+  not take the foreground from someone using the Mac (check `HIDIdleTime`).
+- Window indexes change after each operation. Read them with `ui_windows` every time
+  or locate by title.
+- `ファイル > 新規` replaces the current empty project without asking. Do not stack
+  `編集 > 取り消す` to recover, and do not expect `戻す > バックアップ 1` to be recent.
+- Bounce to a new name and compare the result with its source. Never overwrite a
+  bounce in use, and do not save a project you only tried things on.
+
 ## Apple references
 
 - https://support.apple.com/guide/logicpro-css/control-surfaces-overview-ctls036b3e21/mac
