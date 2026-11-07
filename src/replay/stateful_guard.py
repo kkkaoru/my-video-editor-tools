@@ -22,6 +22,7 @@ from replay.stateful_audio import integer
 
 POLL_SECONDS = 0.05
 PROBE_TIMEOUT = 2
+SETTLE_SECONDS = 0.5
 
 
 def saved_bytes(directory: Path) -> int:
@@ -37,9 +38,26 @@ def saved_bytes(directory: Path) -> int:
         if stat.S_ISDIR(info.st_mode):
             total += saved_bytes(path)
         else:
-            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "Invalid owned output")
-            total += info.st_size
+            total += settled_size(path, info)
     return total
+
+
+def settled_size(path: Path, info: os.stat_result) -> int:
+    """A regular, singly linked file's size. Worker scratch lives under these directories, and
+    something there broke this for an instant, stopping a separation (10-28, 11-07; gone on
+    inspection): only what stays irregular counts, named so that the next one can be traced."""
+    if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+        return info.st_size
+    time.sleep(SETTLE_SECONDS)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return 0
+    require(
+        stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+        f"Invalid owned output: {path} (mode {info.st_mode:o}, {info.st_nlink} links)",
+    )
+    return info.st_size
 
 
 def group_rss(group: int) -> int:

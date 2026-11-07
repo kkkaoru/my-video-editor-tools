@@ -142,6 +142,25 @@ def test_nonowner_cannot_launch_or_signal(
     assert not report.exists()
 
 
+def test_a_file_that_is_irregular_only_for_an_instant_is_not_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = tmp_path / "owned"
+    directory.mkdir()
+    source = directory / "source"
+    source.write_bytes(b"1234")
+    other = directory / "published"
+    other.hardlink_to(source)
+
+    def settle(_seconds: float) -> None:
+        other.unlink()
+
+    monkeypatch.setattr(time, "sleep", settle)
+    assert stateful_guard.settled_size(other, other.lstat()) == 0
+    assert source.lstat().st_nlink == 1
+    assert stateful_guard.saved_bytes(directory) == 4
+
+
 @pytest.mark.parametrize("kind", ["link", "hardlink", "directory-link"])
 def test_owned_links_refused(tmp_path: Path, kind: str) -> None:
     directory = tmp_path / "owned"
