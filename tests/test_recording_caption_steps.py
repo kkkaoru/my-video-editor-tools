@@ -12,6 +12,7 @@ import pytest
 from replay import (
     caption_faces,
     caption_plan,
+    caption_revision,
     pipeline_completion,
     r2_fetch,
     voice_remux,
@@ -1638,17 +1639,86 @@ def test_the_caption_plan_step_writes_the_plan_and_faces_beside_the_delivery(
         return target
 
     monkeypatch.setattr(caption_plan, "build", build)
+    spoken: list[str] = []
+
+    def upgraded(
+        value: dict[str, object],
+        words: str,
+        silences: list[tuple[float, float]],
+        terms: tuple[str, ...],
+        voice: caption_revision.VoiceMap | None = None,
+    ) -> tuple[dict[str, object], list[object]]:
+        spoken.append(words)
+        assert silences == [(1.0, 2.0)]
+        assert terms == ()
+        assert voice == caption_revision.VoiceMap([(1.0, 2.0)], [(1.0, 2.0)])
+        return value, []
+
+    monkeypatch.setattr(
+        pipeline_completion, "transcript", lambda candidate: [("a", 0, 1), ("b", 1, 2)]
+    )
+    monkeypatch.setattr(
+        caption_revision, "silent_spans", lambda _ffmpeg, _movie, *_filter: [(1.0, 2.0)]
+    )
+    monkeypatch.setattr(caption_revision, "speech_loudness", lambda _ffmpeg, _movie: -18.0)
+    monkeypatch.setattr(caption_revision, "upgraded", upgraded)
     monkeypatch.setattr(caption_plan, "write", write_plan)
     monkeypatch.setattr(caption_faces, "build", lambda _work, _movie: {"samples": []})
     monkeypatch.setattr(caption_faces, "write", write_faces)
     receipt = captions.caption_plan_step(pipeline, lambda _c, _l: None)
     assert built == [(pipeline.work, delivery)]
+    assert spoken == ["ab"]
+    assert delivery.with_name("d-review.bgm.json").exists() is False
     assert receipt == {
         "plan": steps.pin(delivery.with_name("d-review.captions.json")),
         "faces": steps.pin(delivery.with_name("d-review.faces.json")),
         "titles": 2, "burned": False,
     }  # fmt: skip
     assert captions.step_outputs(pipeline, "caption-plan") == ()
+
+
+def test_a_delivery_that_keeps_its_music_times_the_plan_by_the_speaker_s_voice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = configure(tmp_path)
+    settings = json.loads((tmp_path / "captions.json").read_text(encoding="utf-8"))
+    intent = {"version": 1, "source": "original-mix", "intent": "kept"}
+    (tmp_path / "captions.json").write_text(json.dumps({**settings, "deliveryAudio": intent}))
+    pipeline = steps.load(path)
+    delivery = tmp_path / "storage/delivery/d-review.mp4"
+    delivery.parent.mkdir(parents=True)
+    (tmp_path / "steps/publish.json").write_text(
+        json.dumps({"outputs": {"delivery": str(delivery)}}), encoding="utf-8"
+    )
+    heard: list[Path] = []
+
+    def silent_spans(_ffmpeg: str, movie: Path, *_filter: object) -> list[tuple[float, float]]:
+        heard.append(movie)
+        return []
+
+    def write_plan(value: dict[str, object], directory: Path, icon: Path | None) -> Path:
+        target = directory / "d-review.captions.json"
+        target.write_text(json.dumps(value), encoding="utf-8")
+        return target
+
+    def write_faces(value: dict[str, object], movie: Path) -> Path:
+        target = movie.with_name("d-review.faces.json")
+        target.write_text(json.dumps(value), encoding="utf-8")
+        return target
+
+    plan = {"titles": [], "burned": False}
+    monkeypatch.setattr(caption_plan, "build", lambda _work, _movie: (plan, None))
+    monkeypatch.setattr(pipeline_completion, "transcript", lambda _candidate: [])
+    monkeypatch.setattr(caption_revision, "silent_spans", silent_spans)
+    monkeypatch.setattr(caption_revision, "speech_loudness", lambda _ffmpeg, _movie: -18.0)
+    monkeypatch.setattr(caption_revision, "upgraded", lambda value, *_a, **_k: (value, []))
+    monkeypatch.setattr(caption_plan, "write", write_plan)
+    monkeypatch.setattr(caption_faces, "build", lambda _work, _movie: {"samples": []})
+    monkeypatch.setattr(caption_faces, "write", write_faces)
+    captions.caption_plan_step(pipeline, lambda _c, _l: None)
+    voice = pipeline.work / "paging-v1/prepared/tempo/candidate.wav"
+    assert heard == [voice, voice, voice]
+    assert delivery.with_name("d-review.bgm.json").read_text(encoding="utf-8") == '{"file": ""}\n'
 
 
 def test_paging_refuses_a_line_wider_than_the_frames_margins() -> None:

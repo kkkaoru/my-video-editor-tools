@@ -60,6 +60,10 @@ it("parses the shared fixture plan", () => {
   expect(plan.nameplate.name).toBe("テスト");
 });
 
+it("accepts a plan stamped with its caption revision", () => {
+  expect(parsePlan({ ...fixture(), captionRevision: 1 }).captionRevision).toBe(1);
+});
+
 it("refuses plans that break the contract", () => {
   const broken = (change: (plan: ReturnType<typeof fixture>) => void) => {
     const plan = fixture();

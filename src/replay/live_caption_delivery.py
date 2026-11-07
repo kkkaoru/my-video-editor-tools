@@ -29,7 +29,7 @@ from collections.abc import Sequence
 from contextlib import ExitStack
 from pathlib import Path
 
-from replay import caption_faces, caption_plan, gpu_lease
+from replay import caption_faces, caption_plan, caption_revision, gpu_lease, recording_steps
 from replay import pipeline_completion as completion
 from replay import recording_caption_steps as caption_steps
 from replay import recording_pipeline as pipelines
@@ -186,7 +186,13 @@ def publish(sibling: Path, original: Path) -> tuple[Path, Path]:
     write_same(steps / f"{PUBLISHED}.json",
                json.dumps({"outputs": {"delivery": str(delivery)}}, indent=1) + "\n")  # fmt: skip
     work = Path(str(data["work"]))
-    plan, icon = caption_plan.build(work, delivery)
+    built, icon = caption_plan.build(work, delivery)
+    words = completion.transcript(work / "placement-v1.json")
+    silences = caption_revision.silent_spans(str(data["ffmpeg"]), delivery)
+    spoken = "".join(text for text, _, _ in words)
+    terms = caption_revision.glossary_terms(recording_steps.glossary_files(data))
+    voice = caption_revision.voice_map(str(data["ffmpeg"]), delivery)
+    plan, _ = caption_revision.upgraded(built, spoken, silences=silences, terms=terms, voice=voice)
     caption_plan.write(plan, delivery.parent, icon)
     caption_faces.write(caption_faces.build(work, delivery), delivery)
     return delivery, index

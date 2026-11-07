@@ -34,7 +34,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from replay import caption_absence, caption_plan, movie_decode
+from replay import caption_absence, caption_plan, caption_revision, movie_decode
 from replay.core import ReplayError
 from replay.delivery_output_names import delivery_stem
 from replay.edit_completion import REQUIRED_STAGES, load_config
@@ -106,9 +106,19 @@ def transcript(candidate: Path) -> list[tuple[str, int, int]]:
     """The SRT's captions: each displayed caption with only its newly spoken text.
 
     A page that leads with the replaced page's last words (paging's ``carried``) shows them
-    again; the SRT already holds them in the previous caption.
+    again; the SRT already holds them in the previous caption. A word a cut split in two pages is
+    one caption here.
     """
-    return [(spoken(text, carried), start, end) for text, start, end, carried in chains(candidate)]
+    captions: list[tuple[str, int, int]] = []
+    for text, start, end, carried in chains(candidate):
+        words = spoken(text, carried)
+        if captions and caption_revision.joins(
+            captions[-1][0], words, start - captions[-1][2], RATE
+        ):
+            captions[-1] = (captions[-1][0] + words, captions[-1][1], end)
+        else:
+            captions.append((words, start, end))
+    return captions
 
 
 def spoken(text: str, carried: str) -> str:
@@ -244,6 +254,11 @@ def caption_failure(
         return f"the caption plan is invalid: {error}"
     if plan["movie"] != movie.name or plan["frames"] != frames:
         return "the caption plan is not this movie's"
+    # An upgraded plan drawn live shows the spoken words alone; a burned one, the rendered pages.
+    if plan["burned"] is False and caption_plan.REVISION_KEY in plan:
+        return caption_revision.words_failure(
+            plan, "".join(item[0] for item in transcript(candidate))
+        )
     return caption_plan.chain_failure(plan, displayed(candidate))
 
 

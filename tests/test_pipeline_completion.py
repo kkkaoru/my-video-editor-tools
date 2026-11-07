@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from replay import movie_decode
+from replay import caption_plan, movie_decode
 from replay import pipeline_completion as completion
 from replay.core import ReplayError
 from replay.edit_completion import REQUIRED_STAGES
@@ -170,6 +170,15 @@ def test_the_srt_holds_only_newly_spoken_words_while_the_display_keeps_the_carry
     assert completion.spoken("動画でもしてる \n定期的にね", "動画でもしてる") == "定期的にね"
 
 
+def test_a_word_split_by_a_cut_is_one_caption_in_the_srt(tmp_path: Path) -> None:
+    path = tmp_path / "placement.json"
+    rows = [cue("合", 0, 1), cue("わない配信は", 1, 2), cue("合", 3, 4), cue("わない", 6, 7)]
+    path.write_text(json.dumps({"candidates": rows}), encoding="utf-8")
+    assert completion.transcript(path) == [
+        ("合わない配信は", 0, 60), ("合", 90, 120), ("わない", 180, 210),
+    ]  # fmt: skip
+
+
 @pytest.mark.parametrize("carried", ["天気", "いい天気です"])
 def test_carried_words_that_do_not_lead_their_caption_are_refused(carried: str) -> None:
     with pytest.raises(ReplayError, match="carried words"):
@@ -180,15 +189,15 @@ def test_a_carrying_delivery_publishes_and_passes_with_the_spoken_srt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     paths = recording(tmp_path, monkeypatch)
-    rows = [cue("あい", 0, 1), carrying("い\nう", 1, 2, "い")]
+    rows = [cue("あい", 0, 1), carrying("い\nうえ", 1, 2, "い")]
     paths["candidate"].write_text(json.dumps({"candidates": rows}), encoding="utf-8")
-    write_plan(paths["storage"], [title("あい", 0, 30), title("い\nう", 30, 60)])
+    write_plan(paths["storage"], [title("あい", 0, 30), title("い\nうえ", 30, 60)])
     delivery, index = completion.publish(
         paths["root"], movie=paths["movie"], steps=paths["steps"],
         candidate=paths["candidate"], revision="pipeline-abc",
     )  # fmt: skip
     assert delivery.with_suffix(".srt").read_text(encoding="utf-8") == (
-        "1\n00:00:00,000 --> 00:00:01,000\nあい\n\n2\n00:00:01,000 --> 00:00:02,000\nう\n"
+        "1\n00:00:00,000 --> 00:00:01,000\nあい\n\n2\n00:00:01,000 --> 00:00:02,000\nうえ\n"
     )
     good_movie(monkeypatch)
     assert completion.assess(index, delivery=delivery, root=paths["root"]) == {}
@@ -269,6 +278,30 @@ def test_audio_and_caption_failures_are_reported(
     failures = completion.stage_failures(data, ffmpeg="f", ffprobe="p")
     assert failures["dynamic_captions"] == "no caption plan beside the movie"
     assert failures["bgm_removal"].startswith("no pinned separated voice")
+
+
+def test_an_upgraded_plan_is_checked_against_the_spoken_words(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths, _ = published(tmp_path, monkeypatch)
+    monkeypatch.setattr(completion, "transcript", lambda _candidate: [("あいう", 0, 90)])
+    monkeypatch.setattr(completion, "displayed", lambda _candidate: "rendered")
+    monkeypatch.setattr(caption_plan, "chain_failure", lambda _plan, shown: shown)
+    path = paths["delivery"].with_name(f"{STEM}.captions.json")
+    plan = json.loads(path.read_text(encoding="utf-8"))
+    assert (
+        completion.caption_failure({}, paths["delivery"], paths["candidate"], plan["frames"])
+        == "rendered"
+    )
+    path.write_text(json.dumps({**plan, "captionRevision": 2}), encoding="utf-8")
+    assert (
+        completion.caption_failure({}, paths["delivery"], paths["candidate"], plan["frames"])
+        is None
+    )
+    monkeypatch.setattr(completion, "transcript", lambda _candidate: [("別の言葉", 0, 90)])
+    assert completion.caption_failure(
+        {}, paths["delivery"], paths["candidate"], plan["frames"]
+    ) == ("'あい' is not the next spoken words")
 
 
 def test_a_plan_must_be_valid_this_movies_and_show_every_caption(

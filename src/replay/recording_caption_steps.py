@@ -63,6 +63,7 @@ from replay import (
     caption_palette,
     caption_plan,
     caption_readability,
+    caption_revision,
     caption_safe_zone,
     r2_fetch,
     video_config,
@@ -1083,8 +1084,19 @@ def publish(pipeline: Pipeline, _run: Runner) -> dict[str, object]:
 def caption_plan_step(pipeline: Pipeline, _run: Runner) -> dict[str, object]:
     """The published delivery's caption plan and face track, written beside it once."""
     movie = Path(str(record(read_json(pipeline.steps / "publish.json")["outputs"])["delivery"]))
-    plan, icon = caption_plan.build(pipeline.work, movie)
+    built, icon = caption_plan.build(pipeline.work, movie)
+    words = completion.transcript(pipeline.work / "placement-v1.json")
+    # Music kept in the delivery would hide the speaker's silences and pass for voice onsets.
+    kept = "deliveryAudio" in load_captions(pipeline).data
+    heard = tempo_audio(pipeline) if kept else movie
+    silences = caption_revision.silent_spans(pipeline.text("ffmpeg"), heard)
+    spoken = "".join(text for text, _, _ in words)
+    terms = caption_revision.glossary_terms(front.glossary_files(pipeline.data))
+    voice = caption_revision.voice_map(pipeline.text("ffmpeg"), heard)
+    plan, _ = caption_revision.upgraded(built, spoken, silences=silences, terms=terms, voice=voice)
     written = caption_plan.write(plan, movie.parent, icon)
+    if kept:  # TranscriptViewer plays no default BGM over a movie with this mark beside it
+        movie.with_name(f"{movie.stem}{BGM_MARK}").write_text('{"file": ""}\n', encoding="utf-8")
     faces = caption_faces.write(caption_faces.build(pipeline.work, movie), movie)
     return {"plan": pin(written), "faces": pin(faces), "titles": len(record_list(plan["titles"])),
             "burned": plan["burned"]}  # fmt: skip

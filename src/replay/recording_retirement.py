@@ -80,6 +80,15 @@ def cleanup_work(pipeline: Pipeline) -> Path | None:
     return Path(work) if isinstance(work, str) else None
 
 
+def tempo_readers(pipeline: Pipeline) -> tuple[str, ...]:
+    """The steps reading the tempo audio: with the music kept, it is also the speaker's voice."""
+    settings = captions_path(pipeline)
+    kept = settings.is_file() and "deliveryAudio" in record(
+        json.loads(settings.read_text(encoding="utf-8"))
+    )
+    return ("onsets", "compose", "finish", *(("excitement", "caption-plan") if kept else ()))
+
+
 def manifest(pipeline: Pipeline) -> list[Entry]:
     """The recording's retirable intermediates, resolved from its receipts."""
     entries: list[Entry] = []
@@ -105,7 +114,7 @@ def manifest(pipeline: Pipeline) -> list[Entry]:
     ):
         entries.append(Entry("repaired-voice", voice, "voice-repair", ("paging",)))
     tempo = pipeline.work / "paging-v1" / "prepared" / "tempo" / "candidate.wav"
-    entries.append(Entry("tempo", tempo, "paging", ("onsets", "compose", "finish")))
+    entries.append(Entry("tempo", tempo, "paging", tempo_readers(pipeline)))
     moti = pipeline.work / "caption-parts-v1" / "moti"
     entries.append(Entry("moti", moti, "caption-parts", ("caption-plan",)))
     finished = pinned(outputs(pipeline, "finish").get("movie"))

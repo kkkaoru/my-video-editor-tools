@@ -60,6 +60,8 @@ NAMEPLATE_KEYS = frozenset(
      "nameStrokeWidth", "nameStrokeColour", "nameX", "nameY", "nameAnchor"}
 )  # fmt: skip
 SAFE_KEYS = frozenset({"safeLeft", "safeRight"})  # margins, both or neither
+# The caption logic that wrote the plan (``replay.caption_revision``); absent means 0.
+REVISION_KEY, REVISION = "captionRevision", 7
 WHITE, BLACK = "#FFFFFF", "#000000"
 SPEAKERS_VERSION = 2  # several speakers (``docs/caption-plan.md`` "Multiple speakers")
 SPEAKER_KEYS = frozenset({"id", "name", "colorTop", "colorBottom", "laneX"})
@@ -229,7 +231,7 @@ def validate(value: object) -> dict[str, object]:
     version = plan.get("version")
     keys = PLAN_KEYS | ({"speakers"} if version == SPEAKERS_VERSION else set())
     if (
-        set(plan) - SAFE_KEYS != keys
+        set(plan) - SAFE_KEYS - {REVISION_KEY} != keys
         or version not in (VERSION, SPEAKERS_VERSION)
         or plan["clock"] != CLOCK
     ):
@@ -238,6 +240,8 @@ def validate(value: object) -> dict[str, object]:
         raise ReplayError("The plan's movie is the delivery's file name")
     if not isinstance(plan["burned"], bool):
         raise ReplayError("burned must be true or false")
+    if integer(plan.get(REVISION_KEY, 0), REVISION_KEY) < 0:
+        raise ReplayError("A plan's captionRevision cannot be negative")
     for key in ("width", "height", "rate", "frames"):
         if integer(plan[key], key) <= 0:
             raise ReplayError(f"The plan's {key} must be positive")

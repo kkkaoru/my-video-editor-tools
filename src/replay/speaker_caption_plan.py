@@ -198,7 +198,7 @@ def build(
         "movie": movie.name, "burned": burned, "width": width, "height": height, "rate": rate,
         "frames": frames, "style": common, "titles": titles, "nameplate": None,
         **caption_plan.margins(width, height),
-        "speakers": table_out,
+        "speakers": table_out, caption_plan.REVISION_KEY: caption_plan.REVISION,
     })  # fmt: skip
     return plan, icons, dropped
 

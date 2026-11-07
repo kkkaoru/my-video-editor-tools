@@ -10,6 +10,7 @@ import pytest
 from replay import (
     caption_faces,
     caption_plan,
+    caption_revision,
     gpu_lease,
     recording_caption_steps,
     recording_pipeline,
@@ -189,6 +190,13 @@ def test_run_publishes_gates_and_carries_the_sidecars(
         return {"plan": True}, None
 
     monkeypatch.setattr(caption_plan, "build", plan)
+    monkeypatch.setattr(
+        caption_revision, "voice_map", lambda _ffmpeg, _movie: caption_revision.VoiceMap()
+    )
+    monkeypatch.setattr(caption_revision, "silent_spans", lambda _ffmpeg, _movie: [])
+    monkeypatch.setattr(
+        caption_revision, "upgraded", lambda built, words, silences, terms, voice: (built, [])
+    )
     monkeypatch.setattr(caption_plan, "write", lambda value, directory, icon: directory)
     monkeypatch.setattr(caption_faces, "build", lambda work, movie: {"faces": True})
     monkeypatch.setattr(caption_faces, "write", lambda value, movie: movie)
@@ -226,6 +234,13 @@ def test_a_failed_gate_stops_the_run(tmp_path: Path, monkeypatch: pytest.MonkeyP
         ),
     )
     monkeypatch.setattr(caption_plan, "build", lambda work, movie: ({}, None))
+    monkeypatch.setattr(
+        caption_revision, "voice_map", lambda _ffmpeg, _movie: caption_revision.VoiceMap()
+    )
+    monkeypatch.setattr(caption_revision, "silent_spans", lambda _ffmpeg, _movie: [])
+    monkeypatch.setattr(
+        caption_revision, "upgraded", lambda built, words, silences, terms, voice: (built, [])
+    )
     monkeypatch.setattr(caption_plan, "write", lambda value, directory, icon: directory)
     monkeypatch.setattr(caption_faces, "build", lambda work, movie: {})
     monkeypatch.setattr(caption_faces, "write", lambda value, movie: movie)

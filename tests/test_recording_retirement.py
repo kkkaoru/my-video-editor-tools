@@ -69,6 +69,22 @@ def logged(pipeline: steps.Pipeline) -> list[dict[str, object]]:
     return [{k: v for k, v in json.loads(line).items() if k != "time"} for line in lines]
 
 
+def test_the_tempo_audio_is_read_later_only_where_it_is_the_speaker_s_voice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pipeline = completed(tmp_path, monkeypatch)
+    assert retirement.tempo_readers(pipeline) == ("onsets", "compose", "finish")
+    write(tmp_path / "captions.json", json.dumps({"mediaRoot": str(tmp_path / "media")}))
+    assert retirement.tempo_readers(pipeline) == ("onsets", "compose", "finish")
+    write(
+        tmp_path / "captions.json",
+        json.dumps({"mediaRoot": str(tmp_path / "media"), "deliveryAudio": {"version": 1}}),
+    )
+    assert retirement.tempo_readers(pipeline) == (
+        "onsets", "compose", "finish", "excitement", "caption-plan",
+    )  # fmt: skip
+
+
 def test_a_completed_recording_retires_its_manifest_and_keeps_receipts_and_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

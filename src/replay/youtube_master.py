@@ -55,7 +55,7 @@ RECORD = "reencode-verification.json"
 # master has the delivery's frames, so they hold for it unchanged.
 SIDECARS = (
     ".srt.excitement.json", ".captions.json", ".faces.json", ".nameplate.png",
-    ".caption-layout.json",
+    ".caption-layout.json", ".bgm.json",
 )  # fmt: skip
 SUMMARIES = ".srt.summaries"
 DELETIONS = Path("edits/work/recording-pipeline/deletions.md")

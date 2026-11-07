@@ -26,6 +26,7 @@ copied beside the plan as `<movie stem>.nameplate.png` and checked against its S
 | `width`, `height`, `rate`, `frames` | The delivery's canvas, integer frame rate and frame count, from ffprobe. They must match the compose plan's frames and every part's canvas. |
 | `style` | The `MotionCaptionStyle` (`native/caption-render/Sources/CaptionRender/MotionCaptionStyle.swift`, shared by `caption-alpha-render`) of the first part, with exactly its 14 fields. |
 | `titles` | `MotionCaptionTitle`s in display order. Each has `text`, `startFrame`, `endFrame`, `x`, `y` and `graphemeFrames`, plus optional `style`, `alignment` (`"left"`) and `speaker` (a name or `null`). |
+| `captionRevision` | Optional. The caption logic that wrote the plan, independent of the format `version`; absent means 0. See [caption revisions](#caption-revisions). |
 | `nameplate` | `null`, or the badge `replay.caption_layout.badge_image` draws, described below. |
 
 Each title's rules are the ones `MotionCaptionTitle.validate()` checks:
@@ -57,6 +58,58 @@ Older deliveries can be backfilled:
 
 - **Recordings that still hold their finished `.moti` parts** are built directly.
 - **Recordings that kept only `caption-parts-v1/plans-w*` and `speech-onsets-v1.json`** need their parts staged again first, in scratch. Use `replay.motion_reveal_stages` followed by `replay.motion_finish`, exactly as `replay.caption_parts.finished_part` does.
+
+## Caption revisions
+
+`replay.caption_revision` brings a plan up to the current caption logic without any render. Revision 1
+removes the words a page carried from the page it replaced ("なっちゃったイリアムは" for the spoken
+"イリアムは") and joins a one-grapheme page split from its word ("合", "わない配信は"). Which leading
+words were carried is read against the spoken words (the SRT beside the plan, or paging's chains for a
+new delivery), since a real repeat looks the same. Revision 2 keeps every grapheme out of the delivered
+audio's digital silences (`silencedetect` at -70 dB, 0.3 s or longer): words running into a silence close up
+before it, and a title starting in one waits for a voice within 0.6 s. Revision 3 pages and wraps every stretch
+of speech (no pause over 2 s) anew at the least cost, with the transcribe app's weights: a page or line ends at a
+clause rather than a particle, at a particle rather than mid-phrase, and inside a word only when nothing else
+fits ("22時には", "風呂キャン", "時間ないよ"). Paging's breaks stay where they read well. Words the dictionary
+does not know count as one word when the video's own text nearly always has them together, or when the
+recording's `asrGlossary` names them (`--glossary FILE` for an upgrade). Revision 4 makes a line break before a
+leaning word the last resort whatever the balance ("長いんだよ/いやわかるー", never "長い/んだよ"), and avoids a line
+of a grapheme or two. Burned plans and multi-speaker plans
+only get the number. New deliveries are written at the current revision; older ones stay as they are until named:
+
+```sh
+.venv/bin/python -m replay.caption_revision scan ROOT...                # plans behind the current revision
+.venv/bin/python -m replay.caption_revision upgrade PLAN... [--dry-run] # exactly these plans
+.venv/bin/python -m replay.caption_revision upgrade --all ROOT...       # every plan under ROOT
+.venv/bin/python -m replay.caption_revision upgrade PLAN --correct 合わない=あわない  # one video's words
+.venv/bin/python -m replay.caption_revision upgrade PLAN --glossary edits/glossary/common.json
+.venv/bin/python -m replay.caption_revision audit PLAN... [--glossary FILE] [--voice]  # what reads or times badly
+.venv/bin/python -m replay.caption_revision edit PLAN --speech 'OLD=NEW|NEXT/LINE'  # one video's words and pages
+```
+
+`audit` lists each line or page break before a leaning word or inside a word, each stray line, each page
+holding a sentence end (`sentence inside`) and each word said twice (`repeat`), and exits 1 if there is any.
+`--voice` reads the movie for titles with no voice under them (`no voice`) and first graphemes off their voice
+(`before voice`, `after voice`). It is a report, not a gate: fast speech leaves some with no better place.
+
+Revision 5 pages by sentence. Revision 6 moves a page's first grapheme to its voice, measured on the delivered
+audio: out of a silence, or back to a voice just before it that no other grapheme claims. Voices are told
+apart 8 dB under the movie's own loudness (`ebur128`), which only speech reaches without BGM. `edit` applies the
+same rule. Only revisions up to 5 repage, so a later upgrade keeps the pages of an `edit`.
+Revision 7 shows a noun in kanji said twice at once only once, at its first saying ("髪髪" for "髪"), except
+words doubled on purpose (`DOUBLED_ON_PURPOSE`). An upgrade also puts these into the SRT beside the plan, with each
+cue starting on its page's voice. A new delivery's SRT keeps the spoken words: the completion gate compares it with
+the placement byte for byte, so only the plan, which is what viewers draw, is corrected when it is written.
+
+An upgrade replaces the plan and SRT in place, with no backup, and refuses a plan whose words do not
+follow its SRT. New deliveries' SRTs already hold a word split by a cut as one caption. After changing the caption logic for existing plans, raise `caption_plan.REVISION` and add
+the step to `caption_revision.upgraded`. Upload an upgraded plan with `bun run sync --only <id>`; `--only`
+limits the movies sent, while every video's changed data still goes, so read the `--dry-run` first. A forced
+re-run of `caption-plan` refuses to replace a plan edited by `--correct`.
+
+An upgrade that changes the SRT also invalidates the summary saved beside it, because the summary is bound
+to the SRT's text. Regenerate it with `transcript-summary generate --library LIBRARY --transcript SRT`, and
+do this before the upload so the web viewer gets the new summary too.
 
 ## Viewers
 
