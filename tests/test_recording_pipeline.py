@@ -3,9 +3,10 @@
 import json
 import signal
 import subprocess
-import sys
 import time
 from contextlib import ExitStack
+from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -26,19 +27,7 @@ from replay import recording_priority as priority
 from replay import recording_retirement as retirement
 from replay.core import ReplayError
 from replay.stages import Stage, StageError, execution_lock
-
-STEP_SCRIPT = """
-import json, pathlib, sys
-step, config = sys.argv[1], json.loads(pathlib.Path(sys.argv[2]).read_text())
-steps = pathlib.Path(config["steps"])
-with (steps / "ran.txt").open("a") as log:
-    log.write(step + "\\n")
-from replay import recording_caption_steps, recording_steps
-back = step in recording_caption_steps.STEPS
-graph = recording_caption_steps.BACK if back else recording_steps.FRONT
-graph.steps[step] = lambda p, r: {}
-recording_steps.execute(step, pathlib.Path(sys.argv[2]), run=lambda c, l: None, graph=graph)
-"""
+from replay.workflow_parallel import Children, Load, run_selected
 
 
 @pytest.fixture(autouse=True)
@@ -118,23 +107,38 @@ def edit_root(tmp_path: Path) -> Path:
 
 
 def fake_steps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Run every step through a tiny script that records its name and writes a receipt."""
-    script = tmp_path / "step.py"
-    script.write_text(STEP_SCRIPT, encoding="utf-8")
+    """Run every step in this process: it records its name and writes a receipt.
+
+    A real child costs 0.7 s of imports per step, 32 steps per run; test_workflow_parallel covers
+    the launch itself.
+    """
 
     def stage_of(layout: pipeline.Layout, python: str, name: str) -> Stage:
         receipts = [layout.steps / f"{p}.json" for p in pipeline.DEPENDENCIES[name]]
         return Stage(
             name=name,
-            command=(sys.executable, str(script), name, str(layout.pipeline)),
+            command=(python, "step", name, str(layout.pipeline)),
             inputs=(layout.pipeline, *receipts),
             outputs=(layout.steps / f"{name}.json",),
             timeout_seconds=60,
         )
 
+    def execute(
+        _children: Children, command: tuple[str, ...], log: Path, _timeout: int, **_kw: object
+    ) -> None:
+        log.touch()
+        step, config = command[-2], Path(command[-1])
+        with (recording_steps.load(config).steps / "ran.txt").open("a") as stream:
+            stream.write(step + "\n")
+        graph = replace(pipeline.graph_of(step), steps={step: lambda _p, _r: {}})
+        recording_steps.execute(step, config, run=lambda _c, _l: None, graph=graph)
+
     monkeypatch.setattr(pipeline, "stage_of", stage_of)
+    monkeypatch.setattr(Children, "execute", execute)
+    # Reading the load runs vm_stat, memory_pressure and ioreg before each scheduling decision.
+    idle = Load(8, 0.0, 100, 0, 0)
+    monkeypatch.setattr(pipeline, "run_selected", partial(run_selected, measure=lambda: idle))
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1] / "src"))
     edit_root(tmp_path)
     return defaults(tmp_path)
 
@@ -240,9 +244,10 @@ def test_run_executes_every_step_then_skips_them_all(
     first = pipeline.run("42", path, checkout=tmp_path)
     assert set(first.values()) == {"completed"}
     assert sorted(ran(tmp_path)) == sorted(pipeline.DEPENDENCIES)
-    # clocks and separation both wait only for the audio clock, so either may start first.
     assert ran(tmp_path)[0] == "audio-clock"
-    assert sorted(ran(tmp_path)[1:3]) == ["clocks", "separation"]
+    # Both wait only for the audio clock, so neither holds the other back.
+    assert pipeline.SCHEDULE["clocks"] == ("audio-clock",)
+    assert pipeline.SCHEDULE["separation"] == ("audio-clock",)
     assert ran(tmp_path).index("finish") > ran(tmp_path).index("compose")
     assert ran(tmp_path).index("summary") > ran(tmp_path).index("summarize")
     # cleanup's chunks wait for yolo-track's stored boxes one by one (source_clean_run), so YOLO
