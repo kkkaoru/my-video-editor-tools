@@ -57,13 +57,22 @@ final class CaptionsModel {
     @ObservationIgnored private let defaults: UserDefaults?
     @ObservationIgnored private let load: Loader
     @ObservationIgnored private(set) var loading: Task<Void, Never>?
+    @ObservationIgnored private let stamp: @Sendable (URL) -> DeliveryCaptions.Stamp?
+    @ObservationIgnored private let checkEvery: Duration
+    @ObservationIgnored private var watching: Task<Void, Never>?
 
     init(
         defaults: UserDefaults? = nil,
-        load: @escaping Loader = { try DeliveryCaptions.load(movie: $0) }
+        load: @escaping Loader = { try DeliveryCaptions.load(movie: $0) },
+        stamp: @escaping @Sendable (URL) -> DeliveryCaptions.Stamp? = {
+            DeliveryCaptions.stamp(movie: $0)
+        },
+        checkEvery: Duration = .seconds(2)
     ) {
         self.defaults = defaults
         self.load = load
+        self.stamp = stamp
+        self.checkEvery = checkEvery
         shownOverrides = defaults?.dictionary(forKey: Self.shownKey) as? [String: Bool] ?? [:]
         showsNameplate = defaults?.object(forKey: Self.nameplateKey) as? Bool ?? true
         usesGradient = defaults?.object(forKey: Self.gradientKey) as? Bool ?? true
@@ -73,12 +82,20 @@ final class CaptionsModel {
 
     /// Reads `movie`'s plan off the main actor; nil clears it (no movie, or its volume is gone).
     func open(_ movie: URL?) {
-        loading?.cancel()
+        watching?.cancel()
         self.movie = movie
         captions = nil
         issue = nil
         layout = .plan
         hiddenSpeakers = []
+        reload()
+        if let movie { watch(movie) }
+    }
+
+    /// Reads the open movie's plan again, keeping what is shown until the new one is read: the
+    /// file may change while the movie plays, and a bad new file must not take the captions away.
+    func reload() {
+        loading?.cancel()
         guard let movie else { return }
         let load = load
         loading = Task { [weak self] in
@@ -92,9 +109,28 @@ final class CaptionsModel {
             switch result {
             case .success(let captions):
                 self.captions = captions
+                issue = nil
                 layout = captions?.layout ?? .plan
                 refresh()
             case .failure(let error): issue = error.localizedDescription
+            }
+        }
+    }
+
+    /// Reloads whenever the plan file changes; a file that went away (its volume unplugged, or
+    /// mid-replace) leaves the captions as they are.
+    private func watch(_ movie: URL) {
+        let stamp = stamp
+        let checkEvery = checkEvery
+        watching = Task { [weak self] in
+            var known = await Task.detached { stamp(movie) }.value
+            while !Task.isCancelled {
+                try? await Task.sleep(for: checkEvery)
+                let now = await Task.detached { stamp(movie) }.value
+                guard let self else { return }
+                guard !Task.isCancelled, let now, now != known else { continue }
+                known = now
+                reload()
             }
         }
     }

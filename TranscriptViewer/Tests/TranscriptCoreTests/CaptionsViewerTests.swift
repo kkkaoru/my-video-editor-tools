@@ -94,6 +94,77 @@ struct CaptionsModelTests {
         #expect(model.issue == nil)
     }
 
+    @Test func aReloadReadsTheNewFileAndABadOneKeepsTheCaptionsShown() async throws {
+        let fixture = try CaptionPlanFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        let model = CaptionsModel(checkEvery: .seconds(3600))
+        model.open(fixture.movie)
+        await model.loading?.value
+        #expect(model.captions?.plan.burned == false)
+        let before = model.revision
+        model.hiddenSpeakers = ["a"]
+        let text = try String(contentsOf: fixture.plan, encoding: .utf8)
+        try text.replacingOccurrences(of: "\"burned\": false", with: "\"burned\": true")
+            .write(to: fixture.plan, atomically: true, encoding: .utf8)
+        model.reload()
+        await model.loading?.value
+        #expect(model.captions?.plan.burned == true)
+        #expect(model.hiddenSpeakers == ["a"])
+        #expect(model.revision > before)
+        try "not json".write(to: fixture.plan, atomically: true, encoding: .utf8)
+        model.reload()
+        await model.loading?.value
+        #expect(model.captions?.plan.burned == true)
+        #expect(model.issue?.hasPrefix("字幕プランを読み込めません") == true)
+        try text.write(to: fixture.plan, atomically: true, encoding: .utf8)
+        model.reload()
+        await model.loading?.value
+        #expect(model.captions?.plan.burned == false)
+        #expect(model.issue == nil)
+        try FileManager.default.removeItem(at: fixture.plan)
+        model.reload()
+        await model.loading?.value
+        #expect(model.captions == nil)
+        model.open(nil)
+        model.reload()
+        #expect(model.captions == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func aChangedPlanFileIsReadWithoutReopeningAndAMissingOneIsIgnored() async throws {
+        let fixture = try CaptionPlanFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        let model = CaptionsModel(checkEvery: .milliseconds(5))
+        model.open(fixture.movie)
+        await model.loading?.value
+        #expect(model.captions?.plan.burned == false)
+        let text = try String(contentsOf: fixture.plan, encoding: .utf8)
+        try FileManager.default.removeItem(at: fixture.plan)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(model.captions?.plan.burned == false)
+        try text.replacingOccurrences(of: "\"burned\": false", with: "\"burned\": true")
+            .write(to: fixture.plan, atomically: true, encoding: .utf8)
+        while model.captions?.plan.burned != true {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        model.open(nil)
+        try text.write(to: fixture.plan, atomically: true, encoding: .utf8)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(model.captions == nil)
+    }
+
+    @Test func aStampTellsVersionsApartAndIsNilWithoutAPlan() throws {
+        let fixture = try CaptionPlanFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        let first = DeliveryCaptions.stamp(movie: fixture.movie)
+        #expect(first != nil)
+        #expect(DeliveryCaptions.stamp(movie: fixture.movie) == first)
+        try "x".write(to: fixture.plan, atomically: true, encoding: .utf8)
+        #expect(DeliveryCaptions.stamp(movie: fixture.movie) != first)
+        try FileManager.default.removeItem(at: fixture.plan)
+        #expect(DeliveryCaptions.stamp(movie: fixture.movie) == nil)
+    }
+
     @Test func fillStaysThePlansUntilChangedAndResetsToIt() async throws {
         let fixture = try CaptionPlanFixture()
         defer { #expect(throws: Never.self) { try fixture.remove() } }
@@ -377,6 +448,9 @@ struct CaptionControlsTests {
         try toggle.tap()
         #expect(!model.isShown)
         try controls.inspect().find(button: "字幕の見た目").tap()
+        try controls.inspect().find(button: "字幕を読み込み直す").tap()
+        await model.loading?.value
+        #expect(model.captions != nil)
         // The fixture's placeholder font digest leaves an icon problem to show.
         #expect(throws: Never.self) {
             try controls.inspect().find(ViewType.Image.self) {

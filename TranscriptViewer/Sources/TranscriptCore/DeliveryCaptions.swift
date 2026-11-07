@@ -68,6 +68,22 @@ public final class DeliveryCaptions: Sendable {
 
     public static func planURL(for movie: URL) -> URL { sibling(of: movie, ".captions.json") }
 
+    /// What tells one version of `movie`'s plan from another; nil when there is none.
+    public struct Stamp: Equatable, Sendable {
+        let modified: Date
+        let size: Int
+    }
+
+    public static func stamp(movie: URL) -> Stamp? {
+        var url = planURL(for: movie)
+        url.removeAllCachedResourceValues()
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey]
+        guard let values = try? url.resourceValues(forKeys: keys),
+            let modified = values.contentModificationDate, let size = values.fileSize
+        else { return nil }
+        return Stamp(modified: modified, size: size)
+    }
+
     /// A sibling's bytes; nil when absent. A linked or oversized file throws.
     static func read(_ url: URL) throws -> Data? {
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }

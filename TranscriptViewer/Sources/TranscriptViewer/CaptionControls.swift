@@ -38,6 +38,21 @@ struct CaptionControls: View {
             // Opens below the button, so the settings never cover the video above it.
             .popover(isPresented: $showsStyle, arrowEdge: .bottom, content: styleOptions)
         }
+        if model.movie != nil {
+            Button {
+                model.reload()
+            } label: {
+                Label("字幕を読み込み直す", systemImage: "arrow.clockwise")
+                    .labelStyle(.iconOnly)
+                    .font(.title2)
+                    .frame(width: Chrome.hit, height: Chrome.hit)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .help("字幕プランのファイルを読み込み直す（ファイルが変わると自動でも読み込みます）")
+            .accessibilityLabel("字幕を読み込み直す")
+            .accessibilityIdentifier("captions-reload")
+        }
         if let issue = model.issue ?? model.placementIssue ?? model.captions?.nameplateIssue
             ?? model.captions?.positionIssue
         {
