@@ -57,12 +57,11 @@
 
 ### 4. `make check` の全体合格は未確認
 
-別セッションの未コミット変更により、この記録の時点で `make check` は落ちる。
+修正前の全テスト実行(`replay.quality_check` の直接実行)は、641 ファイル合格、592.5 秒。その後の `make check` は通しで成功していない。
 
-- `tests/test_source_stack.py` の E501 で `ruff check .` が止まる。
-- 未追跡の `src/replay/caption_revision.py` のカバレッジが 53%で、`tests/test_caption_revision.py` も失敗する。
+別セッションが編集中のファイルで途中の失敗があったが、この記録の時点では解消している(`ruff check .` は合格、`tests/test_caption_revision.py` は単独で 60 本合格)。これらは未追跡のままなので、通しの結果はそのセッションの作業に左右される。
 
-このセッションでの確認は、`replay.quality_check` の直接実行と、変更したファイルの ruff、mypy、関連テストに限られる。`test_recording_pipeline` の修正後の per-file カバレッジは、`recording_pipeline.py` 98%、`workflow_parallel.py` 99%(`test_workflow_parallel` と合わせた値)。
+修正後の確認は、変更したファイルの ruff、mypy、関連テストに限られる。per-file カバレッジは `recording_pipeline.py` 98%、`workflow_parallel.py` 99%(`test_workflow_parallel` と合わせた値)。全量での判定は未実施。
 
 ### 5. `--changed` の限界
 
