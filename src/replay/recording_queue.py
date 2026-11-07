@@ -13,7 +13,9 @@ The queue holds no state of its own; each tick derives it from the recording's f
   no status while its tmux window lives (``run`` prepares, possibly for minutes, before locking);
   a launch a reboot cut off has neither and is launched again;
 - ``held``: ``MAX_FAILURES`` launches failed since the shared code last changed; editing the code
-  (a fix) makes it ready again, and a held recording never blocks the ones behind it;
+  (a fix) makes it ready again, and a held recording never blocks the ones behind it. The latest
+  ``SAME_FAILURES`` launches stopping the same way hold it however the code changes, until
+  ``unhold`` or ``redo``: another session's edits used to restart a doomed step for 40 minutes;
 - ``unbound``: no edit configuration yet (a download that has not completed);
 - ``error``: its state could not be read (reported in the row; the others continue);
 - ``ready``: launched in broadcast order, newest first, so a failed recording is retried in its
@@ -41,6 +43,7 @@ import argparse
 import fcntl
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -61,6 +64,8 @@ from replay.stages import StageError, execution_lock
 
 MAX_SLOTS = 3  # 3 pipelines plus a make check froze the 48 GB Mac (2026-10-22)
 MAX_FAILURES = 2
+SAME_FAILURES = 3
+STOP_TAIL_BYTES = 4096
 AUTO_SLOTS = 0  # load_queue's value for "auto"
 PRIORITY_COMMANDS = ("list", "move", "pause", "resume", "pin-order", "auto-order", "urgent")
 DEFAULT_QUEUE = Path("edits/work/recording-pipeline/queue.json")
@@ -163,6 +168,34 @@ def failures(layout: pipelines.Layout, since: float) -> int:
     )
 
 
+def stop_line(log: Path) -> str:
+    """A launch's last log line with its numbers out, so the same stop reads the same."""
+    if not log.is_file():
+        return ""
+    with log.open("rb") as stream:
+        stream.seek(max(0, log.stat().st_size - STOP_TAIL_BYTES))
+        lines = stream.read().decode("utf-8", "replace").strip().splitlines()
+    return re.sub(r"\d+", "#", lines[-1]) if lines else ""
+
+
+def same_failures(layout: pipelines.Layout, since: float) -> int:
+    """How many of the latest launches in a row failed after ``since`` with the same last line."""
+    count, stop = 0, None
+    for name in reversed(launches(layout)):
+        status = layout.directory / f"{name}.status"
+        if (
+            not status.is_file()
+            or status.stat().st_mtime <= since
+            or status.read_text(encoding="utf-8").strip() in ("0", str(pipelines.DRAINED_EXIT))
+        ):
+            break
+        line = stop_line(layout.directory / f"{name}.log")
+        if stop is not None and line != stop:
+            break
+        count, stop = count + 1, line
+    return count
+
+
 def window_alive(directory: Path, name: str) -> bool:
     """The launch's tmux window exists (the socket is relative: macOS limits its path length)."""
     windows = subprocess.run(
@@ -211,7 +244,10 @@ def state(
         return "running", broadcast
     if done(layout):
         return "done", broadcast
-    if failures(layout, max(since, resolved(layout))) >= MAX_FAILURES:
+    if (
+        failures(layout, max(since, resolved(layout))) >= MAX_FAILURES
+        or same_failures(layout, resolved(layout)) >= SAME_FAILURES
+    ):
         return "held", broadcast
     return "ready", broadcast
 

@@ -241,6 +241,51 @@ def test_a_code_change_after_the_failures_retries_a_held_recording(tmp_path: Pat
     assert rows == [{"recording": "2", "state": "launched", "broadcast": 2000, "launch": "v3"}]
 
 
+def stopped(tmp_path: Path, replay_id: str, *lines: str) -> None:
+    """Failed launches whose logs end with these lines."""
+    directory = tmp_path / f"edits/work/recordings/replay-{replay_id}"
+    launched(tmp_path, replay_id, *["1" for _ in lines])
+    for number, line in enumerate(lines, start=1):
+        (directory / f"pipeline-v{number}.log").write_text(f"step: reused\n{line}\n", "utf-8")
+
+
+def test_the_same_stop_again_holds_a_recording_however_the_code_changes(tmp_path: Path) -> None:
+    root = checkout(tmp_path)
+    recording(tmp_path, "2")
+    stopped(tmp_path, "2", "paging failed; see run-111.log", "paging failed; see run-222.log",
+            "paging failed; see run-333.log")  # fmt: skip
+    os.utime(tmp_path / "src/replay/module.py", (3_000, 3_000))
+    rows = queue.tick(
+        queue_file(tmp_path, "2"), defaults(tmp_path), checkout=root, launch=lambda _r: "v4"
+    )
+    assert rows == [{"recording": "2", "state": "held", "broadcast": 2000}]
+    queue.unhold(pipelines.layout_of("2", defaults(tmp_path), root))
+    marker = tmp_path / "edits/work/recordings/replay-2/unhold"
+    os.utime(marker, (4_000, 4_000))
+    rows = queue.tick(
+        queue_file(tmp_path, "2"), defaults(tmp_path), checkout=root, launch=lambda _r: "v4"
+    )
+    assert rows == [{"recording": "2", "state": "launched", "broadcast": 2000, "launch": "v4"}]
+
+
+def test_different_stops_stay_ready_once_the_code_changed(tmp_path: Path) -> None:
+    root = checkout(tmp_path)
+    recording(tmp_path, "2")
+    stopped(tmp_path, "2", "asr failed", "paging failed", "compose failed")
+    os.utime(tmp_path / "src/replay/module.py", (3_000, 3_000))
+    rows = queue.tick(
+        queue_file(tmp_path, "2"), defaults(tmp_path), checkout=root, launch=lambda _r: "v4"
+    )
+    assert rows == [{"recording": "2", "state": "launched", "broadcast": 2000, "launch": "v4"}]
+
+
+def test_a_launch_without_a_log_or_with_an_empty_one_has_no_stop_line(tmp_path: Path) -> None:
+    assert queue.stop_line(tmp_path / "missing.log") == ""
+    empty = tmp_path / "empty.log"
+    empty.write_text("", encoding="utf-8")
+    assert queue.stop_line(empty) == ""
+
+
 def test_unhold_resolves_the_earlier_failures_of_a_held_recording(tmp_path: Path) -> None:
     root = checkout(tmp_path)
     directory = recording(tmp_path, "2")

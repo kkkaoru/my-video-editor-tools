@@ -299,7 +299,9 @@ edits/work/recording-pipeline/DEFAULTS-v1.json` keeps up to `slots` (1-3) queued
 running, newest broadcast first, each launched through `recording_pipeline` in its own tmux
 server, so restarting the runner never stops a pipeline. It derives every state from the
 recording's files (receipts, pipeline lock, launch status); a recording whose last two launches
-failed since `src/replay` last changed is held until the code changes. `"paused": true` in the
+failed since `src/replay` last changed is held until the code changes. Three launches in a row
+ending with the same last line (numbers aside) hold it whatever the code does, until `unhold` or
+`redo`, so that edits elsewhere in `src/replay` cannot keep restarting a step that cannot pass. `"paused": true` in the
 queue stops new launches; `recording_queue add QUEUE ID` appends a recording.
 
 To restart a recording from a chosen point, run `python -m replay.recording_queue redo QUEUE ID
@@ -452,7 +454,8 @@ Normal progress is one `step-ok` per finished step (`done` is its place, such as
 `held`, `error`, `launch-refused` (with the launch's log tail), `intake-failed`,
 `runner-stopped`, `disk-low`, `watch-failed` and `finished`. A failed launch is retried once
 without an event. Every launch reuses finished steps' receipts, so it resumes at the failed step;
-a held recording resumes the same way after a shared-code fix or `recording_queue unhold ID`.
+a held recording resumes the same way after a shared-code fix (with `recording_queue unhold ID`
+after three identical stops) or `recording_queue unhold ID`.
 
 ### Per-video config (`video-config.json`)
 
