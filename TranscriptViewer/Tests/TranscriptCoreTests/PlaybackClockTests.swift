@@ -1,4 +1,5 @@
 import SwiftUI
+import Synchronization
 import Testing
 import ViewInspector
 
@@ -23,6 +24,34 @@ struct PlaybackClockTests {
 
 @MainActor
 struct PlaybackTimeReadoutTests {
+    @Test(.timeLimit(.minutes(1)))
+    func aPausedReadoutRedrawsOnceTheLengthIsKnown() async throws {
+        let fixture = try CaptionPlanFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        try await writeCaptionMovie(fixture.movie)
+        let session = PlaybackSession()
+        defer {
+            session.player.pause()
+            session.stopObserving()
+        }
+        let video = VideoTranscript(
+            title: "t", movieURL: fixture.movie, transcriptURL: fixture.movie, cues: [])
+        session.videos = [video]
+        session.selectedVideoID = video.id
+        session.openSelection()
+        let changed = Mutex(false)
+        withObservationTracking {
+            _ = session.duration
+        } onChange: {
+            changed.withLock { $0 = true }
+        }
+        for _ in 0..<500 where !changed.withLock({ $0 }) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(changed.withLock { $0 })
+        #expect(session.duration > 0)
+    }
+
     @Test func readoutShowsThePlayheadAndLengthToTheMillisecond() throws {
         let fixture = try SummaryFixture()
         defer { #expect(throws: Never.self) { try fixture.remove() } }

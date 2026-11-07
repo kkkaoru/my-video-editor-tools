@@ -280,6 +280,8 @@ final class PlaybackSession {
         videos.first { $0.id == selectedVideoID }
     }
 
+    private var loadedDuration: Double?
+
     var duration: Double {
         if let item = player.currentItem {
             let seconds = item.duration.seconds
@@ -287,7 +289,9 @@ final class PlaybackSession {
                 return seconds
             }
         }
-        return CueTimeline.duration(of: utterances)
+        // Read here so a view showing the length redraws once it is known: the item's own
+        // duration is not observable, and nothing else redraws a paused movie.
+        return loadedDuration ?? CueTimeline.duration(of: utterances)
     }
 
     var sliderUpperBound: Double {
@@ -551,6 +555,7 @@ final class PlaybackSession {
         captions.open(video.isOriginalOnly ? nil : video.movieURL)
         export.open(video.movieURL)
         // An explicit start (search hit) wins over the saved position.
+        loadedDuration = nil
         pendingResume =
             seconds == nil && positions[PlaybackResume.key(for: video.movieURL)] != nil
             ? video.id : nil
@@ -622,7 +627,6 @@ final class PlaybackSession {
     /// Opens the movie paused at its saved position once its duration is known, unless the
     /// user sought or switched meanwhile.
     private func resume(_ asset: AVURLAsset, movie: URL) async {
-        guard pendingResume == movie else { return }
         let duration: Double
         do {
             duration = try await asset.load(.duration).seconds
@@ -630,7 +634,9 @@ final class PlaybackSession {
             if pendingResume == movie { pendingResume = nil }
             return
         }
-        guard pendingResume == movie, !Task.isCancelled else { return }
+        guard !Task.isCancelled else { return }
+        if openedVideoID == movie { loadedDuration = duration }
+        guard pendingResume == movie else { return }
         pendingResume = nil
         let start = PlaybackResume.start(
             saved: positions[PlaybackResume.key(for: movie)], duration: duration)
