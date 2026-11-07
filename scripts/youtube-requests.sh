@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Take YouTube URLs to HLS unattended: docs/operations.md, "From a YouTube URL to HLS, unattended".
-# Usage: scripts/youtube-requests.sh [--accept-provisional] URL [URL ...]
+# Usage: scripts/youtube-requests.sh [--accept-provisional] [--cookies-from-browser BROWSER[:PROFILE]] URL [URL ...]
 #        scripts/youtube-requests.sh status   where each recording is, with step percentages
 #        scripts/youtube-requests.sh watch    wait for the next new events, print them and exit
 set -euo pipefail

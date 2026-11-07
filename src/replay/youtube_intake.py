@@ -11,6 +11,8 @@ download, ``docs/operations.md``):
   on disk: a pipeline started on a provisional copy is stranded when the archive replaces it.
   ``--accept-provisional`` queues the copy YouTube serves now instead, and then nothing replaces
   it: that recording's edits stay bound to that copy.
+  ``--cookies-from-browser BROWSER[:PROFILE]`` lets yt-dlp read that signed-in session for a
+  members-only video; the cookies never pass through this process or its arguments.
 
 A video without a ``video-config.json`` gets one from its measured frame: a portrait source keeps
 its frame, a landscape one is cropped to 9:16 around the character. Write the file first to choose
@@ -66,6 +68,7 @@ def wait_for_original(
     root: Path,
     ffmpeg_directory: Path,
     accept_provisional: bool = False,
+    cookies_from_browser: str | None = None,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Path:
     """Download until the wanted original is there; a failed attempt resumes at the next one."""
@@ -79,7 +82,10 @@ def wait_for_original(
         try:
             with DOWNLOADS:
                 youtube_original.download_verified(
-                    url=url, root=root, ffmpeg_directory=ffmpeg_directory
+                    url=url,
+                    root=root,
+                    ffmpeg_directory=ffmpeg_directory,
+                    cookies_from_browser=cookies_from_browser,
                 )
         except FAILURES as error:
             print(f"{video_id}: attempt {attempt + 1}: {error}", flush=True)
@@ -117,6 +123,7 @@ def intake(
     queue: Path,
     checkout: Path,
     accept_provisional: bool = False,
+    cookies_from_browser: str | None = None,
     sleep: Callable[[float], None] = time.sleep,
 ) -> str:
     """One video: its original, its settings and edit configuration, its place in the queue."""
@@ -125,6 +132,7 @@ def intake(
         root=root,
         ffmpeg_directory=ffmpeg_directory,
         accept_provisional=accept_provisional,
+        cookies_from_browser=cookies_from_browser,
         sleep=sleep,
     )
     recording = f"youtube-{video_id_of(url)}"
@@ -153,6 +161,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--ffmpeg-directory", type=Path, required=True)
     parser.add_argument("--accept-provisional", action="store_true")
+    parser.add_argument("--cookies-from-browser")
     parser.add_argument("urls", nargs="+")
     args = parser.parse_args(argv)
     checkout = Path.cwd().resolve()
@@ -166,6 +175,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 queue=args.queue,
                 checkout=checkout,
                 accept_provisional=args.accept_provisional,
+                cookies_from_browser=args.cookies_from_browser,
             )
             for url in args.urls
         }

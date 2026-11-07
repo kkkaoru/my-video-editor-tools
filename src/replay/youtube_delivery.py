@@ -3,6 +3,7 @@
 import fcntl
 import json
 import math
+import re
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,9 @@ from replay.recordings import record
 JST = timezone(timedelta(hours=9))
 # Browsers whose signed-in session yt-dlp may read (members-only videos); never a cookie file.
 BROWSERS = frozenset({"brave", "chrome", "chromium", "edge", "firefox", "safari"})
+# BROWSER:PROFILE names a profile, never a path. Without one yt-dlp reads whichever profile wrote
+# cookies last, and only one may hold the membership (2026-11-07).
+BROWSER_PROFILE = re.compile(r"[A-Za-z0-9 _-]+")
 
 
 def source_stem(video_id: str, metadata: object) -> str:
@@ -52,8 +56,10 @@ def new_edit_directory(root: Path, *, video_id: str, metadata: object) -> Path:
 
 
 def _yt_dlp(cookies_from_browser: str | None) -> list[str]:
-    if cookies_from_browser is not None and cookies_from_browser not in BROWSERS:
-        raise ReplayError("Unsupported browser for signed-in YouTube access")
+    if cookies_from_browser is not None:
+        browser, separator, profile = cookies_from_browser.partition(":")
+        if browser not in BROWSERS or (separator and not BROWSER_PROFILE.fullmatch(profile)):
+            raise ReplayError("Unsupported browser for signed-in YouTube access")
     common = ["yt-dlp", "--ignore-config", "--js-runtimes", "node", "--no-playlist"]
     if cookies_from_browser is not None:
         common += ["--cookies-from-browser", cookies_from_browser]

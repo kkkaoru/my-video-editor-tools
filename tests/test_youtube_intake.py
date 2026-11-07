@@ -117,6 +117,34 @@ def test_intake_binds_once_and_queues_and_main_reports_failures(
     assert capsys.readouterr().err == "https://www.youtube.com/watch?v=abcdefghijk: broken\n"
 
 
+def test_the_signed_in_browser_reaches_the_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    queue = tmp_path / "queue.json"
+    queue.write_text(
+        json.dumps({"version": 1, "slots": 2, "paused": False, "recordings": []}),
+        encoding="utf-8",
+    )
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    seen: list[object] = []
+
+    def download(**kwargs: object) -> Path:
+        seen.append(kwargs["cookies_from_browser"])
+        return original(root, provisional=False)
+
+    monkeypatch.setattr(youtube_original, "download_verified", download)
+    monkeypatch.setattr(youtube_intake, "measured_config", lambda _original: {"version": 1})
+    monkeypatch.setattr(edit_completion, "create_youtube_config", lambda root, **_kwargs: root)
+    monkeypatch.chdir(checkout)
+    arguments = ["--queue", str(queue), "--root", str(root), "--ffmpeg-directory", str(tmp_path),
+                 "--cookies-from-browser", "chrome:Default"]  # fmt: skip
+    assert youtube_intake.main([*arguments, URL]) == 0
+    assert seen == ["chrome:Default"]
+
+
 @pytest.mark.parametrize(
     ("width", "height", "orientation"),
     [

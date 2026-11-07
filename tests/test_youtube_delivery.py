@@ -7,6 +7,7 @@ import pytest
 
 from replay.core import ReplayError
 from replay.youtube_delivery import (
+    _yt_dlp,
     backfill_channel,
     download_original,
     main,
@@ -192,6 +193,19 @@ def test_signed_in_browser_session_reaches_both_calls(
             ffmpeg_directory=Path("/ffmpeg"),
             cookies_from_browser="cookies.txt",
         )
+
+
+def test_a_browser_profile_is_a_name_and_never_a_path() -> None:
+    assert _yt_dlp("chrome:Default")[-2:] == ["--cookies-from-browser", "chrome:Default"]
+    assert _yt_dlp("chrome:Profile 1")[-2:] == ["--cookies-from-browser", "chrome:Profile 1"]
+    with pytest.raises(ReplayError, match="browser"):
+        _yt_dlp("chrome:/Users/someone/cookies")
+    with pytest.raises(ReplayError, match="browser"):
+        _yt_dlp("chrome:")
+    with pytest.raises(ReplayError, match="browser"):
+        _yt_dlp("chrome:Default::container")
+    with pytest.raises(ReplayError, match="browser"):
+        _yt_dlp("cookies.txt:Default")
 
 
 def test_main_passes_the_browser(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

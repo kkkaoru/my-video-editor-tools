@@ -398,7 +398,10 @@ Measures, limits and the 10/28 evaluation: [voice repair](voice-repair.md#comput
 and `watch` subcommands run the two watcher commands below. It runs the
 queue runner (once) and an intake in their own `tmux-job`s, on a queue holding only requested
 recordings, so paused backlog entries are not launched. The intake writes a measured
-`video-config.json` when there is none; write the file first to choose otherwise. The commands:
+`video-config.json` when there is none; write the file first to choose otherwise. For a
+members-only video add `--cookies-from-browser BROWSER[:PROFILE]`, naming the profile that holds
+the membership: yt-dlp reads that signed-in session itself, and without a profile it reads
+whichever one wrote cookies last. The commands:
 
 ```bash
 .venv/bin/python -m replay.recording_queue run --queue Q --defaults edits/work/recording-pipeline/DEFAULTS-v1.json
