@@ -32,6 +32,8 @@ def valid_data() -> dict[str, object]:
             "syllable_spans": [],
             "rhythm_spans": [],
             "hold_spans": [],
+            "anchors": [],
+            "contour_spans": [],
         },
         "section": {"slope": 0.9, "intercept": 42.0, "pre_roll": 1.0, "length": 20.0},
         "mix": {
@@ -127,6 +129,21 @@ def test_hold_spans_are_read_as_pairs() -> None:
     assert isinstance(data["align"], dict)
     data["align"]["hold_spans"] = [[10.5, 11]]
     assert parse_cover_config(data, root=Path("/song")).align.hold_spans == ((10.5, 11.0),)
+
+
+def test_anchors_may_land_earlier_than_their_source() -> None:
+    data = valid_data()
+    assert isinstance(data["align"], dict)
+    data["align"]["anchors"] = [[2, 1.5]]
+    assert parse_cover_config(data, root=Path("/song")).align.anchors == ((2.0, 1.5),)
+
+
+def test_contour_spans_must_run_forward() -> None:
+    data = valid_data()
+    assert isinstance(data["align"], dict)
+    data["align"]["contour_spans"] = [[2, 1.5]]
+    with pytest.raises(ReplayError, match="contour_spans must run forward"):
+        parse_cover_config(data, root=Path("/song"))
 
 
 def test_rejects_rhythm_spans_under_their_own_name() -> None:

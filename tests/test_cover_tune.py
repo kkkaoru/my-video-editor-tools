@@ -40,6 +40,8 @@ def make_config(root: Path) -> CoverConfig:
                 "syllable_spans": [],
                 "rhythm_spans": [],
                 "hold_spans": [],
+                "anchors": [],
+                "contour_spans": [],
             },
             "section": {"slope": 1, "intercept": 1, "pre_roll": 1, "length": 1},
             "mix": {
@@ -145,11 +147,11 @@ def test_soften_hot_slides_touches_only_a_loud_slide(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     notes = [
-        Note(a=0, b=9, c=60.0, s=1.5),
-        Note(a=10, b=19, c=60.0, s=1.5),
-        Note(a=20, b=29, c=60.0, s=1.5),
-        Note(a=30, b=39, c=60.0, s=1.5),
-        Note(a=40, b=49, c=60.0, s=1.5),
+        Note(a=0, b=9, c=60.0, t=60, s=1.5),
+        Note(a=10, b=19, c=60.0, t=62, s=1.5),
+        Note(a=20, b=29, c=60.0, t=64, s=1.5),
+        Note(a=30, b=39, c=60.0, t=65, s=1.5),
+        Note(a=40, b=49, c=60.0, t=67, s=1.5),
     ]
     midi = np.full(50, 60.0)
     midi[30:40] = np.linspace(60.0, 62.0, 10)
@@ -160,6 +162,84 @@ def test_soften_hot_slides_touches_only_a_loud_slide(
     assert capsys.readouterr().out == "hot slide 0.30-0.39 rms -6.0 shift +1.50 -> +0.50\n"
 
 
+def test_soften_hot_slides_keeps_the_start_of_a_held_tone(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    notes = [Note(a=0, b=9, c=60.0, t=62, s=1.5), Note(a=11, b=30, c=60.0, t=62, s=1.2)]
+    midi = np.full(31, 60.0)
+    midi[0:10] = np.linspace(60.0, 62.0, 10)
+    cover_tune.soften_hot_slides(notes, midi=midi, source=np.full(441 * 31, 0.5))
+    assert [note.s for note in notes] == [1.5, 1.2]
+    assert capsys.readouterr().out == ""
+
+
+def test_hold_note_tails_keeps_a_short_off_scale_step_on_the_held_note() -> None:
+    key = GuideKey(tune=0.0, root=0, scale=(0, 2, 4, 5, 7, 9, 11))
+    held = Note(a=0, b=20, c=65.0, t=65, s=0.0)
+    tail = Note(a=21, b=29, c=65.6, t=66, s=0.34)
+    cover_tune.hold_note_tails([held, tail], key=key)
+    assert tail.t == 65
+    assert tail.s == pytest.approx(-0.51)
+
+
+def test_hold_note_tails_leaves_a_note_on_the_scale() -> None:
+    key = GuideKey(tune=0.0, root=0, scale=(0, 2, 4, 5, 7, 9, 11))
+    held = Note(a=0, b=20, c=64.0, t=64, s=0.0)
+    tail = Note(a=21, b=29, c=65.0, t=65, s=0.0)
+    cover_tune.hold_note_tails([held, tail], key=key)
+    assert tail.t == 65
+    assert tail.s == 0.0
+
+
+def test_find_glides_reads_a_tail_over_a_steady_guide() -> None:
+    midi = np.array([60.0] * 20 + [62.5, 61.5] * 10 + [np.nan] * 5)
+    notes = [Note(a=0, b=19, c=60.0, t=60, s=0.5, off=0.0)]
+    key = GuideKey(tune=0.0, root=0, scale=(0, 2, 4, 5, 7, 9, 11))
+    glides = cover_tune.find_glides(
+        notes, midi=midi, guide=np.full(45, 62.0), frame_map=np.arange(45), key=key
+    )
+    assert [(g.a, g.b, g.c, g.t, g.s) for g in glides] == [(20, 39, 62.0, 62, 0.0)]
+
+
+def test_find_glides_leaves_a_tail_after_an_uncorrected_note() -> None:
+    midi = np.array([60.0] * 20 + [62.5, 61.5] * 10 + [np.nan] * 5)
+    notes = [Note(a=0, b=19, c=60.0, t=60, s=0.0, off=0.0)]
+    key = GuideKey(tune=0.0, root=0, scale=(0, 2, 4, 5, 7, 9, 11))
+    glides = cover_tune.find_glides(
+        notes, midi=midi, guide=np.full(45, 62.0), frame_map=np.arange(45), key=key
+    )
+    assert glides == []
+
+
+def test_find_glides_leaves_a_tail_over_a_moving_guide() -> None:
+    midi = np.array([60.0] * 20 + [62.5, 61.5] * 10 + [np.nan] * 5)
+    notes = [Note(a=0, b=19, c=60.0, t=60, s=0.5, off=0.0)]
+    key = GuideKey(tune=0.0, root=0, scale=(0, 2, 4, 5, 7, 9, 11))
+    guide = np.linspace(60.0, 64.0, 45)
+    glides = cover_tune.find_glides(notes, midi=midi, guide=guide, frame_map=np.arange(45), key=key)
+    assert glides == []
+
+
+def test_find_glides_gives_a_start_without_a_guide_to_the_tone_it_runs_into() -> None:
+    midi = np.array([64.5, 63.5] * 10 + [64.0] * 20)
+    notes = [Note(a=20, b=39, c=64.0, t=65, s=0.85, off=0.0)]
+    key = GuideKey(tune=0.0, root=0, scale=(0, 2, 4, 5, 7, 9, 11))
+    glides = cover_tune.find_glides(
+        notes, midi=midi, guide=np.full(40, np.nan), frame_map=np.arange(40), key=key
+    )
+    assert [(g.a, g.b, g.c, g.t, g.s) for g in glides] == [(0, 19, 64.0, 65, 0.85)]
+
+
+def test_find_glides_skips_a_run_too_short_to_read() -> None:
+    midi = np.array([64.5, 63.5] * 2 + [64.0] * 20)
+    notes = [Note(a=4, b=23, c=64.0, t=65, s=0.85, off=0.0)]
+    key = GuideKey(tune=0.0, root=0, scale=(0, 2, 4, 5, 7, 9, 11))
+    glides = cover_tune.find_glides(
+        notes, midi=midi, guide=np.full(24, np.nan), frame_map=np.arange(24), key=key
+    )
+    assert glides == []
+
+
 def test_assign_targets_trusts_a_held_note_the_guide_partly_lost() -> None:
     guide = np.array([69.0] * 5 + [np.nan] * 5)
     note = Note(a=0, b=9, c=69.0)
@@ -168,10 +248,127 @@ def test_assign_targets_trusts_a_held_note_the_guide_partly_lost() -> None:
     assert note.g == 69.0
 
 
+def test_bridge_pitch_blips_fills_frames_that_jump_and_come_back() -> None:
+    midi = np.array([64.5, 64.4, 65.6, 65.6, 65.6, 64.0, 64.1])
+    bridged = cover_tune.bridge_pitch_blips(midi)
+    assert bridged.round(2).tolist() == [64.5, 64.4, 64.3, 64.2, 64.1, 64.0, 64.1]
+    assert midi[2] == 65.6
+
+
+def test_bridge_pitch_blips_keeps_a_real_step_and_a_gap() -> None:
+    step = np.array([60.0, 60.0, 62.0, 62.0, 62.0, 62.0, 62.0])
+    gap = np.array([60.0, np.nan, 60.0, 60.0])
+    assert cover_tune.bridge_pitch_blips(step).tolist() == step.tolist()
+    assert cover_tune.bridge_pitch_blips(gap)[[0, 2, 3]].tolist() == [60.0, 60.0, 60.0]
+
+
+def test_bridge_pitch_blips_keeps_a_jump_longer_than_a_blip() -> None:
+    midi = np.array([60.0, 62.0, 62.0, 62.0, 62.0, 60.0])
+    assert cover_tune.bridge_pitch_blips(midi).tolist() == midi.tolist()
+
+
+def test_voiced_notes_drops_a_note_read_from_a_room_tail() -> None:
+    levels = np.array([-5.0] * 10 + [-50.0] * 10)
+    kept = Note(a=0, b=9, c=60.0)
+    assert cover_tune.voiced_notes([kept, Note(a=10, b=19, c=60.0)], levels=levels) == [kept]
+
+
+def test_guide_contour_reads_the_guide_where_the_frame_lands_within_the_limit() -> None:
+    midi = np.full(6, 60.0)
+    guide = np.array([60.0, 60.0, 60.5, 61.0, 65.0, 60.0])
+    contour = cover_tune.guide_contour(
+        midi, guide=guide, landing=np.arange(6.0) + 1, spans=((0.01, 0.04),)
+    )
+    assert contour[[1, 2, 3]].tolist() == [0.5, 1.0, 1.5]
+    assert np.isnan(contour[[0, 4, 5]]).all()
+
+
+def test_shift_curve_flattens_through_a_misread_between_notes_of_one_tone() -> None:
+    notes = [Note(a=0, b=19, c=60.0, t=60, s=0.5), Note(a=23, b=40, c=60.0, t=60, s=0.5)]
+    midi = np.full(41, 60.0)
+    midi[15:20] = 59.0
+    midi[20:23] = 57.0
+    midi[23:28] = 59.0
+    curve = cover_tune.shift_curve(notes, frames=np.arange(41), midi=midi)
+    assert curve[20:23].round(3).tolist() == [1.35, 1.35, 1.35]
+
+
+def test_shift_curve_leaves_a_misread_between_different_tones_to_the_corners() -> None:
+    notes = [Note(a=0, b=19, c=60.0, t=60, s=0.5), Note(a=23, b=40, c=60.0, t=61, s=0.5)]
+    midi = np.full(41, 60.0)
+    midi[15:20] = 59.0
+    midi[20:23] = 57.0
+    midi[23:28] = 59.0
+    curve = cover_tune.shift_curve(notes, frames=np.arange(41), midi=midi)
+    assert curve[21].round(3) == 0.5
+
+
+def test_shift_curve_does_not_read_an_unvoiced_gap_as_a_misread() -> None:
+    notes = [Note(a=0, b=19, c=60.0, t=60, s=0.5), Note(a=23, b=40, c=60.0, t=60, s=0.5)]
+    midi = np.full(41, 60.0)
+    midi[20:23] = np.nan
+    curve = cover_tune.shift_curve(notes, frames=np.arange(41), midi=midi)
+    assert curve[21].round(3) == 0.5
+    assert int(np.isnan(curve).sum()) == 0
+
+
+def test_shift_curve_takes_the_contour_where_it_is_named() -> None:
+    notes = [Note(a=0, b=8, c=60.0, s=1.0)]
+    contour = np.array([np.nan] * 3 + [-1.0] * 3 + [np.nan] * 3)
+    curve = cover_tune.shift_curve(
+        notes, frames=np.arange(9), midi=np.full(9, 60.0), contour=contour
+    )
+    assert curve[[1, 4, 7]].round(3).tolist() == [1.0, -1.0, 1.0]
+
+
 def test_shift_curve_is_flat_on_notes_and_linear_between() -> None:
     notes = [Note(a=0, b=2, c=60.0, s=1.0), Note(a=6, b=8, c=60.0, s=-1.0)]
-    curve = cover_tune.shift_curve(notes, frames=np.arange(9))
+    curve = cover_tune.shift_curve(notes, frames=np.arange(9), midi=np.full(9, 60.0))
     assert curve.round(3).tolist() == [0.667, 1.0, 0.833, 0.5, 0.0, -0.5, -0.833, -1.0, -0.667]
+
+
+def test_shift_curve_takes_the_wobble_out_of_a_held_tone() -> None:
+    notes = [Note(a=0, b=19, c=60.0, s=1.0)]
+    midi = np.array([60.0] * 10 + [61.0] * 10)
+    curve = cover_tune.shift_curve(notes, frames=np.arange(20), midi=midi)
+    assert curve[3:6].round(3).tolist() == [1.0, 1.0, 1.0]
+    assert curve[14:17].round(3).tolist() == [0.15, 0.15, 0.15]
+
+
+def test_shift_curve_keeps_a_short_note_flat() -> None:
+    notes = [Note(a=0, b=9, c=60.0, s=1.0)]
+    midi = np.array([60.0] * 5 + [61.0] * 5)
+    curve = cover_tune.shift_curve(notes, frames=np.arange(10), midi=midi)
+    assert curve[1:9].round(3).tolist() == [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+
+
+def test_shift_curve_pulls_a_run_in_the_shift_would_push_further_away() -> None:
+    notes = [Note(a=10, b=29, c=60.0, s=1.0)]
+    midi = np.array([np.nan] * 3 + [63.0] * 7 + [60.0] * 20)
+    curve = cover_tune.shift_curve(notes, frames=np.arange(30), midi=midi)
+    assert curve[1:2].round(3).tolist() == [1.0]
+    assert curve[4:7].round(3).tolist() == [-1.5, -1.5, -1.5]
+    assert curve[15:18].round(3).tolist() == [1.0, 1.0, 1.0]
+
+
+def test_shift_curve_leaves_a_scoop_its_shift_already_helps() -> None:
+    notes = [Note(a=10, b=29, c=60.0, s=1.0)]
+    midi = np.array([58.0] * 10 + [60.0] * 20)
+    curve = cover_tune.shift_curve(notes, frames=np.arange(30), midi=midi)
+    assert curve[1:8].round(3).tolist() == [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+
+
+def test_shift_curve_stops_a_run_in_at_the_previous_note() -> None:
+    notes = [Note(a=0, b=9, c=63.0, s=0.5), Note(a=10, b=29, c=60.0, s=1.0)]
+    midi = np.array([63.0] * 10 + [60.0] * 20)
+    curve = cover_tune.shift_curve(notes, frames=np.arange(30), midi=midi)
+    assert curve[1:8].round(3).tolist() == [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
+
+
+def test_pitchmap_text_delays_each_shift_by_the_tools_lead() -> None:
+    assert cover_tune.pitchmap_text(np.array([0.5, 0.6, 0.7, 0.8]), frames=np.arange(4)) == (
+        "0 0.5000\n4851 0.5000\n5733 0.7000\n"
+    )
 
 
 def test_phrase_moves_moves_each_phrase_by_its_residual() -> None:
@@ -549,7 +746,8 @@ def test_tune_runs_every_step_and_saves_the_plan(
     assert plan["scale"] == [0, 2, 4, 5, 7, 9, 11]
     assert plan["out"][:3] == [0.0, 0.01, 0.02]
     pitchmap = (render / "pitchmap.txt").read_text(encoding="utf-8")
-    assert pitchmap.startswith("0 0.0000\n882 0.0000\n")
+    assert pitchmap.startswith("0 0.0000\n4851 0.0000\n5733 0.0000\n")
+    assert plan["curve"][:2] == [0.0, 0.0]
     assert ffmpeg_calls[0][:3] == ("-i", str(tmp_path / "s.mp4"), "-vn")
     assert tool_calls[0][:7] == (
         "rubberband",
@@ -563,8 +761,9 @@ def test_tune_runs_every_step_and_saves_the_plan(
     assert read == ["a.wav", "aca-mono.wav", "lead-tuned.wav", "lead-raw.wav"]
     assert written == ["aca-dry.wav", "lead-raw.wav", "lead.wav"]
     assert capsys.readouterr().out.endswith(
-        "notes 2 phrases 2\nvoice breaks repaired 1, room gap cut up to 4.0 dB\n"
+        "voice breaks repaired 1, room gap cut up to 4.0 dB\n"
         "timing pieces 2, moves up to 0.000 s\n"
+        "pitch shift rms 0.000 max 0.00\nnotes 2 glides 0 phrases 2\n"
         "band max cut 1.0 dB, ride threshold -2.0 dBFS, ride max 3.0 dB\n"
     )
 
@@ -621,6 +820,19 @@ def test_rhythm_offsets_follow_a_guide_note_of_the_same_pitch_class() -> None:
         count=100,
     )
     assert offsets[[0, 99]].tolist() == pytest.approx([0.05, 0.05])
+
+
+def test_rhythm_offsets_let_an_anchor_replace_what_was_found_near_it() -> None:
+    silence = np.zeros(13230)
+    offsets = cover_tune.rhythm_offsets(
+        silence,
+        silence,
+        voice_notes=[Note(a=50, b=60, c=60.0)],
+        guide_notes=[Note(a=55, b=65, c=60.0)],
+        count=100,
+        anchors=((0.52, 0.5),),
+    )
+    assert offsets[[0, 99]].tolist() == pytest.approx([-0.02, -0.02])
 
 
 def test_rhythm_offsets_drop_a_pair_that_would_run_backward() -> None:
@@ -692,9 +904,11 @@ def test_follow_offsets_use_rhythm_inside_its_span_and_syllables_elsewhere(
         voice_notes: list[Note],
         guide_notes: list[Note],
         count: int,
+        anchors: tuple[tuple[float, float], ...],
     ) -> NDArray[np.float64]:
         assert voice_notes == []
         assert guide_notes == []
+        assert anchors == ()
         return np.full(count, 0.05)
 
     monkeypatch.setattr(cover_tune, "read_mono", fake_read)
@@ -734,9 +948,11 @@ def test_follow_offsets_stay_zero_outside_a_lone_rhythm_span(
         voice_notes: list[Note],
         guide_notes: list[Note],
         count: int,
+        anchors: tuple[tuple[float, float], ...],
     ) -> NDArray[np.float64]:
         assert voice_notes == []
         assert guide_notes == []
+        assert anchors == ()
         return np.full(count, 0.05)
 
     monkeypatch.setattr(cover_tune, "read_mono", fake_read)

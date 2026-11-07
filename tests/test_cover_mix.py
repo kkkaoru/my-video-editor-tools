@@ -36,6 +36,8 @@ def make_config(root: Path) -> CoverConfig:
                 "syllable_spans": [],
                 "rhythm_spans": [],
                 "hold_spans": [],
+                "anchors": [],
+                "contour_spans": [],
             },
             "section": {"slope": 0.8, "intercept": 40.0, "pre_roll": 1.0, "length": 10.0},
             "mix": {

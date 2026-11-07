@@ -6,6 +6,7 @@ A pass means no such fault was measured, not that the mix sounds good.
 
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,9 +17,11 @@ from replay.core import ReplayError
 from replay.cover_audio import SAMPLE_RATE, Floats, read_mono, run_tool
 from replay.cover_captions import HOP, energy, fitted_lines, layout_file
 from replay.cover_config import CoverConfig
-from replay.cover_tune import sounding
+from replay.cover_pitch import RATE, to_midi, yin
+from replay.cover_tune import MAX_SHIFT, sounding
 from replay.cover_verify import read_plan
 from replay.cover_video import lead_cues, read_cues
+from replay.recordings import is_record
 
 Span = tuple[float, float]
 Bands = tuple[Span, ...]
@@ -42,6 +45,9 @@ TILT_LOW_BAND_HZ = (1500.0, 2100.0)
 TILT_HIGH_BAND_HZ = (2100.0, 3600.0)
 SQUEEZE_PERCENTILE = 1
 CAPTION_REACH_SECONDS = 0.3
+LAG_REACH_FRAMES = 30
+LAG_MS_PER_FRAME = 10.0
+LAG_ERROR_DECIMALS = 6
 
 # A sound under this margin over the backing's voice band was heard as buried.
 MIN_BODY_MARGIN_DB = 11.0
@@ -58,6 +64,7 @@ MAX_TILT_DB = 3.5
 # The tuner stretches or squeezes a sounding frame 20% at most, so this rate is its own edge.
 MIN_SOUNDING_RATE = 0.79
 MAX_EDGE_ERROR_MS = 60.0
+MAX_SHIFT_LAG_MS = 20.0
 MIN_CAPTION_LEAD_MS = 40.0
 MAX_CAPTION_LEAD_MS = 200.0
 MAX_CAPTION_OVERLAP_SECONDS = 0.0
@@ -73,6 +80,8 @@ class Stems:
     lead: Floats
     guide: Floats
     dry: Floats
+    shift: Floats
+    curve: Floats
     times: Floats
     peak: float
     lines: list[Span]
@@ -289,6 +298,34 @@ def squeeze_rule(*, dry: Floats, times: Floats) -> Result:
     return Result("squeezed_sound", rate, MIN_SOUNDING_RATE, rate >= MIN_SOUNDING_RATE)
 
 
+def measured_shift(tuned: Path, *, dry: Path) -> Floats:
+    """Semitones the tuner really moved each frame, without a detector's octave slips."""
+    before = to_midi(yin(read_mono(dry, RATE)))
+    after = to_midi(yin(read_mono(tuned, RATE)))
+    count = min(len(before), len(after))
+    shift = after[:count] - before[:count]
+    shift[np.abs(shift) > 2 * MAX_SHIFT] = np.nan
+    return shift
+
+
+def _lag_error(lag: int, *, measured: Floats, curve: Floats) -> tuple[float, int]:
+    """Mismatch at one lag, so that a tie goes to the smallest lag."""
+    count = min(len(measured), len(curve)) - abs(lag)
+    moved = measured[max(lag, 0) :][:count]
+    meant = curve[max(-lag, 0) :][:count]
+    return round(float(np.nanmean((moved - meant) ** 2)), LAG_ERROR_DECIMALS), abs(lag)
+
+
+def shift_lag_rule(shift: Floats, *, curve: Floats) -> Result:
+    """Whether each pitch shift lands on the note it was meant for, or on its neighbour's tail."""
+    lag = min(
+        range(-LAG_REACH_FRAMES, LAG_REACH_FRAMES + 1),
+        key=lambda item: _lag_error(item, measured=shift, curve=curve),
+    )
+    worst = abs(lag) * LAG_MS_PER_FRAME
+    return Result("shift_lag", worst, MAX_SHIFT_LAG_MS, worst <= MAX_SHIFT_LAG_MS)
+
+
 def _nearest_errors(voice: list[int], guide: list[int]) -> list[float]:
     """Absolute distance in milliseconds from each voice edge to the guide's nearest, if close."""
     if not voice or not guide:
@@ -370,6 +407,7 @@ def evaluate(stems: Stems) -> list[Result]:
         backing_top_rule(stems.backing, source=stems.backing_source),
         tilt_rule(stems.lead, dry=stems.dry, times=stems.times, lines=stems.lines),
         squeeze_rule(dry=stems.dry, times=stems.times),
+        shift_lag_rule(stems.shift, curve=stems.curve),
         timing_rule(stems.lead, guide=stems.guide, lines=stems.lines),
         *caption_lead_rules(
             stems.lead, lines=stems.lines, cue_spans=stems.cue_spans, fps=stems.fps
@@ -383,6 +421,15 @@ def read_peak(path: Path) -> float:
     return float(np.abs(np.frombuffer(pcm, dtype="<f4")).max())
 
 
+def read_curve(path: Path) -> Floats:
+    """The semitone shift the tuner meant for each frame."""
+    plan = json.loads(path.read_text(encoding="utf-8"))
+    curve = plan.get("curve") if is_record(plan) else None
+    if not isinstance(curve, list):
+        raise ReplayError(f"Run the tune stage again, the plan has no curve: {path}")
+    return np.array(curve, dtype=np.float64)
+
+
 def load_stems(config: CoverConfig) -> Stems:
     """The finished mix's stems and the display timing the video uses."""
     render = config.paths.render_dir
@@ -394,6 +441,8 @@ def load_stems(config: CoverConfig) -> Stems:
         lead=read_mono(render / "lead.wav"),
         guide=read_mono(render / "guide-sec.wav"),
         dry=read_mono(render / "aca-dry.wav"),
+        shift=measured_shift(render / "lead-tuned.wav", dry=render / "aca-dry.wav"),
+        curve=read_curve(render / "plan.json"),
         times=times,
         peak=read_peak(render / "mix.wav"),
         lines=fitted_lines(config),

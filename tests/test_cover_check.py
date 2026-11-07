@@ -48,6 +48,8 @@ def make_config(root: Path) -> CoverConfig:
                 "syllable_spans": [],
                 "rhythm_spans": [],
                 "hold_spans": [],
+                "anchors": [],
+                "contour_spans": [],
             },
             "section": {"slope": 1, "intercept": 1, "pre_roll": 1, "length": 1},
             "mix": {
@@ -256,6 +258,55 @@ def test_squeeze_rule_fails_a_squeezed_sound() -> None:
     assert result.value == pytest.approx(0.5, abs=1e-6)
 
 
+def test_shift_lag_rule_passes_a_shift_on_its_note() -> None:
+    curve = np.r_[np.zeros(100), np.ones(100)]
+    assert cover_check.shift_lag_rule(curve.copy(), curve=curve) == Result(
+        "shift_lag", 0.0, 20.0, True
+    )
+
+
+def test_shift_lag_rule_fails_a_shift_arriving_early() -> None:
+    curve = np.r_[np.zeros(100), np.ones(100)]
+    shift = np.r_[np.zeros(90), np.ones(110)]
+    assert cover_check.shift_lag_rule(shift, curve=curve) == Result("shift_lag", 100.0, 20.0, False)
+
+
+def test_shift_lag_rule_fails_a_shift_arriving_late() -> None:
+    curve = np.r_[np.zeros(100), np.ones(100)]
+    shift = np.r_[np.zeros(110), np.ones(90)]
+    assert cover_check.shift_lag_rule(shift, curve=curve) == Result("shift_lag", 100.0, 20.0, False)
+
+
+def test_shift_lag_rule_passes_when_nothing_moved() -> None:
+    assert cover_check.shift_lag_rule(np.zeros(200), curve=np.zeros(200)) == Result(
+        "shift_lag", 0.0, 20.0, True
+    )
+
+
+def test_measured_shift_reads_the_change_and_drops_an_octave_slip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    times = np.arange(16000) / 16000
+    low = 0.5 * np.sin(2 * np.pi * 220.0 * times)
+    high = 0.5 * np.sin(2 * np.pi * 220.0 * 2 ** (1 / 12) * times)
+    octave = 0.5 * np.sin(2 * np.pi * 440.0 * times[:8000])
+    stems = {"same.wav": low, "up.wav": high, "octave.wav": octave}
+    monkeypatch.setattr(cover_check, "read_mono", lambda path, rate: stems[path.name])
+    moved = cover_check.measured_shift(Path("up.wav"), dry=Path("same.wav"))
+    assert np.nanmedian(moved) == pytest.approx(1.0, abs=0.01)
+    assert len(moved) == 94
+    slipped = cover_check.measured_shift(Path("octave.wav"), dry=Path("same.wav"))
+    assert np.isnan(slipped[10:40]).all()
+    assert len(slipped) == 44
+
+
+def test_read_curve_refuses_a_plan_without_one(tmp_path: Path) -> None:
+    plan = tmp_path / "plan.json"
+    plan.write_text('{"notes": []}', encoding="utf-8")
+    with pytest.raises(ReplayError, match="the plan has no curve"):
+        cover_check.read_curve(plan)
+
+
 def test_timing_rule_passes_sounds_close_to_the_guide() -> None:
     lead = np.r_[silence(0.5), tone(0.5), silence(1.0)]
     guide = np.r_[silence(0.53), tone(0.5), silence(1.0)]
@@ -350,6 +401,8 @@ def test_evaluate_passes_a_clean_mix_on_every_rule() -> None:
         lead=voice,
         guide=voice,
         dry=voice,
+        shift=np.zeros(201),
+        curve=np.zeros(201),
         times=np.arange(201) / 100,
         peak=0.5,
         lines=[(0.5, 1.5)],
@@ -368,6 +421,7 @@ def test_evaluate_passes_a_clean_mix_on_every_rule() -> None:
         "backing_top_loss",
         "processed_tilt",
         "squeezed_sound",
+        "shift_lag",
         "timing",
         "caption_late",
         "caption_early",
@@ -383,7 +437,7 @@ def test_load_stems_reads_the_render_folder_and_leads_the_captions(
     render = config.paths.render_dir
     render.mkdir()
     (render / "plan.json").write_text(
-        '{"notes": [], "tune": 0.5, "out": [0.0, 0.01]}', encoding="utf-8"
+        '{"notes": [], "tune": 0.5, "out": [0.0, 0.01], "curve": [0.25, 0.5]}', encoding="utf-8"
     )
     monkeypatch.setattr(
         cover_check,
@@ -391,12 +445,15 @@ def test_load_stems_reads_the_render_folder_and_leads_the_captions(
         lambda path: np.array([{"mix.vox.wav": 1.0, "lead.wav": 2.0}.get(path.name, 0.0)]),
     )
     monkeypatch.setattr(cover_check, "read_peak", lambda path: 0.5)
+    monkeypatch.setattr(cover_check, "measured_shift", lambda tuned, dry: np.array([0.25]))
     monkeypatch.setattr(cover_check, "fitted_lines", lambda _: [(1.0, 2.0)])
     monkeypatch.setattr(cover_check, "read_cues", lambda _: [Cue(start=1.0, end=2.0, text="a")])
     stems = cover_check.load_stems(config)
     assert stems.voice.tolist() == [1.0]
     assert stems.lead.tolist() == [2.0]
     assert stems.times.tolist() == [0.0, 0.01]
+    assert stems.curve.tolist() == [0.25, 0.5]
+    assert stems.shift.tolist() == [0.25]
     assert stems.peak == 0.5
     assert stems.lines == [(1.0, 2.0)]
     assert stems.cue_spans == [(0.9, 2.0)]

@@ -36,6 +36,8 @@ ALIGN_KEYS = frozenset(
         "syllable_spans",
         "rhythm_spans",
         "hold_spans",
+        "anchors",
+        "contour_spans",
     }
 )
 SECTION_KEYS = frozenset({"slope", "intercept", "pre_roll", "length"})
@@ -79,6 +81,8 @@ class AlignSettings:
     syllable_spans: tuple[tuple[float, float], ...]
     rhythm_spans: tuple[tuple[float, float], ...]
     hold_spans: tuple[tuple[float, float], ...]
+    anchors: tuple[tuple[float, float], ...]
+    contour_spans: tuple[tuple[float, float], ...]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -173,20 +177,24 @@ def _path(data: dict[str, object], key: str, *, root: Path) -> Path:
     return root / value
 
 
-def _spans(data: dict[str, object], key: str) -> tuple[tuple[float, float], ...]:
+def _pairs(data: dict[str, object], key: str) -> tuple[tuple[float, float], ...]:
     """Pairs of seconds the editor marked in the config."""
     value = data[key]
     if not isinstance(value, list):
         raise ReplayError(f"Cover config {key} must be a list")
-    spans = []
-    for span in value:
-        if not isinstance(span, list) or len(span) != 2:
+    pairs = []
+    for pair in value:
+        if not isinstance(pair, list) or len(pair) != 2:
             raise ReplayError(f"Cover config {key} must hold [start, stop] pairs")
-        start, stop = _number({"start": span[0]}, "start"), _number({"stop": span[1]}, "stop")
-        if not 0 <= start < stop:
-            raise ReplayError(f"Cover config {key} must run forward from zero")
-        spans.append((start, stop))
-    return tuple(spans)
+        pairs.append((_number({"start": pair[0]}, "start"), _number({"stop": pair[1]}, "stop")))
+    return tuple(pairs)
+
+
+def _spans(data: dict[str, object], key: str) -> tuple[tuple[float, float], ...]:
+    spans = _pairs(data, key)
+    if not all(0 <= start < stop for start, stop in spans):
+        raise ReplayError(f"Cover config {key} must run forward from zero")
+    return spans
 
 
 def _lyrics(data: dict[str, object]) -> tuple[str, ...]:
@@ -238,6 +246,8 @@ def parse_cover_config(data: object, *, root: Path) -> CoverConfig:
             syllable_spans=_spans(align, "syllable_spans"),
             rhythm_spans=_spans(align, "rhythm_spans"),
             hold_spans=_spans(align, "hold_spans"),
+            anchors=_pairs(align, "anchors"),
+            contour_spans=_spans(align, "contour_spans"),
         ),
         section=SectionTiming(
             slope=_positive(section, "slope"),

@@ -61,7 +61,15 @@ ONSET_SMOOTH_FRAMES = 3
 ONSET_REACH_FRAMES = 4
 ONSET_ABOVE_MEDIAN = 1.4
 ONSET_SNAP_FRAMES = 4
+# A note this long is heard as a held tone, so its wobble is heard too.
+FLATTEN_MIN_FRAMES = 14
+FLATTEN_SMOOTH_FRAMES = 5
+PITCH_BLIP_FRAMES = 3
+HELD_JOIN_FRAMES = 2
 PITCHMAP_FRAME_STEP = 2
+# shortcut: measured on rubberband 4.0.0 with -3 -F --pitchmap (88-92 ms early) plus 20 ms from
+# pitch frames naming their window's start; if the tool changes, cover_check's shift_lag fails.
+PITCHMAP_DELAY_SAMPLES = 4851
 RHYTHM_EDGE_REACH_FRAMES = 12
 RHYTHM_NOTE_REACH_FRAMES = 8
 RHYTHM_NOTE_PITCH = 1.0
@@ -120,6 +128,29 @@ def nearest_scale(pitch: float, scale: tuple[int, ...]) -> int:
         n for n in range(center - SCALE_SEARCH, center + SCALE_SEARCH + 1) if n % OCTAVE in scale
     ]
     return min(options, key=lambda n: abs(n - pitch))
+
+
+def bridge_pitch_blips(midi: Floats) -> Floats:
+    """Fill a few frames that jump away and come straight back: a misread, not the voice."""
+    bridged = midi.copy()
+    index = 1
+    while index < len(midi) - 1:
+        before = bridged[index - 1]
+        width = next(
+            (
+                size
+                for size in range(1, PITCH_BLIP_FRAMES + 1)
+                if index + size < len(midi)
+                and abs(midi[index + size] - before) < NOTE_DEVIATION
+                and (abs(midi[index : index + size] - before) >= NOTE_DEVIATION).all()
+            ),
+            0,
+        )
+        if width:
+            after = midi[index + width]
+            bridged[index : index + width] = np.linspace(before, after, width + 2)[1:-1]
+        index += width + 1
+    return bridged
 
 
 def _note_end(midi: Floats, start: int) -> int:
@@ -185,6 +216,10 @@ def _target(note: Note, *, drift: float, key: GuideKey) -> int:
     return nearest_scale(estimate - key.tune, key.scale)
 
 
+def _shift_toward(note: Note, *, tune: float) -> float:
+    return float(np.clip((note.t + tune - note.c) * STRENGTH, -MAX_SHIFT, MAX_SHIFT))
+
+
 def assign_targets(
     phrase: list[Note], *, guide: Floats, frame_map: NDArray[np.int64], key: GuideKey
 ) -> None:
@@ -196,20 +231,40 @@ def assign_targets(
     drift = float(np.median(close)) if close else 0.0
     for note in phrase:
         note.t = _target(note, drift=drift, key=key)
-        note.s = float(np.clip((note.t + key.tune - note.c) * STRENGTH, -MAX_SHIFT, MAX_SHIFT))
+        note.s = _shift_toward(note, tune=key.tune)
         note.off = drift
 
 
+def hold_note_tails(notes: list[Note], *, key: GuideKey) -> None:
+    """A short step off the scale right after a held note is a noisy guide, not a new note."""
+    for held, tail in zip(notes, notes[1:], strict=False):
+        if (
+            tail.b - tail.a < FLATTEN_MIN_FRAMES
+            and tail.a - held.b <= HELD_JOIN_FRAMES
+            and abs(tail.t - held.t) == 1
+            and tail.t % OCTAVE not in key.scale
+        ):
+            tail.t = held.t
+            tail.s = _shift_toward(tail, tune=key.tune)
+
+
 def soften_hot_slides(notes: list[Note], *, midi: Floats, source: Floats) -> None:
-    """A loud slide has no steady pitch to fix and a hard shift distorts it; held notes keep it."""
+    """A loud slide has no steady pitch to fix and a hard shift distorts it; held notes keep it.
+
+    A slide running straight into the same note is that tone's start: softening it would leave a
+    step inside the tone.
+    """
     levels = [
         10
         * np.log10((source[n.a * SAMPLES_PER_FRAME : n.b * SAMPLES_PER_FRAME] ** 2).mean() + 1e-12)
         for n in notes
     ]
     hot = float(np.median(levels)) + HOT_MARGIN_DB
-    for note, level in zip(notes, levels, strict=True):
+    for index, (note, level) in enumerate(zip(notes, levels, strict=True)):
         span = midi[note.a : note.b + 1]
+        tone = notes[index + 1] if index + 1 < len(notes) else None
+        if tone is not None and tone.t == note.t and tone.a - note.b <= HELD_JOIN_FRAMES:
+            continue
         if level > hot and np.nanpercentile(span, 90) - np.nanpercentile(span, 10) >= SLIDE_SPREAD:
             softened = float(np.clip(note.s * HOT_SLIDE_FACTOR, -HOT_SHIFT, HOT_SHIFT))
             span_text = f"{note.a / FRAMES_PER_SECOND:.2f}-{note.b / FRAMES_PER_SECOND:.2f}"
@@ -239,6 +294,73 @@ def leave_off_melody_phrases(phrases: list[list[Note]]) -> None:
                 note.s = 0.0
 
 
+def voiced_notes(notes: list[Note], *, levels: Floats) -> list[Note]:
+    """Without notes read from a room tail: their shift would only slide into the next sound."""
+    floor = levels.max() - SPOKEN_RANGE_DB
+    return [note for note in notes if np.median(levels[note.a : note.b + 1]) > floor]
+
+
+def _glide_over_guide(
+    glide: Note, *, previous: Note | None, guide: Floats, frames: NDArray[np.int64], key: GuideKey
+) -> bool:
+    """A sung tail after a corrected note, over a guide holding one note, which names it."""
+    glide.g = _read_guide(glide, guide=guide, frame_map=frames)
+    if glide.g is None or previous is None or previous.s == 0:
+        return False
+    pitches = guide[frames[glide.a : glide.b + 1]]
+    folded = np.array([_wrapped(p - glide.g) for p in pitches[~np.isnan(pitches)]])
+    if (
+        np.percentile(folded, 90) - np.percentile(folded, 10) > GUIDE_AGREEMENT
+        or abs(_wrapped(glide.g - glide.c)) > DRIFT_LIMIT
+        or glide.a - previous.b >= PHRASE_GAP_FRAMES
+    ):
+        return False
+    glide.off = previous.off
+    glide.t = _target(glide, drift=glide.off, key=key)
+    return True
+
+
+def _glide_into_tone(glide: Note, *, following: Note | None, tune: float) -> bool:
+    """The start of a tone with no guide to read: it belongs to the tone it runs into."""
+    if (
+        following is None
+        or following.s == 0
+        or following.a - glide.b > HELD_JOIN_FRAMES
+        or following.b - following.a < FLATTEN_MIN_FRAMES
+        or abs(following.t + tune - glide.c) > DRIFT_LIMIT
+    ):
+        return False
+    glide.off = following.off
+    glide.t = following.t
+    return True
+
+
+def find_glides(
+    notes: list[Note], *, midi: Floats, guide: Floats, frame_map: NDArray[np.int64], key: GuideKey
+) -> list[Note]:
+    """Sung frames too unsteady to be notes, where a neighbour says which note they mean.
+
+    One shift cannot steady them. Beside a corrected note only, so speech stays untouched.
+    """
+    claimed = np.isnan(midi)
+    for note in notes:
+        claimed[note.a : note.b + 1] = True
+    edges = np.flatnonzero(np.diff(np.concatenate(([True], claimed, [True])).astype(int)))
+    glides = []
+    for start, stop in zip(edges[::2], edges[1::2], strict=True):
+        if stop - 1 - start < NOTE_MIN_SPAN:
+            continue
+        glide = Note(a=int(start), b=int(stop) - 1, c=float(np.median(midi[start:stop])))
+        previous = next((n for n in reversed(notes) if n.b < glide.a), None)
+        following = next((n for n in notes if n.a > glide.b), None)
+        if _glide_over_guide(
+            glide, previous=previous, guide=guide, frames=frame_map, key=key
+        ) or _glide_into_tone(glide, following=following, tune=key.tune):
+            glide.s = _shift_toward(glide, tune=key.tune)
+            glides.append(glide)
+    return glides
+
+
 def keep_unshifted(tuned: Floats, *, dry: Floats, curve: Floats) -> Floats:
     """The dry voice wherever no shift applies: the pitch tool costs detail even at zero shift."""
     kernel = np.ones(KEEP_DRY_FADE_FRAMES) / KEEP_DRY_FADE_FRAMES
@@ -250,13 +372,83 @@ def keep_unshifted(tuned: Floats, *, dry: Floats, curve: Floats) -> Floats:
     return kept
 
 
-def shift_curve(notes: list[Note], *, frames: NDArray[np.int64]) -> Floats:
-    """Semitone shift per frame: flat on notes, linear between, 15 ms smoothing."""
+def _run_in_start(note: Note, *, midi: Floats, after: int) -> int:
+    """Where a held note's unsteady run-in starts: frames its shift would push further away."""
+    start = note.a
+    while start - 1 > after and (midi[start - 1] - note.c) * note.s > 0:
+        start -= 1
+    return start
+
+
+def _held_stop(note: Note, *, following: Note | None, midi: Floats, pitch: Floats) -> int:
+    """Frame after a held note, past a misread that separates it from the same tone."""
+    stop = note.b + 1
+    if (
+        following is not None
+        and following.t == note.t
+        and 0 < following.a - stop <= PITCH_BLIP_FRAMES
+        and (abs(midi[stop : following.a] - pitch[stop : following.a]) > 0).all()
+    ):
+        return following.a
+    return stop
+
+
+def guide_contour(
+    midi: Floats, *, guide: Floats, landing: Floats, spans: tuple[tuple[float, float], ...]
+) -> Floats:
+    """Shift that puts the voice on the guide's own moving pitch where it lands; NaN elsewhere."""
+    contour = np.full(len(midi), np.nan)
+    positions = np.round(landing).astype(int).clip(0, len(guide) - 1)
+    for start, stop in spans:
+        low, high = int(start * FRAMES_PER_SECOND), int(stop * FRAMES_PER_SECOND)
+        contour[low:high] = np.clip(
+            guide[positions[low:high]] - midi[low:high], -MAX_SHIFT, MAX_SHIFT
+        )
+    return contour
+
+
+def shift_curve(
+    notes: list[Note],
+    *,
+    frames: NDArray[np.int64],
+    midi: Floats,
+    contour: Floats | None = None,
+) -> Floats:
+    """Semitone shift per frame, 15 ms smoothing: linear between notes, flat on short ones.
+
+    A held tone also has its own wobble taken out, as far as a note's shift reaches its target,
+    and through a misread that split it, where the voice's real dip would otherwise stay. A frame
+    the contour names takes that shift instead.
+    """
+    pitch = bridge_pitch_blips(midi)
     corners = sorted([(n.a, n.s) for n in notes] + [(n.b, n.s) for n in notes])
     curve = np.interp(frames, [c[0] for c in corners], [c[1] for c in corners])
+    window = np.ones(FLATTEN_SMOOTH_FRAMES) / FLATTEN_SMOOTH_FRAMES
+    ends = [-1, *(note.b for note in notes)]
+    for note, after, following in zip(notes, ends, [*notes[1:], None], strict=False):
+        if note.s != 0 and note.b - note.a >= FLATTEN_MIN_FRAMES:
+            start = _run_in_start(note, midi=midi, after=after)
+            stop = _held_stop(note, following=following, midi=midi, pitch=pitch)
+            span = np.pad(pitch[start:stop], FLATTEN_SMOOTH_FRAMES // 2, mode="edge")
+            steady = np.convolve(span, window, "valid")
+            curve[start:stop] = np.clip(
+                note.s + STRENGTH * (note.c - steady), -MAX_SHIFT, MAX_SHIFT
+            )
+    if contour is not None:
+        curve = np.where(np.isnan(contour), curve, contour)
     kernel = np.ones(CURVE_SMOOTH_FRAMES) / CURVE_SMOOTH_FRAMES
     smoothed: Floats = np.convolve(curve, kernel, "same")
     return smoothed
+
+
+def pitchmap_text(curve: Floats, *, frames: NDArray[np.int64]) -> str:
+    """Pitch map lines placed late by what the tool applies early, or a shift hits the prior one."""
+    lines = [f"0 {curve[0]:.4f}\n"]
+    lines += [
+        f"{int(a * SAMPLES_PER_FRAME) + PITCHMAP_DELAY_SAMPLES} {curve[a]:.4f}\n"
+        for a in frames[::PITCHMAP_FRAME_STEP]
+    ]
+    return "".join(lines)
 
 
 def phrase_moves(
@@ -425,18 +617,36 @@ def _matching_notes(voice: list[Note], guide: list[Note]) -> list[tuple[int, int
 
 
 def rhythm_offsets(
-    voice: Floats, guide: Floats, *, voice_notes: list[Note], guide_notes: list[Note], count: int
+    voice: Floats,
+    guide: Floats,
+    *,
+    voice_notes: list[Note],
+    guide_notes: list[Note],
+    count: int,
+    anchors: tuple[tuple[float, float], ...] = (),
 ) -> Floats:
     """Offsets that land sound starts, sound ends and note starts on the guide's.
 
-    Ends are what makes a held note as long as the song's; onsets alone leave it short.
+    Ends are what makes a held note as long as the song's; onsets alone leave it short. An anchor
+    replaces what was found near it: a vowel ending on a voiced consonant has no edge to find.
     """
     voice_starts, voice_stops = _voice_edges(energy(voice))
     guide_starts, guide_stops = _voice_edges(energy(guide))
-    pairs = sorted(
+    placed = [
+        (int(source * FRAMES_PER_SECOND), int(lead * FRAMES_PER_SECOND)) for source, lead in anchors
+    ]
+    found = (
         _nearest_edges(voice_starts, guide_starts)
         + _nearest_edges(voice_stops, guide_stops)
         + _matching_notes(voice_notes, guide_notes)
+    )
+    pairs = sorted(
+        placed
+        + [
+            pair
+            for pair in found
+            if all(abs(pair[0] - frame) > RHYTHM_NOTE_REACH_FRAMES for frame, _ in placed)
+        ]
     )
     kept: list[tuple[int, int]] = []
     for pair in pairs:
@@ -478,6 +688,7 @@ def _follow_offsets(
             voice_notes=notes,
             guide_notes=find_notes(_guide_on_voice_clock(alignment, count=count)),
             count=count,
+            anchors=align.anchors,
         )
         for start, stop in align.rhythm_spans:
             low, high = int(start * FRAMES_PER_SECOND), int(stop * FRAMES_PER_SECOND)
@@ -603,19 +814,15 @@ def tune(config: CoverConfig) -> None:
     phrases = group_phrases(notes)
     for phrase in phrases:
         assign_targets(phrase, guide=guide, frame_map=frame_map, key=key)
+    hold_note_tails(notes, key=key)
     acapella = read_mono(config.paths.acapella_stem)
     soften_hot_slides(notes, midi=midi, source=acapella)
-    leave_spoken_notes(notes, levels=energy(acapella))
+    source_levels = energy(acapella)
+    leave_spoken_notes(notes, levels=source_levels)
     leave_off_melody_phrases(phrases)
-    curve = shift_curve(notes, frames=frames)
-    print(f"pitch shift rms {curve.std():.3f} max {abs(curve).max():.2f}")
-    print(f"notes {len(notes)} phrases {len(phrases)}")
-    pitchmap = render / "pitchmap.txt"
-    pitchmap.write_text(
-        "".join(
-            f"{int(a * SAMPLES_PER_FRAME)} {curve[a]:.4f}\n" for a in frames[::PITCHMAP_FRAME_STEP]
-        ),
-        encoding="utf-8",
+    glides = find_glides(notes, midi=midi, guide=guide, frame_map=frame_map, key=key)
+    tuned_notes = sorted(
+        [*voiced_notes(notes, levels=source_levels), *glides], key=lambda note: note.a
     )
     mono, dry = render / "aca-mono.wav", render / "aca-dry.wav"
     source = str(config.paths.source_video)
@@ -649,13 +856,26 @@ def tune(config: CoverConfig) -> None:
         holds=config.align.hold_spans,
     )
     print(f"timing pieces {len(timing.bounds) - 1}, moves up to {abs(timing.offsets).max():.3f} s")
+    landing = frames + timing.offsets * FRAMES_PER_SECOND
+    contour = guide_contour(
+        midi,
+        guide=_guide_on_voice_clock(alignment, count=len(frames)),
+        landing=landing,
+        spans=config.align.contour_spans,
+    )
+    curve = shift_curve(tuned_notes, frames=frames, midi=midi, contour=contour)
+    print(f"pitch shift rms {curve.std():.3f} max {abs(curve).max():.2f}")
+    print(f"notes {len(notes)} glides {len(glides)} phrases {len(phrases)}")
+    pitchmap = render / "pitchmap.txt"
+    pitchmap.write_text(pitchmap_text(curve, frames=frames), encoding="utf-8")
     plan = {
-        "notes": [asdict(note) for note in notes],
+        "notes": [asdict(note) for note in tuned_notes],
         "tune": key.tune,
         "scale": list(key.scale),
         "sl": alignment.slope,
         "ic": alignment.intercept,
         "out": (frames / FRAMES_PER_SECOND + timing.offsets).tolist(),
+        "curve": curve.tolist(),
     }
     (render / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
     tuned = render / "lead-tuned.wav"
@@ -676,7 +896,6 @@ def tune(config: CoverConfig) -> None:
     raw = render / "lead-raw.wav"
     kept = keep_unshifted(read_mono(tuned), dry=reduced, curve=curve)
     write_mono(raw, retime(kept, timing=timing, work=render))
-    landing = frames + timing.offsets * FRAMES_PER_SECOND
     spoken = np.interp(frames, landing, (curve == 0).astype(float)) > SPOKEN_MASK_HALF
     fixed = fix_vocal(read_mono(raw), spoken=spoken)
     write_mono(render / "lead.wav", fixed.samples)

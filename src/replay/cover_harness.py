@@ -211,6 +211,8 @@ MIX_STEPS: tuple[Step, ...] = (
             "align.syllable_spans",
             "align.rhythm_spans",
             "align.hold_spans",
+            "align.anchors",
+            "align.contour_spans",
             "dereverb",
         ),
         inputs=_tune_inputs,
