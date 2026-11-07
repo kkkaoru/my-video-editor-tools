@@ -190,7 +190,9 @@ When the listener names a passage of a version, change that passage and nothing 
    across the whole song, and each must belong to the passage. Anything else is a side effect to remove,
    whatever the passage itself now measures.
 
-Each row prints pitch, level and the 1.5-3.5 kHz band for the old version, the new one and the song, at the
+Each row starts with the lead second and the source second that lands there, which is what an
+`align.anchors` pair takes; use the new version's numbers, since the source second comes from its plan.
+Then come pitch, level and the 1.5-3.5 kHz band for the old version, the new one and the song, at the
 song time the plan's clock gives. Pitch comes from the harmonics, because YIN misreads single frames.
 A fit that moves a sound end also changes the line's level, so a rule such as `buried_end` can fail
 elsewhere in the line; lengthen an existing lift before adding one.

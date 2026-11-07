@@ -179,6 +179,12 @@ def test_passage_base_refuses_a_span_outside_the_audio() -> None:
         cover_compare.passage_base(np.zeros(16000), span=(2.0, 2.1))
 
 
+def test_source_time_finds_the_closest_frame_where_the_map_steps_back() -> None:
+    plan = plain_plan(out=[0.0, 0.1, 0.2, 0.15, 0.25], curve=[], notes=[])
+    assert cover_compare.source_time(plan, time=0.24) == 0.04
+    assert cover_compare.source_time(plan, time=0.16) == 0.03
+
+
 def test_passage_rows_read_the_song_on_its_own_clock() -> None:
     plan = Plan(
         notes=frozenset(),
@@ -193,7 +199,7 @@ def test_passage_rows_read_the_song_on_its_own_clock() -> None:
         before=quiet, after=quiet, song=song, plan=plan, span=(0.2, 0.22), base=65.0
     )
     assert len(rows) == 1
-    assert rows[0].startswith(" 0.20 |")
+    assert rows[0].startswith(" 0.20   0.00 |")
     assert rows[0].split("|")[1].split()[2] == "65.00"
 
 
@@ -221,10 +227,18 @@ def test_main_prints_changes_and_the_passage(
         "shift 0.02-0.03 s changed up to 0.50 st",
         "notes only before []",
         "notes only after []",
-        "time  | pitch before after song | level before after song | band before after song",
+        "lead source | pitch before after song | level before after song | band before after song",
         "== 0.20-0.22",
     ]
     assert len(lines) == 6
+
+
+def test_main_reports_a_missing_lead(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    write_plan(tmp_path / "before" / "plan.json")
+    write_plan(tmp_path / "after" / "plan.json")
+    code = cover_compare.main([str(tmp_path / "before"), "--config", str(write_config(tmp_path))])
+    assert code == 1
+    assert "lead.wav" in capsys.readouterr().err
 
 
 def test_main_reports_a_missing_plan(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

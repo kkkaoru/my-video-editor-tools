@@ -151,10 +151,15 @@ def passage_base(lead: Floats, *, span: Span) -> float:
     return float(np.nanmedian(pitch))
 
 
+def source_time(plan: Plan, *, time: float) -> float:
+    """Source second that lands closest to a lead second; the map steps back at phrase cuts."""
+    return float(np.argmin(abs(plan.out - time))) / FRAMES_PER_SECOND
+
+
 def passage_rows(
     *, before: Floats, after: Floats, song: Floats, plan: Plan, span: Span, base: float
 ) -> list[str]:
-    """One line per time: pitch, level and consonant band of before, after and the song."""
+    """One line per time: its source second, then before, after and the song's readings."""
     rows = []
     for time in np.arange(span[0], span[1], ROW_SECONDS):
         song_time = plan.intercept + plan.slope * time
@@ -162,7 +167,9 @@ def passage_rows(
         pitches = " ".join(f"{harmonic_pitch(s, time=t, base=base):6.2f}" for s, t in tracks)
         levels = " ".join(f"{level_db(s, time=t):6.1f}" for s, t in tracks)
         bands = " ".join(f"{consonant_band_db(s, time=t):6.1f}" for s, t in tracks)
-        rows.append(f"{time:5.2f} | {pitches} | {levels} | {bands}")
+        rows.append(
+            f"{time:5.2f} {source_time(plan, time=time):6.2f} | {pitches} | {levels} | {bands}"
+        )
     return rows
 
 
@@ -176,7 +183,9 @@ def compare(before_dir: Path, *, config_path: Path, spans: Sequence[Span]) -> No
     after = read_mono(after_dir / "lead.wav", SAMPLE_RATE)
     tracked = read_mono(after_dir / "lead.wav", RATE)
     song = read_mono(config.paths.guide_stem, SAMPLE_RATE)
-    print("time  | pitch before after song | level before after song | band before after song")
+    print(
+        "lead source | pitch before after song | level before after song | band before after song"
+    )
     for span in spans:
         print(f"== {span[0]:.2f}-{span[1]:.2f}")
         base = passage_base(tracked, span=span)
