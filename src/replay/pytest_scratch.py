@@ -115,13 +115,13 @@ def sweep(default: Path, *, keep: int = KEEP_RUNS, min_age: float = MIN_AGE_SECO
     for run in runs[keep:]:
         if now - run.stat().st_mtime < min_age or not _finished(run, locks):
             continue
-        shutil.rmtree(run, onexc=_writable_retry)
+        shutil.rmtree(run, onexc=writable_retry)
         (locks / hashlib.sha256(os.fsencode(run / "pytest")).hexdigest()).unlink(missing_ok=True)
         removed.append(run)
     return removed
 
 
-def _writable_retry(function: Callable[[str], object], path: str, error: BaseException) -> None:
+def writable_retry(function: Callable[[str], object], path: str, error: BaseException) -> None:
     """Retry a removal refused for permission once the owner may write the entry and its folder.
 
     Tests leave read-only trees on purpose (code snapshots, git objects); a sweep must not crash.

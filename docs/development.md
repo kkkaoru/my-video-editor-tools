@@ -1217,7 +1217,18 @@ bypass verification to make an old plan run.
 4. Pytest with production-code coverage.
 5. A minimum 90% statement-coverage check for every production file.
 
-Use `uv run pytest tests/test_jobs.py` or another relevant test module while iterating, then run the full gate.
+Use `make check-fast` while iterating, then run the full gate. It is the same gate except that a test
+file whose inputs hash the same as at its last pass is skipped and its stored coverage counts. Its
+inputs are found by following imports and the modules and repository paths named in strings, plus the
+shared settings and the installed distributions. Measured against what the tests really ran, nothing
+outside those inputs was executed in-process. A path built at run time, a module that production code
+launches by a built name or a tool outside the repository goes unseen, so `make check` stays the gate
+for delivery and publication.
+
+Measured on 639 test files under load: `make check` about 8 minutes, against over 2 hours in one
+pytest process. `make check-fast` takes 8 seconds with nothing changed, and about 3 minutes after a
+change to `cover_tune.py` (42 test files, most of it the slowest few). A module most tests import still
+reruns most of them. Only one run goes at a time per checkout; another waits for it.
 For isolated reports, set repository-local `COVERAGE_FILE` and run
 `make check COVERAGE_JSON=edits/work/verification/coverage.json` after creating the
 private parent directory. This redirects reports without changing the per-file gate.
@@ -1225,7 +1236,13 @@ The pytest recipe explicitly uses umask 022 so synthetic public-permission fixtu
 are actually public, even when launched from the private job runner. This does not
 change production file modes or the private parent directory/logs. Do not reduce gates, suppress errors, skip tests, or use real account data to make fixtures convenient.
 
-`PYTEST_COMMAND` defaults to `uv run pytest -p replay.pytest_scratch`. A gate owner
+`PYTEST_COMMAND` defaults to `uv run python -m replay.quality_check`, which runs each test file in its
+own process with half the cores (`--jobs`) and `coverage run` on `sysmon`, then combines the coverage.
+pytest-cov took about 14 seconds per process to report on every production file, so plain
+`uv run pytest tests/x.py` is still that slow; add `--no-cov` for a single file. A test file that fails
+runs again alone, as a busy machine can fail a timing test: a second failure fails the gate, and a pass
+prints `passed alone after failing in parallel`. Logs and coverage per test file stay under
+`edits/work/quality-check/tests/`. A gate owner
 may override this command to use the shared lifecycle controller at the same
 pytest step; the existing coverage argument and per-file coverage check remain.
 Keep the explicit basetemp under that gate's work directory and keep terminal,

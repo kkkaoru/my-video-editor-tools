@@ -99,4 +99,4 @@ def test_sweep_removes_a_run_holding_read_only_trees(tmp_path: Path) -> None:
 
 def test_a_removal_failing_for_another_reason_is_raised(tmp_path: Path) -> None:
     with pytest.raises(OSError, match="disk"):
-        pytest_scratch._writable_retry(os.remove, str(tmp_path / "x"), OSError("disk"))
+        pytest_scratch.writable_retry(os.remove, str(tmp_path / "x"), OSError("disk"))

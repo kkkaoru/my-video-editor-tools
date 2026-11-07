@@ -123,18 +123,43 @@ def test_make_check_can_keep_reports_out_of_shared_root(
         check=True,
     )
     commands = [shlex.split(line, comments=True) for line in result.stdout.splitlines()]
-    test_commands = [
-        args for args in commands if args[:5] == ["umask", "022;", "uv", "run", "pytest"]
+    test_commands = [args for args in commands if args[:2] == ["umask", "022;"]]
+    assert test_commands == [
+        [
+            "umask",
+            "022;",
+            "uv",
+            "run",
+            "python",
+            "-m",
+            "replay.quality_check",
+            f"--cov-report=json:{report}",
+        ]
     ]
-    assert len(test_commands) == 1
-    arguments = test_commands[0][5:]
-    assert "-p" in arguments
-    assert arguments[arguments.index("-p") + 1] == "replay.pytest_scratch"
-    assert f"--cov-report=json:{report}" in arguments
     coverage_checks = [args for args in commands if args[:4] == ["uv", "run", "python", "-c"]]
     assert len(coverage_checks) == 1
     assert "Path(sys.argv[1])" in coverage_checks[0][4]
     assert coverage_checks[0][5:] == [report]
+
+
+def test_make_check_fast_reuses_the_gate_with_changed_tests_only(project: Path) -> None:
+    makefile = Path(__file__).resolve().parents[1] / "Makefile"
+    environment = {
+        name: value
+        for name, value in os.environ.items()
+        if name not in {"MAKEFLAGS", "MAKEOVERRIDES", "MFLAGS", "PYTEST_COMMAND", "COVERAGE_JSON"}
+    }
+    result = subprocess.run(
+        ["make", "-n", "-f", str(makefile), "check-fast"],
+        cwd=project,
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    assert "uv run python -m replay.quality_check --changed" in result.stdout
+    assert '"--cov-report=json:coverage.json"' in result.stdout
 
 
 def test_make_check_selects_one_explicit_owned_runner(project: Path) -> None:

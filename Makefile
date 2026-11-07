@@ -1,6 +1,7 @@
-.PHONY: check public-check swift-check swift-tsan
+.PHONY: check check-fast public-check swift-check swift-tsan
+export UV_NO_SYNC ?= 1
 COVERAGE_JSON ?= coverage.json
-PYTEST_COMMAND ?= uv run pytest -p replay.pytest_scratch
+PYTEST_COMMAND ?= uv run python -m replay.quality_check
 check:
 	bash -n scripts/bootstrap.sh
 	bash -n scripts/replay-authorized.sh
@@ -17,6 +18,9 @@ check:
 	# Synthetic public-mode fixtures must not inherit the private runner's umask.
 	umask 022; $(PYTEST_COMMAND) "--cov-report=json:$(COVERAGE_JSON)"
 	uv run python -c 'import json, sys; from pathlib import Path; d=json.loads(Path(sys.argv[1]).read_text(encoding="utf-8")); bad=[p for p,v in d["files"].items() if v["summary"]["percent_covered"] < 90]; print("Per-file coverage:", "FAIL " + str(bad) if bad else "PASS (>=90%)"); raise SystemExit(bool(bad))' "$(COVERAGE_JSON)"
+
+check-fast:
+	$(MAKE) -f $(firstword $(MAKEFILE_LIST)) check PYTEST_COMMAND="uv run python -m replay.quality_check --changed"
 
 swift-check:
 	cd TranscriptViewer && swift format lint --strict --recursive Sources Tests Package.swift
