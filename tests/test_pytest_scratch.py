@@ -192,6 +192,40 @@ def test_concurrent_default_runs_keep_independent_fixtures(tmp_path: Path) -> No
     assert Path(b["pytest"]).parent.parent.name == "pytest-default"
 
 
+def test_passing_default_run_removes_its_files_and_lock(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    completed = _run(project)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    default = project / "edits" / "work" / "pytest-default"
+    assert sorted(path.name for path in default.iterdir()) == ["locks"]
+    assert list((default / "locks").iterdir()) == []
+
+
+def test_failing_default_run_stays_for_inspection(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    (project / "tests" / "test_failing.py").write_text(
+        "def test_failing(tmp_path):\n"
+        '    (tmp_path / "left").write_text("evidence", encoding="utf-8")\n'
+        "    assert False\n",
+        encoding="utf-8",
+    )
+    completed = _run(project)
+    assert completed.returncode == 1
+    default = project / "edits" / "work" / "pytest-default"
+    left = list(default.glob("run-*/pytest/test_failing0/left"))
+    assert [path.read_text(encoding="utf-8") for path in left] == ["evidence"]
+
+
+def test_explicit_base_leaves_no_default_run(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    base = project / "edits" / "work" / "specified-temp"
+    base.mkdir(parents=True)
+    completed = _run(project, f"--basetemp={base}")
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    default = project / "edits" / "work" / "pytest-default"
+    assert sorted(path.name for path in default.iterdir()) == ["locks"]
+
+
 def test_valid_explicit_base_is_preserved(tmp_path: Path) -> None:
     project = _project(tmp_path)
     base = project / "edits" / "work" / "specified-temp"

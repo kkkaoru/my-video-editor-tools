@@ -22,7 +22,7 @@ import pytest
 CHECKOUT = Path(__file__).resolve().parents[2]
 TEMP_ENVIRONMENT = ("TMPDIR", "TMP", "TEMP", "PYTEST_DEBUG_TEMPROOT")
 RUN_NAME = re.compile(r"run-[0-9a-f]{32}")
-KEEP_RUNS = 4  # newest finished runs always kept for inspection
+KEEP_RUNS = 4  # newest failed runs always kept for inspection
 MIN_AGE_SECONDS = 3600  # a run younger than this is never swept
 
 
@@ -34,6 +34,9 @@ class Scratch:
 
 
 STATE = pytest.StashKey[Scratch]()
+EXIT_STATUS = pytest.StashKey[int]()
+GATE_PLUGIN = "replay.pytest_gate_plugin"
+CLEAN_EXITS = frozenset({pytest.ExitCode.OK, pytest.ExitCode.NO_TESTS_COLLECTED})
 
 
 def _checked(path: Path, *, root: Path) -> Path:
@@ -121,6 +124,23 @@ def sweep(default: Path, *, keep: int = KEEP_RUNS, min_age: float = MIN_AGE_SECO
     return removed
 
 
+def _remove_run(config: pytest.Config, *, run: Path, base: Path, locks: Path) -> None:
+    """Delete this process's run at exit, except a default run that failed, kept for inspection.
+
+    An explicit base lives elsewhere, so its run holds only temporary files worth nothing later.
+    The opt-in gate retires its own fixtures after the process ends, so its run stays.
+    """
+    if config.pluginmanager.hasplugin(GATE_PLUGIN):
+        return
+    default_run = base.parent == run
+    if default_run and config.stash.get(EXIT_STATUS, pytest.ExitCode.OK) not in CLEAN_EXITS:
+        return
+    if run.exists():
+        shutil.rmtree(run, onexc=writable_retry)
+    if default_run:
+        (locks / hashlib.sha256(os.fsencode(base)).hexdigest()).unlink(missing_ok=True)
+
+
 def writable_retry(function: Callable[[str], object], path: str, error: BaseException) -> None:
     """Retry a removal refused for permission once the owner may write the entry and its folder.
 
@@ -158,6 +178,8 @@ def _bootstrap(config: pytest.Config) -> None:
     run.mkdir(mode=0o700)
     scratch = _checked(run / "python-tmp", root=root)
     scratch.mkdir(mode=0o700)
+    # Registered before the temporary paths are restored, so this runs after that and after capture.
+    config.add_cleanup(lambda: _remove_run(config, run=run, base=base, locks=default / "locks"))
     patch = pytest.MonkeyPatch()
     config.add_cleanup(patch.undo)
     for key in TEMP_ENVIRONMENT:
@@ -195,3 +217,7 @@ def pytest_load_initial_conftests(early_config: pytest.Config) -> Iterator[None]
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config: pytest.Config) -> None:
     verify_bootstrap(config)
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    session.config.stash[EXIT_STATUS] = exitstatus
