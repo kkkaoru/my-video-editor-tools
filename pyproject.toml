@@ -16,7 +16,6 @@ editing = [
     "opencv-python-headless>=4.10,<5",
     "vibrato==0.2.3",
 ]
-separation = ["demucs>=4.1,<5", "numpy>=1.26,<2"]
 roformer = ["mlx-audio==0.4.3", "numpy>=2.2,<3"]
 dialogue-separation = ["mlx-audio[sts]==0.5.7", "numpy>=2.2,<3", "scipy>=1.12,<2"]
 ja-alignment = ["nagisa==0.3.0", "pykakasi==2.3.0"]
@@ -85,33 +84,24 @@ mlx-vlm = { git = "https://github.com/Blaizzy/mlx-vlm", rev = "230fc308efb577d87
 # Ultralytics only needs cv2; the GUI wheel would shadow the headless one used everywhere else.
 override-dependencies = ["opencv-python; sys_platform == 'never'"]
 conflicts = [
-    [{ extra = "separation" }, { group = "dev" }],
-    [{ extra = "separation" }, { extra = "editing" }],
-    [{ extra = "separation" }, { extra = "roformer" }],
     [{ extra = "speaker-extraction" }, { group = "dev" }],
     [{ extra = "speaker-extraction" }, { extra = "editing" }],
     [{ extra = "speaker-extraction" }, { extra = "roformer" }],
     [{ extra = "dialogue-separation" }, { extra = "roformer" }],
-    [{ extra = "dialogue-separation" }, { extra = "separation" }],
     [{ extra = "dialogue-separation" }, { extra = "speaker-extraction" }],
     [{ extra = "usef-extraction" }, { extra = "speaker-extraction" }],
-    [{ extra = "usef-extraction" }, { extra = "separation" }],
     [{ extra = "usef-extraction" }, { extra = "editing" }],
     [{ extra = "usef-extraction" }, { extra = "roformer" }],
     [{ extra = "usef-extraction" }, { extra = "dialogue-separation" }],
     [{ extra = "usef-extraction" }, { group = "dev" }],
     [{ extra = "ctc-alignment" }, { extra = "speaker-extraction" }],
-    [{ extra = "ctc-alignment" }, { extra = "separation" }],
-    [{ extra = "yolo" }, { extra = "separation" }],
     [{ extra = "yolo" }, { extra = "speaker-extraction" }],
     [{ extra = "yolo" }, { extra = "usef-extraction" }],
     [{ extra = "clips" }, { extra = "roformer" }],
     [{ extra = "clips" }, { extra = "dialogue-separation" }],
     [{ extra = "clips" }, { extra = "device" }],
-    [{ extra = "clips" }, { extra = "separation" }],
     [{ extra = "clips" }, { extra = "speaker-extraction" }],
     [{ extra = "clips" }, { extra = "usef-extraction" }],
-    [{ extra = "voice-repair" }, { extra = "separation" }],
     [{ extra = "voice-repair" }, { extra = "speaker-extraction" }],
     [{ extra = "voice-repair" }, { extra = "usef-extraction" }],
 ]

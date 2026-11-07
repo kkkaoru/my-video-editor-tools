@@ -10,7 +10,7 @@ import Testing
 struct MeasurementCancellationTests {
   @Test(arguments: [
     "caption_text_measure", "media_verify_video", "audio_transcribe_whisper",
-    "speech_locale_reserve", "audio_transcribe", "audio_separate_vocals",
+    "speech_locale_reserve", "audio_transcribe",
     "audio_sound_activity", "audio_reference_analyze", "audio_measure",
     "image_text_recognize_batch", "image_text_rectangles_batch", "image_text_rectangles",
     "video_text_recognize", "video_foreground_measure", "video_head_detect",
@@ -52,12 +52,6 @@ struct MeasurementCancellationTests {
       return .object(["locale": .string("ja-JP")])
     case "audio_transcribe":
       return .object(["path": .string(missing), "locale": .string("ja-JP")])
-    case "audio_separate_vocals":
-      return .object([
-        "leftPath": .string(missing), "rightPath": .string(missing),
-        "compiledModelPath": .string(root), "outputDirectory": .string(root),
-        "outputName": .string("result.wav"),
-      ])
     case "audio_reference_analyze":
       return .object([
         "sourcePath": .string(missing), "referencePath": .string(missing),

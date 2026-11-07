@@ -69,7 +69,7 @@ dated delivery. Missing broadcast-date evidence stops before directory creation.
 After the selected mode's checks pass and its receipt is saved, a hash-bound
 selection record permits retiring only the unchanged legacy processed input video;
 source transcripts, prior plans and partial work remain. The strict mode publishes
-only after its transcript-based speech and instrumental checks pass. A per-bin squared Wiener mask is estimated from that video's Demucs vocal
+only after its transcript-based speech and instrumental checks pass. A per-bin squared Wiener mask is estimated from that video's Mel-RoFormer vocal
 stem and applied to the original phase; local blends use the separated voice, not
 the music-bearing mix, as their level reference. Overlapping chunk estimates of
 that same waveform use complementary sine-squared weights that sum to one;

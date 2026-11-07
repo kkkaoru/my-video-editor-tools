@@ -46,8 +46,8 @@ the deliverable's framework. A routing skill is not a rendering backend.
   full manifest, expected/actual sizes and hashes, local path and test outcomes in
   `edits/models/` or `edits/work/`; validate each LFS SHA-256 or Git blob SHA-1 before
   use. Preserve old models, recognition and partial/failed transfers; do not call
-  them installed. Set `WHISPER_TEST_MODEL`, `WHISPER_TEST_TOKENIZER` and
-  `DEMUCS_TEST_MODEL` only to verified directories in the test child environment.
+  them installed. Set `WHISPER_TEST_MODEL` and `WHISPER_TEST_TOKENIZER`
+  only to verified directories in the test child environment.
   Limited tokenizer/sanitizer success does not pass the full native gate.
 - Caption constants live in `src/replay/caption_style_defaults.py` (style 20), not
   copied palettes in skills. Follow [caption finishing](../../../docs/development.md#layered-motion-caption-finishing):

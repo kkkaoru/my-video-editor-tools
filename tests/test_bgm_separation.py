@@ -1,11 +1,10 @@
-"""Synthetic regression tests for Demucs-based instrumental BGM removal."""
+"""Synthetic regression tests for instrumental BGM removal."""
 
 from __future__ import annotations
 
 import hashlib
 import importlib
 import wave
-from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -34,39 +33,6 @@ from replay.core import ReplayError
 SAMPLERATE = 44100
 
 
-class _FakeTensor:
-    """Minimal stand-in for the torch surface the backend touches."""
-
-    def __init__(self, data: NDArray[np.float32]) -> None:
-        self._data = np.asarray(data, dtype=np.float32)
-
-    def unsqueeze(self, dim: int) -> _FakeTensor:
-        return _FakeTensor(np.expand_dims(self._data, dim))
-
-    def to(self, device: object) -> _FakeTensor:
-        return self
-
-    def cpu(self) -> _FakeTensor:
-        return self
-
-    def numpy(self) -> NDArray[np.float32]:
-        return self._data
-
-    def __getitem__(self, index: int) -> _FakeTensor:
-        return _FakeTensor(self._data[index])
-
-
-class _FakeModel:
-    def __init__(self, sources: tuple[str, ...]) -> None:
-        self.sources = sources
-
-    def to(self, device: object) -> _FakeModel:
-        return self
-
-    def eval(self) -> None:
-        return None
-
-
 class _ScaleBackend:
     """Deterministic vocals stand-in: the tests never load torch."""
 
@@ -84,47 +50,8 @@ class _ScaleBackend:
         return np.zeros_like(chunk)
 
 
-def _stub_imports(
-    monkeypatch: pytest.MonkeyPatch,
-    vocals_gain: float | None = None,
-    sources: tuple[str, ...] = ("drums", "bass", "other", "vocals"),
-    short_by: int = 0,
-) -> None:
-    """Route the lazy torch/Demucs seam at stub backends without torch."""
-
-    def _echo_apply(model: object, batch: _FakeTensor, **kwargs: object) -> _FakeTensor:
-        data = batch.numpy()
-        zeros = np.zeros_like(data)
-        stems = np.stack([zeros[0], zeros[0], zeros[0], data[0]])
-        if short_by:
-            stems = stems[:, :, :-short_by]
-        return _FakeTensor(np.expand_dims(stems, 0))
-
-    torch_stub = SimpleNamespace(
-        from_numpy=lambda values: _FakeTensor(np.asarray(values, dtype=np.float32)),
-        stack=lambda tensors: _FakeTensor(np.stack([tensor.numpy() for tensor in tensors])),
-        no_grad=nullcontext,
-        float32=np.float32,
-        backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: True)),
-        mps=SimpleNamespace(synchronize=lambda: None),
-    )
-    demucs_pretrained = SimpleNamespace(
-        get_model=lambda name: _FakeModel(sources),
-    )
-    demucs_apply = SimpleNamespace(apply_model=_echo_apply)
-
-    def _fake_import(name: str) -> Any:
-        if name == "torch":
-            return torch_stub
-        if name == "demucs.pretrained":
-            return demucs_pretrained
-        if name == "demucs.apply":
-            return demucs_apply
-        raise AssertionError(f"unexpected import {name}")
-
-    monkeypatch.setattr(bgm, "_import", _fake_import)
-    if vocals_gain is not None:
-        monkeypatch.setattr(bgm, "_load_backend", lambda name, device: _ScaleBackend(vocals_gain))
+def _stub_backend(monkeypatch: pytest.MonkeyPatch, vocals_gain: float) -> None:
+    monkeypatch.setattr(bgm, "_load_backend", lambda name, device: _ScaleBackend(vocals_gain))
 
 
 def _write_wav(
@@ -185,30 +112,24 @@ def test_policy_from_mapping() -> None:
 
 
 def test_resolve_device_cpu_needs_no_backend() -> None:
-    assert resolve_device("cpu", "mdx_extra") == "cpu"
+    assert resolve_device("cpu") == "cpu"
     with pytest.raises(ValueError, match="device"):
         resolve_device("cuda")
 
 
-def test_resolve_device_auto_without_torch_points_at_extra(
+def test_resolve_device_auto_without_mlx_points_at_extra(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def unavailable(name: str) -> object:
         raise ImportError(name)
 
     monkeypatch.setattr(importlib, "import_module", unavailable)
-    with pytest.raises(ReplayError, match="separation"):
-        resolve_device("auto", "mdx_extra")
-
-
-def test_resolve_device_mps_paths(monkeypatch: pytest.MonkeyPatch) -> None:
-    _stub_imports(monkeypatch)
-    assert resolve_device("auto", "mdx_extra") == "mps"
-    assert resolve_device("mps", "mdx_extra") == "mps"
+    with pytest.raises(ReplayError, match="roformer"):
+        resolve_device("auto")
 
 
 def test_import_missing_points_at_extra() -> None:
-    with pytest.raises(ReplayError, match="separation"):
+    with pytest.raises(ReplayError, match="roformer"):
         bgm._import("replay.definitely.missing.backend")
 
 
@@ -263,13 +184,11 @@ def test_write_refuses_overwrite_and_missing_parent(tmp_path: Path) -> None:
 
 
 def test_separate_stereo_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _stub_imports(monkeypatch, vocals_gain=0.9)
+    _stub_backend(monkeypatch, 0.9)
     source = tmp_path / "in.wav"
     destination = tmp_path / "out.wav"
     _write_wav(source, 7.0)
-    config = SeparationConfig(
-        model_name="mdx_extra", chunk_seconds=30.0, overlap_seconds=1.0, device="cpu"
-    )
+    config = SeparationConfig(chunk_seconds=30.0, overlap_seconds=1.0, device="cpu")
     result = separate_vocals(source, destination, config)
     assert result.audio_seconds == pytest.approx(7.0)
     assert result.wall_seconds > 0.0
@@ -282,13 +201,11 @@ def test_separate_stereo_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
 
 def test_separate_mono_stays_mono(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _stub_imports(monkeypatch, vocals_gain=1.0)
+    _stub_backend(monkeypatch, 1.0)
     source = tmp_path / "mono.wav"
     destination = tmp_path / "mono-clean.wav"
     _write_wav(source, 3.0, channels=1)
-    config = SeparationConfig(
-        model_name="mdx_extra", chunk_seconds=30.0, overlap_seconds=1.0, device="cpu"
-    )
+    config = SeparationConfig(chunk_seconds=30.0, overlap_seconds=1.0, device="cpu")
     separate_vocals(source, destination, config)
     cleaned, channels = bgm._read_wav(destination)
     assert channels == 1
@@ -296,13 +213,11 @@ def test_separate_mono_stays_mono(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 
 
 def test_separate_merges_runt_tail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _stub_imports(monkeypatch, vocals_gain=1.0)
+    _stub_backend(monkeypatch, 1.0)
     source = tmp_path / "tail.wav"
     destination = tmp_path / "tail-clean.wav"
     _write_wav(source, 61.5)
-    config = SeparationConfig(
-        model_name="mdx_extra", chunk_seconds=30.0, overlap_seconds=1.0, device="cpu"
-    )
+    config = SeparationConfig(chunk_seconds=30.0, overlap_seconds=1.0, device="cpu")
     result = separate_vocals(source, destination, config)
     assert result.audio_seconds == pytest.approx(61.5)
     cleaned, _ = bgm._read_wav(destination)
@@ -320,9 +235,7 @@ def test_separate_rejects_backend_without_vocals(
     monkeypatch.setattr(bgm, "_load_backend", lambda name, device: _NoVocals())
     source = tmp_path / "in.wav"
     _write_wav(source, 1.0)
-    config = SeparationConfig(
-        model_name="mdx_extra", chunk_seconds=30.0, overlap_seconds=1.0, device="cpu"
-    )
+    config = SeparationConfig(chunk_seconds=30.0, overlap_seconds=1.0, device="cpu")
     with pytest.raises(ReplayError, match="no vocals stem"):
         separate_vocals(source, tmp_path / "out.wav", config)
 
@@ -335,9 +248,7 @@ def test_separate_rejects_misshapen_chunk(tmp_path: Path, monkeypatch: pytest.Mo
     monkeypatch.setattr(bgm, "_load_backend", lambda name, device: _Short())
     source = tmp_path / "in.wav"
     _write_wav(source, 1.0)
-    config = SeparationConfig(
-        model_name="mdx_extra", chunk_seconds=30.0, overlap_seconds=1.0, device="cpu"
-    )
+    config = SeparationConfig(chunk_seconds=30.0, overlap_seconds=1.0, device="cpu")
     with pytest.raises(ReplayError, match="misshapen"):
         separate_vocals(source, tmp_path / "out.wav", config)
 
@@ -429,39 +340,9 @@ def test_mlx_backend_requires_pinned_offline_weights_and_explicit_stream(
         resolve_device("auto")
 
 
-def test_demucs_backend_returns_input_as_vocals(monkeypatch: pytest.MonkeyPatch) -> None:
-    _stub_imports(monkeypatch)
-    backend = bgm._load_backend("htdemucs", "cpu")
-    assert backend.sources == ("drums", "bass", "other", "vocals")
-    chunk = np.stack([np.linspace(-0.5, 0.5, SAMPLERATE, dtype=np.float32)] * 2).astype(np.float32)
-    vocals = backend.extract_vocals(chunk)
-    assert np.array_equal(vocals, chunk)
-    assert np.array_equal(backend.extract_instrumental(chunk), np.zeros_like(chunk))
-
-
-def test_a_demucs_backend_on_mps_registers_the_graph_release_at_exit(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _stub_imports(monkeypatch)
-    registered: list[str] = []
-    monkeypatch.setattr(bgm, "release_mps_graphs_at_exit", lambda: registered.append("mps"))
-    bgm._load_backend("htdemucs", "mps")
-    bgm._load_backend("htdemucs", "cpu")
-    assert registered == ["mps"]
-
-
-def test_demucs_backend_requires_vocals_stem(monkeypatch: pytest.MonkeyPatch) -> None:
-    _stub_imports(monkeypatch, sources=("drums", "bass"))
-    with pytest.raises(ReplayError, match="no vocals stem"):
+def test_load_backend_rejects_any_other_model() -> None:
+    with pytest.raises(ReplayError, match="Unsupported separation model"):
         bgm._load_backend("htdemucs", "cpu")
-
-
-def test_demucs_backend_rejects_short_chunk(monkeypatch: pytest.MonkeyPatch) -> None:
-    _stub_imports(monkeypatch, short_by=8)
-    backend = bgm._load_backend("htdemucs", "cpu")
-    chunk = np.zeros((2, SAMPLERATE), dtype=np.float32)
-    with pytest.raises(ReplayError, match="unexpected shape"):
-        backend.extract_vocals(chunk)
 
 
 def test_wiener_mask_preserves_voice_phase_and_removes_separated_music(

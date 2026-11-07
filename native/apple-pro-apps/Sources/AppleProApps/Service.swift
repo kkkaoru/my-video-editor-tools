@@ -207,7 +207,7 @@ actor NativeService {
         "allOperationsGuaranteed": .bool(false),
       ])
     case "media_verify_video", "audio_measure", "video_frame_measure", "audio_transcribe",
-      "audio_reference_analyze", "audio_sound_activity", "audio_separate_vocals",
+      "audio_reference_analyze", "audio_sound_activity",
       "audio_cue_track", "video_text_recognize", "video_head_detect", "video_face_track",
       "speech_locale_reserve", "audio_transcribe_whisper", "caption_text_measure",
       "video_foreground_measure":

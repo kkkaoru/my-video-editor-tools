@@ -6,8 +6,8 @@ cannot be mistaken for speech loss and restored as music. This is one generic
 signal-derived rule, not a per-recording preset.
 
 Heavy ML dependencies stay behind optional uv extras. NumPy is a development
-dependency; MLX and legacy Demucs are loaded lazily so the default locked
-environment never imports them.
+dependency; MLX is loaded lazily so the default locked environment never
+imports it.
 """
 
 from __future__ import annotations
@@ -26,7 +26,6 @@ import numpy as np
 from numpy.typing import NDArray
 
 from replay.core import ReplayError
-from replay.mps_graph_cache import release_mps_graphs_at_exit
 
 MODEL_NAME = "mlx-community/mel-roformer-mlx"
 MODEL_REVISION = "639de4848eb79a9e29cc8cba3c01170ddf165eef"
@@ -158,8 +157,7 @@ def _import(name: str) -> Any:
     try:
         return importlib.import_module(name)
     except ImportError as error:
-        extra = "roformer" if name.startswith(("mlx", "huggingface")) else "separation"
-        raise ReplayError(f"Install separation support: uv sync --extra {extra}") from error
+        raise ReplayError("Install separation support: uv sync --extra roformer") from error
 
 
 class SeparationBackend(Protocol):
@@ -171,58 +169,6 @@ class SeparationBackend(Protocol):
     def extract_vocals(self, chunk: NDArray[np.float32]) -> NDArray[np.float32]: ...
 
     def extract_instrumental(self, chunk: NDArray[np.float32]) -> NDArray[np.float32]: ...
-
-
-class _DemucsBackend:
-    """Demucs vocals extraction; torch I/O only, math stays in NumPy."""
-
-    def __init__(self, model_name: str, device: str) -> None:
-        torch = _import("torch")
-        pretrained = _import("demucs.pretrained")
-        apply = _import("demucs.apply")
-        model = pretrained.get_model(model_name)
-        if device == "mps":
-            release_mps_graphs_at_exit()
-        model.to(device)
-        model.eval()
-        names = tuple(str(name) for name in model.sources)
-        if VOCALS_SOURCE not in names:
-            raise ReplayError(f"Model {model_name} has no vocals stem")
-        self._model: Any = model
-        self._torch: Any = torch
-        self._apply: Any = apply
-        self._device = device
-        self._sources = names
-
-    @property
-    def sources(self) -> tuple[str, ...]:
-        return self._sources
-
-    def _extract_sources(self, chunk: NDArray[np.float32]) -> NDArray[np.float32]:
-        torch = self._torch
-        batch = torch.stack(
-            [torch.from_numpy(np.ascontiguousarray(channel)) for channel in chunk]
-        ).unsqueeze(0)
-        batch = batch.to(self._device)
-        with torch.no_grad():
-            stems = self._apply.apply_model(self._model, batch, shifts=0, split=True, overlap=0.25)
-        result = np.asarray(stems[0].cpu().numpy(), dtype=np.float32)
-        if result.shape != (len(self._sources), *chunk.shape):
-            raise ReplayError("Model returned stems with an unexpected shape")
-        return result
-
-    def extract_vocals(self, chunk: NDArray[np.float32]) -> NDArray[np.float32]:
-        vocals = self._extract_sources(chunk)[self._sources.index(VOCALS_SOURCE)]
-        return np.asarray(vocals, dtype=np.float32)
-
-    def extract_instrumental(self, chunk: NDArray[np.float32]) -> NDArray[np.float32]:
-        indices = [index for index, name in enumerate(self._sources) if name != VOCALS_SOURCE]
-        if not indices:
-            return np.zeros_like(chunk)
-        return np.asarray(
-            np.sum(self._extract_sources(chunk)[indices], axis=0, dtype=np.float32),
-            dtype=np.float32,
-        )
 
 
 class _MlxBackend:
@@ -307,9 +253,9 @@ class _MlxBackend:
 
 
 def _load_backend(model_name: str, device: str) -> SeparationBackend:
-    if model_name == MODEL_NAME:
-        return _MlxBackend(device)
-    return _DemucsBackend(model_name, device)
+    if model_name != MODEL_NAME:
+        raise ReplayError(f"Unsupported separation model: {model_name}")
+    return _MlxBackend(device)
 
 
 @dataclass(frozen=True)
@@ -419,23 +365,15 @@ class MusicRemovalVerification:
     reason: str
 
 
-def resolve_device(requested: str, model_name: str = MODEL_NAME) -> str:
+def resolve_device(requested: str) -> str:
     """Honor explicit CPU; auto/mps never silently fall back from Metal."""
     if requested not in ("auto", "mps", "cpu"):
         raise ValueError("Separation device must be auto, mps, or cpu")
-    if model_name == MODEL_NAME:
-        if requested == "cpu":
-            return "cpu"
-        if not bool(_import("mlx.core").metal.is_available()):
-            raise ReplayError("Pinned MLX separation requires Apple Metal")
-        return "mps"
     if requested == "cpu":
         return "cpu"
-    torch = _import("torch")
-    available = bool(torch.backends.mps.is_available())
-    if requested == "mps" and not available:
-        raise ReplayError("MPS is not available on this machine")
-    return "mps" if available else "cpu"
+    if not bool(_import("mlx.core").metal.is_available()):
+        raise ReplayError("Pinned MLX separation requires Apple Metal")
+    return "mps"
 
 
 def _chunk_bounds(total: int, chunk: int, overlap: int) -> list[tuple[int, int]]:
@@ -825,7 +763,7 @@ def separate_vocals(
     chunk = int(active.chunk_seconds * MODEL_SAMPLE_RATE)
     overlap = int(active.overlap_seconds * MODEL_SAMPLE_RATE)
     bounds = _chunk_bounds(total, chunk, overlap)
-    device = resolve_device(active.device, active.model_name) if _backend is None else active.device
+    device = resolve_device(active.device) if _backend is None else active.device
     backend = _backend if _backend is not None else _load_backend(active.model_name, device)
     if VOCALS_SOURCE not in backend.sources:
         raise ReplayError("Separation backend has no vocals stem")

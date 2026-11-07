@@ -417,7 +417,6 @@ Markdownを含めて使用禁止です。** 引き継ぎ文書、調査メモ、
 | 投機的デコードのドラフト（評価用、本番では使わない） | MLX fp16、`edits/models/kotoba-whisper-v2.0-7eb57527/mlx-draft-decoder/`（kotoba-tech/kotoba-whisper-v2.0、commit `7eb57527`、Apache-2.0。2層デコーダのみ変換、`weights.safetensors` sha256 `fa69007e…f2c0`。`ACQUISITION-RECORD.json`・`CONVERSION-RECORD.json` 併置） | `replay.asr_speculative`（既定オフ、どこからも呼ばれない）。mlx 0.32.2・mlx-whisper 0.4.3 専用の厳密gemv Metalカーネルで、10分の検証で生JSONが通常デコードとバイト一致。ただし実測で通常デコード比0.6〜0.9倍（同期削減・行バッチ化後も推定上限はデコード部のみ約1.17倍）で、採用基準1.2倍に届かず採用しない。版不一致・自己テスト失敗時は通常デコードに戻る。 |
 | WhisperKit ASR（別経路） | コンパイル済みCore ML、`edits/models/whisperkit-coreml/<revision>/<model>/` | 全22ファイルを取得・ハッシュ検証済み。合成音声の推論成功。全nativeゲートは未合格で、今回の字幕ASRには使わない。 |
 | Whisper tokenizer | ローカルJSON、`edits/models/whisper-tokenizer/<revision>/` | 既存資産で日本語往復変換テスト成功。リポジトリ内にも3ファイルを取得・ハッシュ検証済み。 |
-| 音声分離 | Core ML、`edits/models/htdemucs-coreml/compiled/HTDemucs_SourceSeparation_F32.mlmodelc` | 既存native検証で使用。ファイル名のF32に反し実入出力はFloat16なので実契約を検証する。 |
 | Web Viewerの切り抜き（clef） | MLX 4bit、`edits/models/clef-OptiQ-4bit/`（[mlx-community/clef-OptiQ-4bit](https://huggingface.co/mlx-community/clef-OptiQ-4bit)、commit `24f9606c`、Apache-2.0、`hf download` で取得、画像用 `optiq_vision.safetensors` は除外、18GB） | Macで切り抜きを作る既定の判定モデル（`replay.clip_models` の `/clef`、`uv run --isolated --locked --extra clips`）。判定部分（joint schema head）はCloudflare/clefの公式実装をnumpyへ移植し、公式PyTorch実装と最大誤差1.2e-6で一致。採点済み191本でCloudflare clefと入力トークン数が全件一致、答えの相関r 0.989、clairic併用AUC 0.756（Cloudflare 0.762）。`mlx-optiq` は使わない。 |
 | Web Viewerの切り抜きのタイトル・要約 | MLX 8bit、`edits/models/LFM3-1.7B-MLX-8bit/`（[LiquidAI/LFM3-1.7B-MLX-8bit](https://huggingface.co/LiquidAI/LFM3-1.7B-MLX-8bit)、commit `ee7667f3`、lfm1.0（LiquidAI独自ライセンス）、1.7GB） | GLMの代わりにMacで使う（`/lfm3`、mlx-vlm git `230fc308`、思考なし・greedy）。検証用2配信の依頼で1回3〜9秒（Bonsaiは約58秒）、JSON形式は成功。Bonsaiより言い回しが字義どおり。 |
 | 評価用の厳しい判定役（Bonsai） | MLX 2bit（3値）、`edits/models/Ternary-Bonsai-2-9B-mlx-2bit/`（[prism-ml/Ternary-Bonsai-2-9B-mlx-2bit](https://huggingface.co/prism-ml/Ternary-Bonsai-2-9B-mlx-2bit)、commit `f4e28a59`、Apache-2.0、3.4GB） | `bun run clips:eval` の手元の判定役だけに使う（`/bonsai`）。DeepSeek採点済み191本で一致κ 0.04（厳しい指示で0.10）なので、精度の物差しにはならない。 |
@@ -502,8 +501,8 @@ HFキャッシュのリンク先がディレクトリ外にある場合、その
 適合しません。境界検証を弱めず、承認された資産を通常ファイルとしてリポジトリ内の専用
 ディレクトリへ保存・照合してください。推論中のHub取得やMLXへの自動切替は行いません。
 
-nativeテストは子プロセス環境の `WHISPER_TEST_MODEL`、`WHISPER_TEST_TOKENIZER`、
-`DEMUCS_TEST_MODEL` で検証済みのディレクトリを明示します。変数の設定だけではモデルの
+nativeテストは子プロセス環境の `WHISPER_TEST_MODEL`、`WHISPER_TEST_TOKENIZER` で
+検証済みのディレクトリを明示します。変数の設定だけではモデルの
 配置・完全取得・実推論成功を証明しません。上記保存先は規約であり、自動インストールされません。
 
 **取得前の検証結果：** tokenizer単独2テストは成功し、指定後のnative全379テストは

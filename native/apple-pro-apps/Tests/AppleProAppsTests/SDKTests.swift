@@ -50,7 +50,7 @@ struct SDKTests {
       let catalog = try await client.listTools()
       // The registered specification groups currently declare 58 tools;
       // local-only reference-media/mux-pcm commands do not enter this catalog.
-      let expectedToolCount = 58
+      let expectedToolCount = 57
       let names = Set(catalog.tools.map(\.name))
       #expect(catalog.tools.count == expectedToolCount)
       #expect(names.count == expectedToolCount)

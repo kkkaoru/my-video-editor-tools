@@ -290,7 +290,7 @@ def _mock_delivery(
     monkeypatch.setattr(restore, "_run", run)
     monkeypatch.setattr(restore, "_read_wav", read_wav)
     monkeypatch.setattr(restore, "_write_wav", write_wav)
-    monkeypatch.setattr(restore, "resolve_device", lambda requested, model: "mps")
+    monkeypatch.setattr(restore, "resolve_device", lambda requested: "mps")
     monkeypatch.setattr(restore, "_load_backend", lambda model, device: backend)
     monkeypatch.setattr(restore, "separate_vocals", separate)
     return source, revision, backend

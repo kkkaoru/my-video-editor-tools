@@ -497,7 +497,7 @@ def _restore_delivery(
     audio_seconds = original.shape[1] / MODEL_SAMPLE_RATE
     mask = _speech_mask(subtitle, original.shape[1])
     config = SeparationConfig(device=device)
-    backend = _load_backend(config.model_name, resolve_device(config.device, config.model_name))
+    backend = _load_backend(config.model_name, resolve_device(config.device))
     separation = separate_vocals(input_wav, vocals_wav, config, _backend=backend)
     vocals, vocal_channels = _read_wav(vocals_wav)
     if vocal_channels != channels or vocals.shape != original.shape:
@@ -814,7 +814,7 @@ def _apply_listening_approved(
     audio_seconds = original.shape[1] / MODEL_SAMPLE_RATE
     del original
     if reused is None:
-        backend = _load_backend(config.model_name, resolve_device(config.device, config.model_name))
+        backend = _load_backend(config.model_name, resolve_device(config.device))
         inference = separate_vocals(input_wav, vocals_wav, config, _backend=backend)
         if abs(inference.audio_seconds - audio_seconds) > 1 / MODEL_SAMPLE_RATE:
             raise ReplayError("MLX vocals do not match the input duration")
