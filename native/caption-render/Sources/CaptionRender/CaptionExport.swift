@@ -32,6 +32,12 @@ public struct CaptionExportReport: Codable, Equatable, Sendable {
   public let ranges: [CaptionExportSegment]
   /// Seconds of exported video.
   public let duration: Double
+  /// The part of the BGM mixed under it, when one was.
+  public let music: CaptionExportMusicFit?
+  /// Titles left out where a range holds none of their speech, only the end of their display.
+  public let speechlessTitles: [String]
+  /// How the audio's end runs into its start, when a BGM was mixed for looping.
+  public let loopAudio: LoopAudioReport?
 }
 
 /// The exported movie's video codec.
@@ -51,6 +57,14 @@ public enum CaptionExport {
   static let audioRate = 48_000
   static let audioChannels = 2
   static let audioBitRate = 256_000
+  static var pcmSettings: [String: Any] {
+    [
+      AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: audioRate,
+      AVNumberOfChannelsKey: audioChannels, AVLinearPCMBitDepthKey: 32,
+      AVLinearPCMIsFloatKey: true, AVLinearPCMIsBigEndianKey: false,
+      AVLinearPCMIsNonInterleaved: false,
+    ]
+  }
   static let writerPollInterval = Duration.milliseconds(2)
 
   /// - Parameters:
@@ -62,13 +76,15 @@ public enum CaptionExport {
   ///   - speakerFills: a speaker's own face colours, over `fill` for that speaker's titles.
   ///   - nameplate: drawn under the captions on every frame (`CaptionNameplateRenderer.bitmap`).
   ///   - allowBurned: export a plan whose movie already has these captions burned in.
+  ///   - music: a BGM mixed under the movie so that it wraps with it (the movie needs audio).
   ///   - progress: called with (frames written, frames in total) after each frame.
   public static func export(
     movie: URL, plan: CaptionPlan?, ranges: [CaptionExportRange]?, layout: CaptionLayout? = nil,
     faces: CaptionFaces? = nil, fill: CaptionFill? = nil,
     speakerFills: [String: CaptionFill] = [:],
     nameplate: MotionCaptionBitmap? = nil, output: URL, codec: CaptionVideoCodec = .h264,
-    allowBurned: Bool = false, progress: (@Sendable (Int, Int) -> Void)? = nil
+    allowBurned: Bool = false, music: CaptionExportMusic? = nil,
+    progress: (@Sendable (Int, Int) -> Void)? = nil
   ) async throws -> CaptionExportReport {
     var captions: Captions?
     if let plan {
@@ -91,16 +107,28 @@ public enum CaptionExport {
     let (source, canvas) = try await tracks(asset, expected: plan.map(Canvas.init))
     let segments = try segments(ranges, canvas: canvas)
     do {
+      if music != nil, source.audio == nil {
+        throw CaptionRenderError.invalid("BGM is mixed under a movie's audio; it has none")
+      }
+      let seconds =
+        Double(segments.reduce(0) { $0 + $1.endFrame - $1.startFrame }) / Double(canvas.rate)
+      var fit: CaptionExportMusicFit?
+      if let music { fit = try await MusicLoopFit.fit(music, seconds: seconds) }
       let frames = try await write(
         source, segments: segments, canvas: canvas, captions: &captions, to: staging,
-        codec: codec, progress: progress)
+        codec: codec, music: music.flatMap { chosen in fit.map { (chosen, $0) } },
+        progress: progress)
       try await verify(staging, frames: frames, audio: source.audio != nil)
+      let loopAudio = music == nil ? nil : try await LoopAudioCheck.measure(staging)
       guard renamex_np(staging.path, output.path, UInt32(RENAME_EXCL)) == 0 else {
         throw CaptionRenderError.invalid("Refusing to overwrite \(output.path)")
       }
       return CaptionExportReport(
         output: output.path, frames: frames, ranges: segments,
-        duration: Double(frames) / Double(canvas.rate))
+        duration: Double(frames) / Double(canvas.rate), music: fit,
+        speechlessTitles: speechless(captions?.titles ?? [], in: segments).flatMap { $0 }.map {
+          (captions?.titles ?? [])[$0].text
+        }, loopAudio: loopAudio)
     } catch {
       try discard(staging)
       throw error
@@ -158,6 +186,27 @@ public enum CaptionExport {
       frame - segment.outputFrame < segment.endFrame - segment.startFrame
     else { return nil }
     return segment.startFrame + frame - segment.outputFrame
+  }
+
+  /// The index of the segment holding exported frame `frame`.
+  static func segmentIndex(_ frame: Int, in segments: [CaptionExportSegment]) -> Int {
+    segments.lastIndex { $0.outputFrame <= frame } ?? 0
+  }
+
+  /// Per segment, the titles on screen in it none of whose graphemes are spoken in it: only the
+  /// end of their display falls inside, over other sound or silence. They would read as captions
+  /// for speech the clip does not hold (user, 2026-11-08).
+  static func speechless(_ titles: [MotionCaptionTitle], in segments: [CaptionExportSegment])
+    -> [[Int]]
+  {
+    segments.map { segment in
+      let frames = segment.startFrame..<segment.endFrame
+      return titles.indices.filter { index in
+        let title = titles[index]
+        return title.startFrame < segment.endFrame && segment.startFrame < title.endFrame
+          && !title.graphemeFrames.contains(where: frames.contains)
+      }
+    }
   }
 
   /// A fresh hidden name beside `output`, so the final rename stays on one volume.
@@ -254,7 +303,8 @@ public enum CaptionExport {
   static func write(
     _ source: Source, segments: [CaptionExportSegment], canvas plan: Canvas,
     captions: inout Captions?, to staging: URL,
-    codec: CaptionVideoCodec, progress: (@Sendable (Int, Int) -> Void)?
+    codec: CaptionVideoCodec, music: (CaptionExportMusic, CaptionExportMusicFit)?,
+    progress: (@Sendable (Int, Int) -> Void)?
   ) async throws -> Int {
     let composition = AVMutableComposition()
     guard
@@ -284,15 +334,25 @@ public enum CaptionExport {
     frames.videoComposition = videoComposition(composition, plan: plan, frames: total)
     reader.add(frames)
     var sound: AVAssetReaderAudioMixOutput?
+    // Beside the staging file, so `discard` removes it with the rest on a failure.
+    let looped = staging.appendingPathExtension("music.caf")
+    defer { try? FileManager.default.removeItem(at: looped) }
+    var loop: AVURLAsset?
+    defer { withExtendedLifetime(loop) {} }
     if let audio {
+      var mix: (tracks: [AVCompositionTrack], audioMix: AVAudioMix)?
+      if let (chosen, fit) = music {
+        try await MusicLoopFit.render(
+          chosen, fit, seconds: Double(total) / Double(plan.rate), to: looped)
+        let asset = AVURLAsset(url: looped)
+        loop = asset
+        mix = try await MusicLoopFit.mix(
+          loop: asset, total: time(total, plan.rate), voice: audio, segments: segments,
+          rate: plan.rate, into: composition)
+      }
       let output = AVAssetReaderAudioMixOutput(
-        audioTracks: [audio],
-        audioSettings: [
-          AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: audioRate,
-          AVNumberOfChannelsKey: audioChannels, AVLinearPCMBitDepthKey: 32,
-          AVLinearPCMIsFloatKey: true, AVLinearPCMIsBigEndianKey: false,
-          AVLinearPCMIsNonInterleaved: false,
-        ])
+        audioTracks: [audio] + (mix?.tracks ?? []), audioSettings: pcmSettings)
+      output.audioMix = mix?.audioMix
       reader.add(output)
       sound = output
     }
@@ -335,6 +395,7 @@ public enum CaptionExport {
     var videoDone = false
     var audioDone = voice == nil
     var shown: [Int: Int]? = nil
+    let silent = speechless(captions?.titles ?? [], in: segments).map { Set($0) }
     var drawn: [UInt8] = []
     do {
       while !videoDone || !audioDone {
@@ -349,9 +410,10 @@ public enum CaptionExport {
               let delivery = deliveryFrame(frame, in: segments)
             else { throw CaptionRenderError.unavailable("The movie gave an unexpected frame") }
             if var current = captions {
-              let state = visible(current.titles, at: delivery)
+              let hidden = silent[segmentIndex(frame, in: segments)]
+              let state = visible(current.titles, at: delivery).filter { !hidden.contains($0.key) }
               if state != shown {
-                let bitmaps = try current.overlay.layers(at: delivery).map(\.bitmap)
+                let bitmaps = try current.overlay.layers(at: delivery, hiding: hidden).map(\.bitmap)
                 let layers = (current.nameplate.map { [$0] } ?? []) + bitmaps
                 drawn =
                   layers.isEmpty
@@ -391,6 +453,8 @@ public enum CaptionExport {
       writer.cancelWriting()
       throw error
     }
+    // Exactly the movie's length: an encoder's padding after the end would be a gap in a loop.
+    writer.endSession(atSourceTime: time(total, plan.rate))
     await writer.finishWriting()
     guard writer.status == .completed else {
       throw failure("The encoder did not finish", writer.error)

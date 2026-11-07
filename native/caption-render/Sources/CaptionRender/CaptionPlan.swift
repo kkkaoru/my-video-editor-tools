@@ -32,13 +32,16 @@ public struct CaptionPlan: Codable, Equatable, Sendable {
   /// neither: a plan without them keeps only each title's anchor inside the canvas.
   public let safeLeft: Int?
   public let safeRight: Int?
+  /// The caption logic that wrote the plan (`replay.caption_revision`); absent on older plans.
+  public let captionRevision: Int?
 
   /// This plan with its titles replaced (a resolved placement), validated like the plan.
   public func replacing(titles: [MotionCaptionTitle]) throws -> CaptionPlan {
     let plan = CaptionPlan(
       version: version, clock: clock, movie: movie, burned: burned, width: width,
       height: height, rate: rate, frames: frames, style: style, titles: titles,
-      nameplate: nameplate, speakers: speakers, safeLeft: safeLeft, safeRight: safeRight)
+      nameplate: nameplate, speakers: speakers, safeLeft: safeLeft, safeRight: safeRight,
+      captionRevision: captionRevision)
     try plan.validate()
     return plan
   }
@@ -94,7 +97,8 @@ public struct CaptionPlan: Codable, Equatable, Sendable {
     let shape = try JSONShape.of(data)
     let speakers = shape.has("speakers")
     let required = speakers ? keys.union(["speakers"]) : keys
-    try shape.requireKeys(required, allowed: required.union(safeKeys), in: "A caption plan")
+    try shape.requireKeys(
+      required, allowed: required.union(safeKeys).union(["captionRevision"]), in: "A caption plan")
     for speaker in shape["speakers"].items {
       try speaker.requireKeys(
         speakerKeys, allowed: speakerKeys.union(speakerOptions), in: "A caption speaker")
@@ -129,7 +133,8 @@ public struct CaptionPlan: Codable, Equatable, Sendable {
       (1...Self.maximumSide).contains(width), (1...Self.maximumSide).contains(height), rate > 0,
       frames > 0, (version == 2) == (speakers != nil),
       (safeLeft == nil) == (safeRight == nil),
-      (safeLeft ?? 0) >= 0, (safeRight ?? 0) >= 0, (safeLeft ?? 0) + (safeRight ?? 0) < width
+      (captionRevision ?? 0) >= 0, (safeLeft ?? 0) >= 0, (safeRight ?? 0) >= 0,
+      (safeLeft ?? 0) + (safeRight ?? 0) < width
     else { throw CaptionRenderError.invalid("Invalid caption plan header") }
     try style.validate()
     let ids = try validateSpeakers()

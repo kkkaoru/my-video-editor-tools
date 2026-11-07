@@ -157,6 +157,27 @@ struct CaptionPlacementTests {
   }
 }
 
+@Suite struct CaptionRevisionTests {
+  static func plan(_ revision: Int?) throws -> CaptionPlan {
+    var object = try #require(
+      JSONSerialization.jsonObject(with: Data(contentsOf: CaptionPlanTests.fixture))
+        as? [String: Any])
+    if let revision { object["captionRevision"] = revision }
+    return try CaptionPlan.decode(JSONSerialization.data(withJSONObject: object))
+  }
+
+  @Test func theRevisionIsOptionalAndSurvivesReplacingTitles() throws {
+    #expect(try Self.plan(nil).captionRevision == nil)
+    let plan = try Self.plan(1)
+    #expect(plan.captionRevision == 1)
+    #expect(try plan.replacing(titles: plan.titles).captionRevision == 1)
+  }
+
+  @Test func aNegativeRevisionIsRefused() {
+    #expect(throws: CaptionRenderError.self) { try Self.plan(-1) }
+  }
+}
+
 @Suite struct CaptionSafeZoneTests {
   /// The shared plan with a 1000 px width, font size 100, rim 13, and these margins.
   static func plan(left: Int?, right: Int?) throws -> CaptionPlan {

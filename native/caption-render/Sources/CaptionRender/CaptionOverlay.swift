@@ -82,12 +82,13 @@ public struct CaptionOverlay {
       canvasHeight: plan.height)
   }
 
-  /// The captions showing on `frame`, in title order (later ones are drawn on top).
-  public mutating func layers(at frame: Int) throws -> [CaptionLayer] {
+  /// The captions showing on `frame`, in title order (later ones are drawn on top), without the
+  /// titles at the indices in `hiding`.
+  public mutating func layers(at frame: Int, hiding: Set<Int> = []) throws -> [CaptionLayer] {
     var shown: [CaptionLayer] = []
     for (index, title) in titles.enumerated() {
       let visible = title.visible(at: frame)
-      guard visible > 0 else {
+      guard visible > 0, !hiding.contains(index) else {
         states[index] = nil
         continue
       }

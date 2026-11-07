@@ -201,6 +201,10 @@ D=/path/to/delivery/2026-11-02_18-30-45_JST_replay-123-review
   --range 177:181 --range 1200:1203 --no-nameplate --no-gradient --top '#FFD400'
 ```
 
+`--music FILE [--music-gain-db DB]` mixes a BGM under the export so that it loops with it; the report
+then has `music` and `loopAudio`, and `caption-burn check-loop MOVIE` measures a finished file's seam (see
+[clips that loop](operations.md#clips-that-loop-with-their-bgm)).
+
 On success it exits 0 and prints one JSON report to stdout:
 
 ```json

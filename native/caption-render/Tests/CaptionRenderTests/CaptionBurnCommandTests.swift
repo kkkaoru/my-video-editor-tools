@@ -210,10 +210,10 @@ struct CaptionBurnCommandTests {
     #expect(try CaptionPlan.decode(Self.speakersPlan).speakers?.count == 2)
     func run(_ name: String, _ options: [String]) async throws -> [UInt8] {
       _ = try await CaptionBurnCommand(
-        arguments: [movie.path, plan.path, name, "--range", "0.3:0.4"] + options,
+        arguments: [movie.path, plan.path, name, "--range", "0.1:0.4"] + options,
         directory: directory
       ).run()
-      return try #require(try await Synthetic.frames(directory.appendingPathComponent(name)).first)
+      return try #require(try await Synthetic.frames(directory.appendingPathComponent(name)).last)
     }
     let both = Synthetic.marked(try await run("both.mp4", ["--no-gradient"]))
     let left = Synthetic.marked(try await run("left.mp4", ["--hide-speaker", "right"]))

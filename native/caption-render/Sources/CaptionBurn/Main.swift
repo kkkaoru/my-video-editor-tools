@@ -6,8 +6,16 @@ import Foundation
 struct CaptionBurnMain {
   static func main() async {
     do {
+      let arguments = Array(CommandLine.arguments.dropFirst())
+      if arguments.first == "check-loop", arguments.count == 2 {
+        let report = try await LoopAudioCheck.measure(URL(fileURLWithPath: arguments[1]))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try FileHandle.standardOutput.write(contentsOf: encoder.encode(report) + Data("\n".utf8))
+        exit(report.isClean ? 0 : 1)
+      }
       let command = try CaptionBurnCommand(
-        arguments: Array(CommandLine.arguments.dropFirst()),
+        arguments: arguments,
         directory: URL(fileURLWithPath: FileManager.default.currentDirectoryPath))
       let report = try await command.run()
       let encoder = JSONEncoder()

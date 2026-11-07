@@ -218,8 +218,8 @@ struct CaptionExportTests {
       movie: movie, plan: plan,
       // Later first, then earlier, then overlapping the first.
       ranges: [
-        CaptionExportRange(start: 0.5, end: 0.7), CaptionExportRange(start: 0, end: 0.1),
-        CaptionExportRange(start: 0.6, end: 0.7),
+        CaptionExportRange(start: 0.1, end: 0.3), CaptionExportRange(start: 0, end: 0.1),
+        CaptionExportRange(start: 0.1, end: 0.2),
       ],
       fill: CaptionFill(top: "#FF0000", bottom: "#00FF00", gradient: false), output: output,
       codec: .hevc, progress: { done, total in progress.add(done, total) })
@@ -229,8 +229,9 @@ struct CaptionExportTests {
     #expect(try await AVURLAsset(url: output).loadTracks(withMediaType: .audio).isEmpty)
     let frames = try await Synthetic.frames(output)
     #expect(
-      frames.map(Synthetic.marked).map { $0 > 0 } == Array(repeating: true, count: 6)
-        + [false, false, false, true, true, true])
+      frames.map(Synthetic.marked).map { $0 > 0 } == [
+        false, false, true, true, true, true, false, false, false, false, false, true,
+      ])
   }
 
   @Test func drawsTheNameplateUnderTheCaptions() async throws {

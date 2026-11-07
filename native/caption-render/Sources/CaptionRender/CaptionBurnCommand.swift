@@ -6,8 +6,12 @@ import Foundation
 ///       [--no-nameplate] [--nameplate-font FONT] [--no-gradient] [--top #RRGGBB]
 ///       [--bottom #RRGGBB] [--codec h264|hevc] [--over-burned] [--layout FILE]
 ///       [--mode plan|aboveFace|bottom|top|center] [--offset-x PX] [--offset-y PX]
-///       [--speaker ID]... [--hide-speaker ID]...
+///       [--speaker ID]... [--hide-speaker ID]... [--music FILE [--music-gain-db DB]]
+///     caption-burn check-loop MOVIE
 ///
+/// `--music` moves the ranges' ends into pauses (`LoopBoundary`) and mixes a BGM under the export
+/// so that it wraps with it (`CaptionExportMusic`); the report's `loopAudio` says how clean the
+/// wrap measures. `check-loop` measures any movie's wrap and fails unless it is clean.
 /// `--speaker` keeps only the named speakers' titles and `--hide-speaker` drops a speaker's
 /// (`unassigned`: titles without a speaker); positions are resolved before, so shown titles
 /// never move. A version-2 plan's speakers keep their own colours (`--no-gradient`: each its
@@ -27,7 +31,7 @@ public struct CaptionBurnCommand: Equatable, Sendable {
     + " [--nameplate-font FONT] [--no-gradient] [--top #RRGGBB] [--bottom #RRGGBB]"
     + " [--codec h264|hevc] [--over-burned] [--layout FILE]"
     + " [--mode plan|aboveFace|bottom|top|center] [--offset-x PX] [--offset-y PX]"
-    + " [--speaker ID]... [--hide-speaker ID]..."
+    + " [--speaker ID]... [--hide-speaker ID]... [--music FILE [--music-gain-db DB]]"
 
   public let movie: URL
   public let plan: URL
@@ -47,6 +51,7 @@ public struct CaptionBurnCommand: Equatable, Sendable {
   /// The speakers to keep (nil: all) and to drop.
   public let speakers: Set<String>?
   public let hiddenSpeakers: Set<String>
+  public let music: CaptionExportMusic?
 
   /// Parses the arguments after the program name; relative paths are against `directory`.
   public init(arguments: [String], directory: URL) throws {
@@ -65,6 +70,8 @@ public struct CaptionBurnCommand: Equatable, Sendable {
     var offsetY: Double?
     var speakers: Set<String>?
     var hidden: Set<String> = []
+    var musicFile: URL?
+    var musicGain = 0.0
     var rest = ArraySlice(arguments)
     func value() throws -> String {
       guard let next = rest.popFirst() else { throw CaptionRenderError.invalid(Self.usage) }
@@ -94,6 +101,8 @@ public struct CaptionBurnCommand: Equatable, Sendable {
       case "--offset-y": offsetY = try Self.number(try value())
       case "--speaker": speakers = (speakers ?? []).union([try value()])
       case "--hide-speaker": hidden.insert(try value())
+      case "--music": musicFile = Self.path(try value(), directory)
+      case "--music-gain-db": musicGain = try Self.number(try value())
       case let path where !path.hasPrefix("--"):
         positional.append(Self.path(path, directory))
       default: throw CaptionRenderError.invalid(Self.usage)
@@ -117,6 +126,7 @@ public struct CaptionBurnCommand: Equatable, Sendable {
     self.offsetY = offsetY
     self.speakers = speakers
     hiddenSpeakers = hidden
+    music = musicFile.map { CaptionExportMusic(file: $0, gain: Float(pow(10, musicGain / 20))) }
   }
 
   static func number(_ text: String) throws -> Double {
@@ -202,13 +212,17 @@ public struct CaptionBurnCommand: Equatable, Sendable {
       }
       icons = try CaptionSpeakerIcons.bitmap(plan, icons: files, showing: Set(ids))
     }
+    var chosen = ranges
+    if music != nil, let wanted = ranges {
+      chosen = try await LoopBoundary.snapped(movie: movie, ranges: wanted)
+    }
     return try await CaptionExport.export(
-      movie: movie, plan: shown, ranges: ranges, fill: fill(for: plan.style),
+      movie: movie, plan: shown, ranges: chosen, fill: fill(for: plan.style),
       speakerFills: plan.speakerFills(gradient: gradient),
       nameplate: CaptionUnderlay.bitmap(
         nameplate: bitmap, icons: icons, width: plan.width, height: plan.height),
       output: output,
-      codec: codec, allowBurned: overBurned, progress: progress)
+      codec: codec, allowBurned: overBurned, music: music, progress: progress)
   }
 
   /// The font folders `replay.caption_resource_inputs.font_roots` reads, in its order.
