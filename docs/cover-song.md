@@ -34,12 +34,36 @@ instead of squeezing the vowels around them.
 `align.hold_spans` lists source-time ranges of one sustained sound to lengthen by 35%, past that limit,
 for a line's last vowel that stops short of the song's. The delay stays until the next cut, so the next
 phrase keeps its time; leave enough quiet before it.
+`align.anchors` lists `[source, lead]` pairs that pin one source time to one lead time inside a fit,
+for a sound end the guide's own edges miss, such as a vowel that runs into a voiced consonant: the
+total level shows no end there, so compare the 1.5-3.5 kHz band with the song's. `align.contour_spans`
+lists lead-time ranges whose pitch follows the song's line itself instead of a level note, for a slide
+between two notes that the song draws differently. Neither runs by itself: the song's pitch is too rough
+to follow everywhere, so both stay editing intent.
 
 A note with little other held pitch around it is speech, and so is a phrase whose notes sit two
 semitones or more from the song's, so `tune` leaves their pitch alone. Correcting them gains no melody
 and slid spoken lines by over a semitone, which sounded processed. Where no shift applies, the voice
 skips the pitch tool, which costs detail even at zero shift, and also the tinny-band cut, because the
 high formant of a spoken vowel is part of the word.
+
+Held notes stay level. A note of 140 ms or more follows a smoothed copy of its own pitch instead of one
+fixed shift, so the voice's wobble does not stay in it. That curve starts where the voice runs into the
+note from the side the shift pushes away from, because a shift interpolated over that run-in overshot
+the note. A short note right after a held one takes the held note's target when its own is a semitone
+away and off the scale, and a hot slide is not softened when a note on the same target follows at once,
+which would put a step inside the held sound. A falling line that is no note of its own, over a steady
+guide or running into a held note, gets its own shift to the target.
+
+A pitch frame or two misread between two notes of one tone no longer lets a dip in the voice escape the
+flattening: the first note's curve runs on to the second. A real gap is left alone, since an unvoiced
+frame is no misread. A note read from a reverb tail, with no voice under it, gets no shift, because its
+corner would lean into the next sound.
+
+`rubberband -3 -F --pitchmap` applies a shift 88-92 ms before its map says, and pitch frames name their
+window's start, which adds 20 ms. `tune` delays the map by the measured 110 ms. Without that, the next
+note's shift lands on the second half of the current one and widens its wobble. `shift_lag` fails if a
+new version of the tool moves this.
 
 The voice keeps its dynamics: there is no compressor in `mix`, because a fast one lifted consonants and
 breath by up to 10 dB and halved the level range. `tune` only lowers what sounds tinny, measured from
@@ -81,6 +105,7 @@ listening. `tests/test_cover_check.py` holds each rule on synthetic signals, pas
 | `backing_top_loss` | Harp and high notes missing | Backing above 8 kHz against the mids, compared with the stem | at most 1 dB |
 | `processed_tilt` | Processed voice, lost detail | Per line, 2.1-3.6 kHz against 1.5-2.1 kHz, compared with the raw voice | at most +3.5 dB |
 | `squeezed_sound` | Cramped vowel | Rate of the sounding frames, 1st percentile | at least 0.79 |
+| `shift_lag` | Held notes wobbling | Delay that best fits the shift measured from the tuned voice to the planned curve | at most 20 ms |
 | `timing` | Lines off the song | Per line, typical distance of sound starts and ends from the guide's | at most 60 ms |
 | `caption_late`, `caption_early` | Captions late or early | Time from the displayed frame to the voice | 40 to 200 ms ahead |
 | `caption_overlap` | Two lines on screen | Overlap of neighbouring screens | none |
@@ -88,20 +113,23 @@ listening. `tests/test_cover_check.py` holds each rule on synthetic signals, pas
 The limits come from one song, so a second song may need them moved, with a measured reason. Each cell
 is that version's measure on the song they were set on, and a bold cell fails. Older versions' lyric
 line times were not kept, so `line_spread`, `weak_opening` and `timing` used the approved version's. A
-dash marks a measure that needs what was not kept: the timing plan of V9 and V10, and the captions of
-V9 to V13.
+dash marks a measure that needs what was not kept: the timing plan of V9 and V10, the captions of V9 to
+V13 and the pitch maps of V9 to V14. V15 was approved, and then the listener reported its held notes
+wobbling. V16 fixes that, and the listener then reported two passages of it, which V17 fixes. Neither pass
+includes listening yet.
 
-| Rule | V9 | V10 | V11 | V12 | V13 | V14 | V15 (approved) |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| `buried_note` | **8.7** | **3.0** | **8.9** | **8.2** | **8.2** | 11.9 | 11.9 |
-| `buried_end` | 9.8 | **2.1** | **6.4** | **3.8** | **4.3** | 7.4 | 7.4 |
-| `line_spread` | **2.6** | **4.4** | 0.0 | 0.5 | 0.8 | 0.8 | 0.8 |
-| `weak_opening` | -1.0 | **-3.5** | **-3.5** | **-2.5** | -0.2 | -0.2 | -0.2 |
-| `lost_dynamics` | **8.8** | 1.8 | 2.4 | 2.3 | 2.4 | 2.6 | 2.6 |
-| `top_lift` | **8.4** | 1.0 | 2.4 | 1.8 | 1.7 | 1.7 | 1.7 |
-| `processed_tilt` | - | - | **5.2** | 2.4 | 2.8 | 2.8 | 2.8 |
-| `timing` | **70** | **70** | **80** | **85** | 45 | 45 | 45 |
-| `caption_late` | - | - | - | - | - | **-37** | 47 |
+| Rule | V9 | V10 | V11 | V12 | V13 | V14 | V15 (approved) | V16 | V17 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `buried_note` | **8.7** | **3.0** | **8.9** | **8.2** | **8.2** | 11.9 | 11.9 | 11.8 | 11.5 |
+| `buried_end` | 9.8 | **2.1** | **6.4** | **3.8** | **4.3** | 7.4 | 7.4 | 7.3 | 7.2 |
+| `line_spread` | **2.6** | **4.4** | 0.0 | 0.5 | 0.8 | 0.8 | 0.8 | 0.8 | 0.8 |
+| `weak_opening` | -1.0 | **-3.5** | **-3.5** | **-2.5** | -0.2 | -0.2 | -0.2 | -0.1 | -0.2 |
+| `lost_dynamics` | **8.8** | 1.8 | 2.4 | 2.3 | 2.4 | 2.6 | 2.6 | 2.7 | 2.9 |
+| `top_lift` | **8.4** | 1.0 | 2.4 | 1.8 | 1.7 | 1.7 | 1.7 | 1.7 | 1.7 |
+| `processed_tilt` | - | - | **5.2** | 2.4 | 2.8 | 2.8 | 2.8 | 2.5 | 2.5 |
+| `shift_lag` | - | - | - | - | - | - | **100** | 0 | 0 |
+| `timing` | **70** | **70** | **80** | **85** | 45 | 45 | 45 | 45 | 45 |
+| `caption_late` | - | - | - | - | - | **-37** | 47 | 47 | 47 |
 
 `peak`, `backing_top_loss`, `squeezed_sound`, `caption_early` and `caption_overlap` failed none of the
 stored versions, so only the synthetic tests show that they can fail. A clipped sound the listener
@@ -110,8 +138,9 @@ reported stayed under the peak limit in every stored mix: `peak` catches a missi
 A pass does not replace listening. Five reported faults have no rule. For room reverb and the rhythm of
 a single phrase inside a line, the measures tried did not separate the rejected versions from the
 approved one. A doubled voice, a light voice and a clipped low note were not measured on their own,
-because the stems of those versions were not kept. Reject a mix by ear whatever `check` says, then look
-for a measure before moving a limit.
+because the stems of those versions were not kept. `shift_lag` checks one cause of wobbling held notes,
+not the wobble: the spread inside a note also rises on real slides and word ends, so no limit on it held.
+Reject a mix by ear whatever `check` says, then look for a measure before moving a limit.
 
 ## Running a new song
 
@@ -136,10 +165,32 @@ rules have no setting to repair them, and the limits never move. When no repair 
 rounds, the harness exits 1 with the failing measures and renders nothing. After a pass it renders,
 runs `verify` and decodes the whole video.
 
-`align.hold_spans` and `align.syllable_spans` stay editing intent, so the harness never adds them. A
+`align.hold_spans`, `align.syllable_spans`, `align.anchors` and `align.contour_spans` stay editing
+intent, so the harness never adds them. A
 pass still means only that `check` passed: the limits come from one song, and the listening comes
 after it.
 
 So far it has run on that one song, starting from no spans at all. It passed in four rounds and found
 the approved fit to the digit, but it stopped as soon as the rules passed: `timing` ended at 60 ms, on
 the limit, where the approved version's rhythm span over three lines reached 45 ms.
+
+## Fixing one passage
+
+When the listener names a passage of a version, change that passage and nothing else.
+
+1. Copy the config to a new one with its own `render_dir` and `output_video`, so the version the listener
+   heard stays. Older configs lack newer keys and do not load, so compare against a render folder.
+2. Measure the passage against the song before changing anything:
+   `python -m replay.cover_compare OLD_RENDER_DIR --config OLD_OR_NEW.json --span START STOP`. It needs
+   a `tune` of the new config, so run that first with the settings unchanged.
+3. Name the cause from the numbers. Add editing intent to the new config (`align.anchors`,
+   `align.contour_spans`, `align.hold_spans`, `mix.lifts`), or fix shared code when the cause is general.
+4. Run `tune`, `mix`, `render`, `check` and `verify`.
+5. Run `cover_compare` again. Its first lines list every timing move, shift change and note difference
+   across the whole song, and each must belong to the passage. Anything else is a side effect to remove,
+   whatever the passage itself now measures.
+
+Each row prints pitch, level and the 1.5-3.5 kHz band for the old version, the new one and the song, at the
+song time the plan's clock gives. Pitch comes from the harmonics, because YIN misreads single frames.
+A fit that moves a sound end also changes the line's level, so a rule such as `buried_end` can fail
+elsewhere in the line; lengthen an existing lift before adding one.
