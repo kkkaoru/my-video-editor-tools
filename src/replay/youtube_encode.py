@@ -23,7 +23,7 @@ from collections.abc import Sequence
 from contextlib import nullcontext
 from pathlib import Path
 
-from replay import gpu_lease
+from replay import compressor_guard, gpu_lease
 from replay.compressor_batch import COMPRESSOR
 from replay.core import ReplayError
 
@@ -82,6 +82,7 @@ def encode(movies: Sequence[Path], state: Path, *, python: str, ffprobe: str) ->
     expected = {movie: frame(movie, ffprobe) for movie in movies}
     pending = [movie for movie in movies if not output_of(movie).exists()]
     if pending:
+        compressor_guard.ensure_controller(COMPRESSOR.parents[2])
         state.mkdir(mode=0o700, parents=True, exist_ok=True)
         jobs = state / "jobs.json"
         rows = [

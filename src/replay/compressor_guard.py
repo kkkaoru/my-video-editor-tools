@@ -74,6 +74,19 @@ def restart(
         sleep(POLL_SECONDS)
 
 
+def ensure_controller(
+    app: Path,
+    *,
+    call: Call = subprocess.run,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> None:
+    """Restart Compressor unless its job controller runs. A job submitted without it ends as Failed
+    and stays that way in the batch's state, so no later attempt recovers it (2026-11-08)."""
+    if not _running(call, CONTROLLER):
+        restart(app, call=call, sleep=sleep, clock=clock)
+
+
 def unverified(parts: Path, states: Path, packets: Packets) -> list[str]:
     """Parts whose recorded successful output is missing or lacks its planned frames."""
     found = []

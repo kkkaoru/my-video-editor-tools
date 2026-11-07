@@ -118,6 +118,31 @@ def test_a_restart_quits_reopens_and_waits_for_the_controller(tmp_path: Path) ->
     ]  # fmt: skip
 
 
+def test_a_running_controller_is_left_alone(tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+
+    def running(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    guard.ensure_controller(tmp_path / "Compressor.app", call=running)
+    assert calls == [["/usr/bin/pgrep", "-f", "JobControllerService"]]
+
+
+def test_a_missing_controller_restarts_compressor(tmp_path: Path) -> None:
+    seen: list[str] = []
+
+    def stopped_then_up(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen.append(command[0])
+        code = 0 if "/usr/bin/open" in seen and command[0] == "/usr/bin/pgrep" else 1
+        return subprocess.CompletedProcess(command, code, "", "")
+
+    guard.ensure_controller(
+        tmp_path / "Compressor.app", call=stopped_then_up, sleep=lambda _s: None
+    )
+    assert "/usr/bin/open" in seen
+
+
 def test_a_hanging_compressor_is_force_quit(tmp_path: Path) -> None:
     machine = Machine(hangs=True, boot=0)
     ticks = iter(range(0, 10_000, 10))

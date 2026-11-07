@@ -9,13 +9,21 @@ from pathlib import Path
 
 import pytest
 
-from replay import gpu_lease
+from replay import compressor_guard, gpu_lease
 from replay import youtube_encode as youtube
 from replay.compressor_batch import COMPRESSOR
 from replay.core import ReplayError
 
 FFMPEG = "ffmpeg"
 FFPROBE = "ffprobe"
+
+
+@pytest.fixture(autouse=True)
+def controller(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    """No test starts the real Compressor; what it was asked to start."""
+    started: list[Path] = []
+    monkeypatch.setattr(compressor_guard, "ensure_controller", started.append)
+    return started
 
 
 def movie(path: Path, size: str) -> Path:
