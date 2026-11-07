@@ -5,6 +5,10 @@ import worker from "./worker.js";
 const SECRET = "local-test-secret-not-the-real-one";
 const TOKEN = "d".repeat(40);
 const encoder = new TextEncoder();
+// The Workers execution context: chunk fills run behind the answer; settled() waits for them.
+const background: Promise<unknown>[] = [];
+const context = { waitUntil: (work: Promise<unknown>) => void background.push(work) };
+const settled = () => Promise.all(background.splice(0));
 const base64url = (bytes: ArrayBuffer | Uint8Array) =>
   Buffer.from(new Uint8Array(bytes)).toString("base64url");
 
@@ -893,6 +897,7 @@ async function media(
       headers,
     }),
     { ...environment, MEDIA },
+    context,
   );
   return [
     response.status,
@@ -952,6 +957,7 @@ it("keeps the download header on a ranged media answer", async () => {
       },
     }),
     { ...environment, MEDIA },
+    context,
   );
   expect([
     response.status,
@@ -998,11 +1004,12 @@ async function chunkCall(env: Record<string, unknown>, path: string, range: stri
       },
     }),
     env,
+    context,
   );
   return [response.status, response.headers.get("Content-Range"), await response.text()];
 }
 
-it("answers bounded ranges from cached 8 MiB chunks, joining two across a boundary", async () => {
+it("fills 8 MiB chunks behind a first read and answers later ones from them, joining two across a boundary", async () => {
   const cache = memoryCache();
   vi.stubGlobal("caches", { default: cache });
   const chunk = 8 * 1024 * 1024;
@@ -1014,7 +1021,9 @@ it("answers bounded ranges from cached 8 MiB chunks, joining two across a bounda
   );
   const env = { ...environment, MEDIA };
   const first = await chunkCall(env, "/media/chunks.mp4", "bytes=8388605-8388610");
+  await settled();
   const again = await chunkCall(env, "/media/chunks.mp4", "bytes=8388606-8388607");
+  const joined = await chunkCall(env, "/media/chunks.mp4", "bytes=8388605-8388610");
   const open = await chunkCall(env, "/media/chunks.mp4", "bytes=8388610-");
   vi.stubGlobal("caches", {
     default: { match: async () => undefined, put: async () => undefined },
@@ -1022,6 +1031,7 @@ it("answers bounded ranges from cached 8 MiB chunks, joining two across a bounda
   expect([
     first,
     again,
+    joined,
     open,
     MEDIA.heads.length,
     MEDIA.gets,
@@ -1030,10 +1040,17 @@ it("answers bounded ranges from cached 8 MiB chunks, joining two across a bounda
   ]).toStrictEqual([
     [206, "bytes 8388605-8388610/8388614", "bcdefg"],
     [206, "bytes 8388606-8388607/8388614", "cd"],
+    [206, "bytes 8388605-8388610/8388614", "bcdefg"],
     [206, "bytes 8388610-8388613/8388614", "ghij"],
     1,
-    ["0+8388608", "8388608+6", "8388610+undefined"],
-    ["bytes=8388605-8388607", "bytes=0-2", "bytes=8388606-8388607"],
+    ["0+8388608", "8388608+6", "8388605+6", "8388610+undefined"],
+    [
+      "bytes=8388605-8388607",
+      "bytes=0-2",
+      "bytes=8388606-8388607",
+      "bytes=8388605-8388607",
+      "bytes=0-2",
+    ],
     [
       "https://media.internal/v1/media%2Fchunks.mp4/e1/0",
       "https://media.internal/v1/media%2Fchunks.mp4/e1/1",
@@ -1068,17 +1085,133 @@ it("falls back to a direct R2 read when the object changed since head() or cachi
     "/media/uncached.mp4",
     "bytes=20-30",
   );
+  await settled();
   vi.stubGlobal("caches", {
     default: { match: async () => undefined, put: async () => undefined },
   });
-  expect([replaced, MEDIA.gets, uncached, beyond, warn.mock.calls.length]).toStrictEqual([
+  expect([replaced, MEDIA.gets, uncached, beyond, warn.mock.calls]).toStrictEqual([
     [206, "bytes 2-4/10", "234"],
     ["0+10", "2+3"],
     [206, "bytes 1-2/10", "12"],
     [416, "bytes */10", "Invalid range"],
-    1,
+    [
+      [
+        "media: filling https://media.internal/v1/media%2Funcached.mp4/c/0 failed: Error: cache full",
+      ],
+    ],
   ]);
   warn.mockRestore();
+});
+
+// R2 whose whole-chunk reads wait for release(): a read cancelled with its request never settles.
+// Direct reads answer at once.
+function stalledFills(size: number) {
+  const fills: number[] = [];
+  const releases: ((value: null) => void)[] = [];
+  const object = { size, etag: "f", httpEtag: '"f"', body: "direct" };
+  return {
+    fills,
+    release: () => releases.splice(0).map((release) => release(null)),
+    head: async () => object,
+    get: (_key: string, options: { range: { offset: number }; onlyIf?: object }) =>
+      options.onlyIf === undefined
+        ? Promise.resolve(object)
+        : new Promise((resolve) => {
+            fills.push(options.range.offset);
+            releases.push(resolve);
+          }),
+  };
+}
+
+it("answers a read straight from R2 while its chunk fills, so a stalled fill holds up no reader", async () => {
+  const MEDIA = stalledFills(10);
+  const env = { ...environment, MEDIA };
+  const first = await chunkCall(env, "/media/stalled.mp4", "bytes=2-4");
+  const second = await chunkCall(env, "/media/stalled.mp4", "bytes=2-4");
+  const filling = [...MEDIA.fills];
+  // A fill whose context ended never reports back; after waitUntil's limit another may start.
+  const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 30_000);
+  const later = await chunkCall(env, "/media/stalled.mp4", "bytes=2-4");
+  clock.mockRestore();
+  MEDIA.release();
+  await settled();
+  expect([first, second, later, filling, MEDIA.fills]).toStrictEqual([
+    [206, "bytes 2-4/10", "direct"],
+    [206, "bytes 2-4/10", "direct"],
+    [206, "bytes 2-4/10", "direct"],
+    [0],
+    [0, 0],
+  ]);
+});
+
+it("fills at most four chunks at once, however fast a viewer scrubs", async () => {
+  const MEDIA = stalledFills(6 * 8 * 1024 * 1024);
+  const env = { ...environment, MEDIA };
+  await chunkCall(env, "/media/scrubbed.mp4", "bytes=0-1");
+  await chunkCall(env, "/media/scrubbed.mp4", "bytes=8388608-8388609");
+  await chunkCall(env, "/media/scrubbed.mp4", "bytes=16777216-16777217");
+  await chunkCall(env, "/media/scrubbed.mp4", "bytes=25165824-25165825");
+  const skipped = await chunkCall(env, "/media/scrubbed.mp4", "bytes=33554432-33554433");
+  const atTheLimit = [...MEDIA.fills];
+  MEDIA.release();
+  await settled();
+  await chunkCall(env, "/media/scrubbed.mp4", "bytes=33554432-33554433");
+  MEDIA.release();
+  await settled();
+  expect([skipped, atTheLimit, MEDIA.fills]).toStrictEqual([
+    [206, "bytes 33554432-33554433/50331648", "direct"],
+    [0, 8388608, 16777216, 25165824],
+    [0, 8388608, 16777216, 25165824, 33554432],
+  ]);
+});
+
+it("reports a fill R2 refuses and starts it again on the next read", async () => {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  const fills: string[] = [];
+  const object = { size: 10, etag: "r", httpEtag: '"r"', body: "direct" };
+  const MEDIA = {
+    head: async () => object,
+    get: async (_key: string, options: { onlyIf?: object }) => {
+      if (options.onlyIf === undefined) {
+        return object;
+      }
+      fills.push("fill");
+      throw new Error("R2 is down");
+    },
+  };
+  const env = { ...environment, MEDIA };
+  const answer = await chunkCall(env, "/media/refused.mp4", "bytes=1-2");
+  await settled();
+  await chunkCall(env, "/media/refused.mp4", "bytes=1-2");
+  await settled();
+  expect([answer, fills, warn.mock.calls]).toStrictEqual([
+    [206, "bytes 1-2/10", "direct"],
+    ["fill", "fill"],
+    [
+      [
+        "media: filling https://media.internal/v1/media%2Frefused.mp4/r/0 failed: Error: R2 is down",
+      ],
+      [
+        "media: filling https://media.internal/v1/media%2Frefused.mp4/r/0 failed: Error: R2 is down",
+      ],
+    ],
+  ]);
+  warn.mockRestore();
+});
+
+it("answers a share link's small ranges without chunks getting in the way", async () => {
+  const env = shareEnvironment();
+  const token = await createShare(env, { edited: true });
+  const response = await worker.fetch(
+    new Request(`https://example.test/s/${token}/media/v1.mp4`, {
+      headers: { Cookie: await passChallenge(env, token), Range: "bytes=1-2" },
+    }),
+    env,
+    context,
+  );
+  const answer = [response.status, response.headers.get("Content-Range")];
+  await settled();
+  expect(answer).toStrictEqual([206, "bytes 1-2/6"]);
 });
 
 it("serves HLS playlists, byte-range segments and the ladder index behind the session", async () => {
@@ -1119,6 +1252,7 @@ it("serves HLS playlists, byte-range segments and the ladder index behind the se
     const response = await worker.fetch(
       new Request(`https://example.test${path}`, { headers: { Cookie: fresh, ...headers } }),
       env,
+      context,
     );
     return [response.status, response.headers.get("Content-Type"), await response.text()];
   };

@@ -32,20 +32,23 @@ let allowCache = { at: 0, users: [] };
 // Media chunk cache (serveMedia): bounded ranges come from aligned chunks kept in this data
 // center's Cache API, keyed by the R2 etag so two revisions of one key never mix.
 const MEDIA_CHUNK_BYTES = 8 * 1024 * 1024;
-// Only small ranges (Safari's 64 KiB MP4 reads) wait for a chunk: an HLS segment (~2.6 MB) read
-// straight from R2 arrives in ~0.6 s, while filling its 8 MiB chunk first took ~1.8 s.
+// Only small ranges use chunks: Safari's 64 KiB MP4 reads and the low HLS rungs' segments.
 const MEDIA_CHUNKED_MAX_BYTES = 1024 * 1024;
 const MEDIA_CACHE_URL = "https://media.internal/v1/";
 const MEDIA_CACHE_SECONDS = 60 * 60 * 24 * 7;
 const MEDIA_HEAD_MS = 60_000;
 const MEDIA_HEADS_MAX = 256;
+// Chunks being filled per isolate: at 8 MiB each, a viewer scrubbing fast cannot exhaust its memory.
+const MEDIA_FILLS_MAX = 4;
+// ctx.waitUntil's limit: a fill whose context ended never reports back, so it stops counting then.
+const MEDIA_FILL_MS = 30_000;
 const mediaHeads = new Map();
-const chunkLoads = new Map();
+const chunkFills = new Map();
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
-    if (url.pathname.startsWith("/s/")) return shareRoute(request, url, env);
+    if (url.pathname.startsWith("/s/")) return shareRoute(request, url, env, ctx);
     // The Mac has no X login: it reads, reloads and stores clips with the CLIPS_API_TOKEN bearer.
     if (CLIPS_PATH.test(url.pathname) && (await clipsBearer(request, env))) return clipsRoute(request, url, env, { bearer: true });
     if (url.pathname === CHANNELS_PATH && (await clipsBearer(request, env))) return channelsRoute(request, env, true);
@@ -105,11 +108,11 @@ export default {
     }
     const mediaMatch = url.pathname.match(/^\/media\/([A-Za-z0-9._-]+\.mp4)$/);
     if (mediaMatch) {
-      return serveMedia(request, url, env, `media/${mediaMatch[1]}`);
+      return serveMedia(request, url, env, ctx, `media/${mediaMatch[1]}`);
     }
     const originalMatch = url.pathname.match(/^\/media-original\/([A-Za-z0-9._-]+\.mp4)$/);
     if (originalMatch) {
-      return serveMedia(request, url, env, `media-original/${originalMatch[1]}`);
+      return serveMedia(request, url, env, ctx, `media-original/${originalMatch[1]}`);
     }
     // HLS ladders (src/hls.ts): hls/index.json names the movies that have one; the page plays
     // them where the browser plays HLS natively and keeps the MP4 everywhere else.
@@ -117,7 +120,7 @@ export default {
     const hlsMatch = url.pathname.match(/^\/hls\/([A-Za-z0-9_-][A-Za-z0-9._-]*)\/([A-Za-z0-9_-]+\.(m3u8|m4s))$/);
     if (hlsMatch) {
       const key = `hls/${hlsMatch[1]}/${hlsMatch[2]}`;
-      return hlsMatch[3] === "m4s" ? serveMedia(request, url, env, key) : servePlaylist(env, key);
+      return hlsMatch[3] === "m4s" ? serveMedia(request, url, env, ctx, key) : servePlaylist(env, key);
     }
     return env.ASSETS.fetch(request);
   },
@@ -569,11 +572,11 @@ async function servePlaylist(env, key) {
 
 // R2 honors HTTP range reads; without this a <video> element cannot seek.
 // ?download=1 adds Content-Disposition; Range stays on so large downloads can resume.
-// A small bounded range is answered from the chunk cache (chunkedRange). Any other ranged GET asks
-// R2 for the range directly (its answer carries the size); head() is needed only without a
-// range, for HEAD, and when R2 refuses the range so the 416 can name the size.
-async function serveMedia(request, url, env, key) {
-  const chunked = request.method === "HEAD" ? null : await chunkedRange(request, url, env, key);
+// A small bounded range of cached chunks is answered from them (chunkedRange). Any other ranged
+// GET asks R2 for the range directly (its answer carries the size); head() is needed only without
+// a range, for HEAD, and when R2 refuses the range so the 416 can name the size.
+async function serveMedia(request, url, env, ctx, key) {
+  const chunked = request.method === "HEAD" ? null : await chunkedRange(request, url, env, ctx, key);
   if (chunked) return chunked;
   const wanted = request.method === "HEAD" ? null : r2Range(request.headers.get("Range"));
   if (wanted) {
@@ -630,8 +633,8 @@ async function serveMedia(request, url, env, key) {
 // each took ~200 ms (measured 2026-11-04), so playback over a mobile link fell behind the
 // movie's bitrate. A bounded range of at most 1 MiB is cut from at most two cached chunks.
 // Anything else (open-ended reads, which stream well, missing keys, unsatisfiable ranges or a
-// revision replaced mid-read) returns null and takes the direct R2 path.
-async function chunkedRange(request, url, env, key) {
+// chunk not cached yet, which starts its fill) returns null and takes the direct R2 path.
+async function chunkedRange(request, url, env, ctx, key) {
   const m = (request.headers.get("Range") || "").match(/^bytes=(\d+)-(\d+)$/);
   if (!m) return null;
   const start = Number(m[1]);
@@ -643,13 +646,10 @@ async function chunkedRange(request, url, env, key) {
   const parts = await Promise.all(
     [first, last].slice(0, last - first + 1).map((index) => {
       const base = index * MEDIA_CHUNK_BYTES;
-      return chunkSlice(env, key, head, index, Math.max(start, base) - base, Math.min(end, base + MEDIA_CHUNK_BYTES - 1) - base);
+      return chunkSlice(env, ctx, key, head, index, Math.max(start, base) - base, Math.min(end, base + MEDIA_CHUNK_BYTES - 1) - base);
     }),
   );
-  if (parts.includes(null)) {
-    mediaHeads.delete(key);
-    return null;
-  }
+  if (parts.includes(null)) return null;
   return new Response(parts.length === 1 ? parts[0] : joinChunks(parts[0], parts[1]), {
     status: 206,
     headers: {
@@ -677,48 +677,53 @@ async function mediaHead(env, key) {
   return head;
 }
 
-// Bytes from..to (inclusive) of one chunk. A cached chunk answers the Range itself (Cache API
-// match() returns 206), so a hit reads only the slice, never the whole chunk.
-async function chunkSlice(env, key, head, index, from, to) {
+// Bytes from..to (inclusive) of a cached chunk, which answers the Range itself (Cache API match()
+// returns 206), so a hit reads only the slice, never the whole chunk. null when it is not cached.
+async function chunkSlice(env, ctx, key, head, index, from, to) {
   const cacheUrl = `${MEDIA_CACHE_URL}${encodeURIComponent(key)}/${encodeURIComponent(head.etag)}/${index}`;
   const hit = await caches.default.match(new Request(cacheUrl, { headers: { Range: `bytes=${from}-${to}` } }));
   if (hit) {
     const bytes = new Uint8Array(await hit.arrayBuffer());
     return hit.status === 206 ? bytes : bytes.subarray(from, to + 1);
   }
-  const chunk = await mediaChunk(env, key, head, index, cacheUrl);
-  return chunk && chunk.subarray(from, to + 1);
+  fillChunk(env, ctx, key, head, index, cacheUrl);
+  return null;
 }
 
-// Concurrent misses of one chunk share a single R2 read.
-function mediaChunk(env, key, head, index, cacheUrl) {
-  if (!chunkLoads.has(cacheUrl)) {
-    chunkLoads.set(cacheUrl, loadChunk(env, key, head, index, cacheUrl).finally(() => chunkLoads.delete(cacheUrl)));
-  }
-  return chunkLoads.get(cacheUrl);
+// Fills behind the readers, who never wait for one. iOS cancels reads all the time (a seek, a rung
+// switch, leaving the app) and R2 sometimes takes over 6 s for 8 MiB, so a fill awaited by readers
+// stalled them, and one shared across requests died with the request that started it: its promise
+// never settled and every later read of that chunk on the isolate hung (measured 2026-11-07).
+function fillChunk(env, ctx, key, head, index, cacheUrl) {
+  const now = Date.now();
+  for (const [url, at] of chunkFills) if (now - at >= MEDIA_FILL_MS) chunkFills.delete(url);
+  if (chunkFills.has(cacheUrl) || chunkFills.size >= MEDIA_FILLS_MAX) return;
+  chunkFills.set(cacheUrl, now);
+  ctx.waitUntil(
+    loadChunk(env, key, head, index, cacheUrl)
+      .catch((error) => console.warn(`media: filling ${cacheUrl} failed: ${error}`))
+      .finally(() => chunkFills.delete(cacheUrl)),
+  );
 }
 
-// null when the object changed since head(): its etag no longer matches.
 async function loadChunk(env, key, head, index, cacheUrl) {
   const offset = index * MEDIA_CHUNK_BYTES;
   const obj = await env.MEDIA.get(key, {
     range: { offset, length: Math.min(MEDIA_CHUNK_BYTES, head.size - offset) },
     onlyIf: { etagMatches: head.etag },
   });
-  if (!obj?.body) return null;
-  const bytes = new Uint8Array(await obj.arrayBuffer());
-  try {
-    await caches.default.put(
-      cacheUrl,
-      // Content-Length lets later match() calls answer a Range with 206.
-      new Response(bytes, {
-        headers: { "Cache-Control": `public, max-age=${MEDIA_CACHE_SECONDS}`, "Content-Length": String(bytes.length) },
-      }),
-    );
-  } catch (error) {
-    console.warn(`media: caching ${cacheUrl} failed: ${error}`); // this answer still goes out
+  if (!obj?.body) {
+    mediaHeads.delete(key); // the object changed since head(): its etag no longer matches
+    return;
   }
-  return bytes;
+  const bytes = new Uint8Array(await obj.arrayBuffer());
+  await caches.default.put(
+    cacheUrl,
+    // Content-Length lets later match() calls answer a Range with 206.
+    new Response(bytes, {
+      headers: { "Cache-Control": `public, max-age=${MEDIA_CACHE_SECONDS}`, "Content-Length": String(bytes.length) },
+    }),
+  );
 }
 
 function mediaHeaders(url, key, object) {
@@ -842,7 +847,7 @@ function shareGone(url) {
 const PAGE_MODULES = new Set(["/resume.js", "/playtime.js", "/captions.js", "/fonts/NotoSansJP-VariableFont_wght.woff2"]);
 
 // Missing, malformed, expired and revoked (deleted) shares all look the same.
-async function shareRoute(request, url, env) {
+async function shareRoute(request, url, env, ctx) {
   const [, , token, ...rest] = url.pathname.split("/");
   const share = await readShare(env, token);
   if (!share || share.expiresAt <= nowSeconds()) return shareGone(url);
@@ -880,9 +885,9 @@ async function shareRoute(request, url, env) {
     const obj = await env.MEDIA.get(`captions/${video.id}.json`);
     return obj ? new Response(obj.body, { headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" } }) : shareGone(url);
   }
-  if (video.movie && path === `/media/${video.movie}`) return serveMedia(request, url, env, `media/${video.movie}`);
+  if (video.movie && path === `/media/${video.movie}`) return serveMedia(request, url, env, ctx, `media/${video.movie}`);
   if (video.original && path === `/media-original/${video.original.movie}`) {
-    return serveMedia(request, url, env, `media-original/${video.original.movie}`);
+    return serveMedia(request, url, env, ctx, `media-original/${video.original.movie}`);
   }
   return shareGone(url);
 }
