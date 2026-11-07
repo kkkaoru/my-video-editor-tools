@@ -209,6 +209,11 @@ export const esMessages: Messages = {
   previewDescription:
     "Subtítulo de la vista previa al {x} % desde la izquierda y al {y} % desde arriba en el fotograma {size}.",
   previewFontPixels: "Tamaño del texto en esta resolución: {px} px.",
+  previewActualOpen: "Ver a tamaño real",
+  previewActualHint: "Abre los subtítulos en {size}: un punto del vídeo por cada punto de la pantalla.",
+  previewActualTitle: "Tamaño real: {size}",
+  previewActualScroll: "Subtítulos a tamaño real. Desplázate con las teclas de flecha.",
+  previewActualClose: "Cerrar",
   previewSample: "Los subtítulos con contorno cambian de color con cada hablante",
   previewLandscape: "1920×1080",
   previewVertical: "Vertical 1080×1920",

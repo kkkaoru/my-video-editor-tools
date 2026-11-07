@@ -20,6 +20,8 @@ export type StateStep =
   | "open-subtitle-format"
   | "open-speaker-count"
   | "open-licenses"
+  | "open-actual-size"
+  | "hover-actual-size"
   | "open-license-row"
   | "hover-drop"
   | "open-speaker-help"
@@ -335,6 +337,8 @@ export const UI_STATES: UiState[] = [
     snapshot: snapshot({ hardware: { is_mac: false, memory_gib: 12, gpu: null } }),
   }),
   state("jobs speaker help open", "jobs", { steps: ["open-speaker-help"] }),
+  state("style actual size open", "style", { steps: ["open-actual-size"] }),
+  state("style actual size tooltip", "style", { steps: ["hover-actual-size"] }),
   state("jobs with a selected profile", "jobs", { snapshot: WITH_PROFILES }),
   state("jobs subtitle format fcpxml", "jobs", {
     snapshot: snapshot({ settings: { ...snapshot({}).settings, subtitle_format: "fcpxml" } }),

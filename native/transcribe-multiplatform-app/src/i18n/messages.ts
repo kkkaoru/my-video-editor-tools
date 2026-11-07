@@ -264,6 +264,11 @@ export interface Messages {
   previewFrameLabel: string;
   previewDescription: string;
   previewFontPixels: string;
+  previewActualOpen: string;
+  previewActualHint: string;
+  previewActualTitle: string;
+  previewActualScroll: string;
+  previewActualClose: string;
   previewSample: string;
   previewLandscape: string;
   previewVertical: string;

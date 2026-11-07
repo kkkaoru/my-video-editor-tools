@@ -211,6 +211,11 @@ export const frMessages: Messages = {
   previewDescription:
     "Sous-titre de l’aperçu à {x} % en partant de la gauche et à {y} % en partant du haut du cadre {size}.",
   previewFontPixels: "Taille du texte à cette résolution : {px} px.",
+  previewActualOpen: "Afficher en taille réelle",
+  previewActualHint: "Ouvre les sous-titres en {size} : un point de la vidéo pour un point de l’écran.",
+  previewActualTitle: "Taille réelle : {size}",
+  previewActualScroll: "Sous-titres en taille réelle. Faites défiler avec les flèches du clavier.",
+  previewActualClose: "Fermer",
   previewSample: "Les sous-titres contourés changent de couleur selon l’intervenant",
   previewLandscape: "1920×1080",
   previewVertical: "Vertical 1080×1920",

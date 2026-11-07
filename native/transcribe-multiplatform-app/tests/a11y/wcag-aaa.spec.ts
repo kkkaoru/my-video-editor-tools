@@ -89,7 +89,10 @@ async function showState(page: Page, state: UiState, locale: string): Promise<vo
   );
   await page.getByRole("tab").nth(["jobs", "style", "models", "help", "settings"].indexOf(state.tab)).click();
   await applySteps(page, state, locale);
-  await page.mouse.move(0, 0);
+  // A tooltip is only there while the pointer is on its trigger.
+  if (!state.steps.includes("hover-actual-size")) {
+    await page.mouse.move(0, 0);
+  }
 }
 
 async function chooseToggle(page: Page, groupName: string, index: number): Promise<void> {
@@ -198,6 +201,16 @@ async function applyStep(page: Page, step: string): Promise<void> {
     return;
   }
   // The Jobs tab has the speaker count first and the format second; the speaker count has its own help step.
+  if (step === "open-actual-size") {
+    await panel.locator('[data-slot="tooltip-trigger"]').click();
+    await page.getByRole("alertdialog").waitFor();
+    return;
+  }
+  if (step === "hover-actual-size") {
+    await panel.locator('[data-slot="tooltip-trigger"]').hover();
+    await page.getByRole("tooltip").waitFor();
+    return;
+  }
   if (step === "open-licenses") {
     // A short list: the checks walk every row, and the generated one has hundreds.
     await page.route("**/licenses.js", (route) =>
