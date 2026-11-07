@@ -367,10 +367,26 @@ def test_dense_independent_cues_do_not_accumulate_display_delay(rate: int) -> No
     captions = [
         PositionedCue(CaptionCue("first", 0.001, 0.002), 540, 300),
         PositionedCue(CaptionCue("second", 0.002, 0.003), 540, 300),
-        PositionedCue(CaptionCue("third", 0.003, 0.1), 540, 300),
+        PositionedCue(CaptionCue("third", 0.003, 0.004), 540, 300),
+        PositionedCue(CaptionCue("fourth", 0.004, 0.005), 540, 300),
+        PositionedCue(CaptionCue("fifth", 0.005, 0.006), 540, 300),
+        PositionedCue(CaptionCue("sixth", 0.006, 0.5), 540, 300),
     ]
-    with pytest.raises(ValueError, match="one-frame display-delay"):
+    with pytest.raises(ValueError, match="display-delay budget"):
         fcp_measured.ensure_display_frames(captions, rate=rate, duration=Fraction(1))
+
+
+def test_a_short_run_of_subframe_cues_moves_the_next_one_within_the_budget() -> None:
+    captions = [
+        PositionedCue(CaptionCue("first", 0.001, 0.002), 540, 300),
+        PositionedCue(CaptionCue("second", 0.002, 0.003), 540, 300),
+        PositionedCue(CaptionCue("third", 0.003, 0.004), 540, 300),
+        PositionedCue(CaptionCue("fourth", 0.004, 0.5), 540, 300),
+    ]
+    shown, count = fcp_measured.ensure_display_frames(captions, rate=30, duration=Fraction(1))
+    assert count == 3
+    assert [round(item.cue.start * 30) for item in shown] == [0, 2, 3, 4]
+    assert shown[-1].cue.end == 0.5
 
 
 def test_final_subframe_cannot_be_extended_beyond_duration() -> None:
