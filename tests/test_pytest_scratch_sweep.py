@@ -5,6 +5,7 @@ import hashlib
 import os
 import time
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -100,3 +101,47 @@ def test_sweep_removes_a_run_holding_read_only_trees(tmp_path: Path) -> None:
 def test_a_removal_failing_for_another_reason_is_raised(tmp_path: Path) -> None:
     with pytest.raises(OSError, match="disk"):
         pytest_scratch.writable_retry(os.remove, str(tmp_path / "x"), OSError("disk"))
+
+
+def test_run_removal_leaves_a_gate_run(tmp_path: Path) -> None:
+    run = tmp_path / ("run-" + "a" * 32)
+    (run / "pytest").mkdir(parents=True)
+    config = Mock(stash=pytest.Stash())
+    config.pluginmanager.hasplugin.return_value = True
+    pytest_scratch._remove_run(config, run=run, base=run / "pytest", locks=tmp_path)
+    config.pluginmanager.hasplugin.assert_called_once_with("replay.pytest_gate_plugin")
+    assert (run / "pytest").is_dir()
+
+
+def test_run_removal_leaves_a_failed_default_run(tmp_path: Path) -> None:
+    run = tmp_path / ("run-" + "b" * 32)
+    (run / "pytest").mkdir(parents=True)
+    config = Mock(stash=pytest.Stash())
+    config.pluginmanager.hasplugin.return_value = False
+    config.stash[pytest_scratch.EXIT_STATUS] = 1
+    pytest_scratch._remove_run(config, run=run, base=run / "pytest", locks=tmp_path)
+    assert (run / "pytest").is_dir()
+
+
+def test_run_removal_deletes_a_passed_default_run_and_its_lock(tmp_path: Path) -> None:
+    run = tmp_path / ("run-" + "c" * 32)
+    (run / "pytest").mkdir(parents=True)
+    lock = tmp_path / _lock_name(run)
+    lock.write_text("", encoding="utf-8")
+    config = Mock(stash=pytest.Stash())
+    config.pluginmanager.hasplugin.return_value = False
+    config.stash[pytest_scratch.EXIT_STATUS] = 0
+    pytest_scratch._remove_run(config, run=run, base=run / "pytest", locks=tmp_path)
+    assert not run.exists()
+    assert not lock.exists()
+
+
+def test_run_removal_deletes_a_failed_explicit_run_but_keeps_the_base_lock(tmp_path: Path) -> None:
+    run = tmp_path / ("run-" + "d" * 32)
+    (run / "python-tmp").mkdir(parents=True)
+    base = tmp_path / "explicit"
+    config = Mock(stash=pytest.Stash())
+    config.pluginmanager.hasplugin.return_value = False
+    config.stash[pytest_scratch.EXIT_STATUS] = 1
+    pytest_scratch._remove_run(config, run=run, base=base, locks=tmp_path)
+    assert not run.exists()
