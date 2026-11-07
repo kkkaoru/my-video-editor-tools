@@ -1042,6 +1042,6 @@ def test_an_unpublished_redo_from_cut_plan_keeps_the_normal_behaviour(
 def test_the_youtube_encode_starts_before_the_summary_and_the_clips() -> None:
     assert pipeline.SCHEDULE["summarize"] == ("publish", "caption-plan", "youtube-encode")
     assert pipeline.SCHEDULE["summary"] == ("upload", "summarize")
-    assert pipeline.SCHEDULE["clips-answers"] == ("upload", "summary")
+    assert pipeline.SCHEDULE["clips-answers"] == ("upload", "summary", "web-hls-encode")
     assert pipeline.SCHEDULE["clips"] == ("upload", "summary", "youtube-master", "clips-answers")
     assert pipeline.SCHEDULE["youtube-master"] == ("youtube-encode", "caption-plan", "summary")

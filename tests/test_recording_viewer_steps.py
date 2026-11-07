@@ -587,6 +587,48 @@ def test_the_clip_answers_are_computed_ahead_on_their_own_log(
     ]
 
 
+def test_the_clip_data_is_read_without_the_lock_a_sync_holds_through_its_uploads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pipeline = published(tmp_path)
+    monkeypatch.setattr(viewer, "WEB_VIEWER", clip_data(web(tmp_path)))
+    monkeypatch.setattr("shutil.which", lambda _name: "/bin/bun")
+    locked: list[str] = []
+    monkeypatch.setattr(
+        "fcntl.flock", lambda stream, _operation: locked.append(Path(stream.name).name)
+    )
+    assert viewer.clips_answers(pipeline, lambda _command, _log: None) == {"computed": True}
+    assert locked == ["clips-mac.lock"]
+
+
+def test_the_clip_data_is_read_again_after_a_sync_swapped_its_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pipeline = published(tmp_path)
+    root = clip_data(web(tmp_path))
+    monkeypatch.setattr(viewer, "WEB_VIEWER", root)
+    monkeypatch.setattr("shutil.which", lambda _name: "/bin/bun")
+    (root / "data").rename(root / "data.next")
+    monkeypatch.setattr("time.sleep", lambda _seconds: (root / "data.next").rename(root / "data"))
+    assert viewer.clips_answers(pipeline, lambda _command, _log: None) == {"computed": True}
+    assert (pipeline.work / "clips-data.json").read_text(encoding="utf-8") == '{"id": "v"}'
+
+
+def test_clip_data_that_stays_missing_stops_the_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pipeline = published(tmp_path)
+    root = clip_data(web(tmp_path))
+    monkeypatch.setattr(viewer, "WEB_VIEWER", root)
+    monkeypatch.setattr("shutil.which", lambda _name: "/bin/bun")
+    (root / "data").rename(root / "data.next")
+    slept: list[float] = []
+    monkeypatch.setattr("time.sleep", slept.append)
+    with pytest.raises(FileNotFoundError):
+        viewer.clips_answers(pipeline, lambda _command, _log: None)
+    assert slept == [2.0, 2.0, 2.0, 2.0, 2.0]
+
+
 def test_clip_answers_that_fail_only_leave_the_work_to_the_clips_step(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

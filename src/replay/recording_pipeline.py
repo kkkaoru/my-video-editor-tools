@@ -18,7 +18,7 @@ while its measured utilization leaves room:
         ; publish ── youtube-encode (Compressor's YouTube setting, beside the delivery)
         ; youtube-encode ── web-hls-encode (the web viewer's HLS ladder of the master-to-be)
         ; youtube-encode + summary ── youtube-master (the verified encode replaces it)
-        ; summary ── clips-answers (the clip points computed beside the master)
+        ; summary + web-hls-encode ── clips-answers (the clip points, while the uploads run)
         ; youtube-master + clips-answers ── clips (stored for the final delivery, then ready)
         ; youtube-master + web-hls-encode ── web-hls (the ladder published)
 
@@ -131,9 +131,12 @@ SCHEDULE = {
     # The master replaces the delivery only after its gate and summary read it; a redo of those
     # never redoes the master.
     "youtube-master": (*DEPENDENCIES["youtube-master"], "summary"),
+    # The clip work starts when the HLS encode ends, while the master and the ladder upload
+    # (user, 2026-11-06).
+    "clips-answers": (*DEPENDENCIES["clips-answers"], "web-hls-encode"),
     # Clips are stored under the published movie's content key: stored before the master, the
     # viewer stopped finding them when the master replaced the movie (found 2026-11-06). Their
-    # answers are computed beside the master (clips-answers), so this only stores them.
+    # answers are computed first (clips-answers), so this only stores them.
     "clips": (*DEPENDENCIES["clips"], "youtube-master", "clips-answers"),
 }
 OUTER_CAP = 24 * HOUR  # a backstop (stages.Stage allows at most 24 h); IDLE_SECONDS bound each step

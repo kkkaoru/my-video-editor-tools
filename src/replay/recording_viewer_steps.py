@@ -55,6 +55,8 @@ WEB_VIEWER = CHECKOUT / "web-viewer"
 GATE_KEPT = "summarize-gate.json"
 NICE = "/usr/bin/nice"
 HLS_NICENESS = "15"
+DATA_SWAP_RETRIES = 5
+DATA_SWAP_WAIT_SECONDS = 2.0
 # Cloudflare refuses Python's default User-Agent with 403.
 USER_AGENT = "replay-recording-pipeline/1"
 
@@ -308,6 +310,18 @@ def web_hls(pipeline: Pipeline, run: Runner) -> dict[str, object]:
     return {"video": video}
 
 
+def _copy_data(source: Path, destination: Path) -> None:
+    """A video's data without waiting for a sync: one holds its lock through a movie's upload. It
+    swaps data/ as a whole at its very end, so a missing file only means that moment."""
+    for _ in range(DATA_SWAP_RETRIES):
+        try:
+            shutil.copyfile(source, destination)
+            return
+        except FileNotFoundError:
+            time.sleep(DATA_SWAP_WAIT_SECONDS)
+    shutil.copyfile(source, destination)
+
+
 def _compute_clips(pipeline: Pipeline, run: Runner, video: str, log: Path) -> None:
     """``bun run clips:mac`` on a copy of the video's data, one at a time machine-wide (its local
     models take about 29 GB). Cloudflare AI is never asked here: only a user's reload runs it."""
@@ -316,16 +330,14 @@ def _compute_clips(pipeline: Pipeline, run: Runner, video: str, log: Path) -> No
         raise ReplayError("bun is required to compute the web viewer's clip points")
     data = pipeline.work / "clips-data.json"
     data.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (WEB_VIEWER / "sync.lock").open("a") as lock:  # a sync replaces data/ as a whole
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        shutil.copyfile(WEB_VIEWER / "data" / f"{video}.json", data)
+    _copy_data(WEB_VIEWER / "data" / f"{video}.json", data)
     with (WEB_VIEWER / "clips-mac.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         run([bun, str(WEB_VIEWER / "src" / "bin" / "clips-mac.ts"), str(data)], log)
 
 
 def clips_answers(pipeline: Pipeline, run: Runner) -> dict[str, object]:
-    """The clip points computed beside the master, which takes about as long (2026-11-06).
+    """The clip points computed once the HLS encode ended, while the uploads run (2026-11-06).
 
     clips-mac keeps its deciders' answers, and the data's cues do not change with the master, so
     ``clips`` afterwards asks only for the titles and stores the record under the master's key.
