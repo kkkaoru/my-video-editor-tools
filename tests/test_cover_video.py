@@ -19,7 +19,6 @@ def make_config(root: Path) -> CoverConfig:
                 "guide_stem": "g.wav",
                 "mixture_stem": "m.wav",
                 "backing_stem": "b.wav",
-                "backing_bounce": "o.wav",
                 "render_dir": "render",
                 "output_video": "out/v.mp4",
             },

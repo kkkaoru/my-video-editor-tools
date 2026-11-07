@@ -31,7 +31,6 @@ def make_config(root: Path) -> CoverConfig:
                 "guide_stem": "g.wav",
                 "mixture_stem": "m.wav",
                 "backing_stem": "b.wav",
-                "backing_bounce": "o.wav",
                 "render_dir": "render",
                 "output_video": "v.mp4",
             },
@@ -433,3 +432,23 @@ def test_check_names_every_failed_rule(
 
 def test_the_check_stage_is_on_the_command_line() -> None:
     assert cover_song.STAGES["check"] is cover_check.check
+
+
+def test_line_openings_measure_the_first_sound_of_each_line() -> None:
+    voice = np.r_[silence(0.5), tone(0.25, hz=1000.0, amp=0.05), tone(1.0, hz=1000.0, amp=0.1)]
+    [opening] = cover_check.line_openings(voice, lines=[(0.4, 1.75)])
+    assert opening.line_start == 0.4
+    assert opening.sound_start == pytest.approx(0.5, abs=0.02)
+    assert opening.level == pytest.approx(-6.0, abs=1.0)
+
+
+def test_line_timing_errors_pair_each_line_with_its_distance_from_the_guide() -> None:
+    lead = np.r_[silence(0.5), tone(0.5, hz=1000.0, amp=0.1), silence(1.0)]
+    guide = np.r_[silence(0.58), tone(0.5, hz=1000.0, amp=0.1), silence(0.92)]
+    [(start, start_line), (stop, stop_line)] = cover_check.line_timing_errors(
+        lead, guide=guide, lines=[(0.45, 1.1)]
+    )
+    assert start == pytest.approx(80.0, abs=20.0)
+    assert stop == pytest.approx(80.0, abs=20.0)
+    assert start_line == (0.45, 1.1)
+    assert stop_line == (0.45, 1.1)

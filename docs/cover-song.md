@@ -2,7 +2,7 @@
 
 `python -m replay.cover_song <stage> --config CONFIG.json` turns a sung acapella video and a
 reference song into a 9:16 video with the song's backing, a tuned and mixed lead and one-line
-lyrics. The config, media and Logic project stay under ignored `edits/work/`.
+lyrics. The config and media stay under ignored `edits/work/`, and no stage opens a GUI app.
 
 ## Stages
 
@@ -10,7 +10,6 @@ lyrics. The config, media and Logic project stay under ignored `edits/work/`.
 | --- | --- |
 | `separate` | Vocal and backing stems of the source and the song (Mel-RoFormer) |
 | `analyze`, `align` | Song position and clock of the acapella |
-| Logic bounce | Backing of the section, see below; no stage drives the app |
 | `section` | Backing and guide stretched to the acapella clock |
 | `tune` | Dereverberated, repaired and pitch-corrected lead |
 | `transcribe`, `captions` | Lyric timing from the transcribe app's headless run and `--relayout` |
@@ -18,10 +17,10 @@ lyrics. The config, media and Logic project stay under ignored `edits/work/`.
 | `render` | The finished video |
 | `verify` | Pitch and timing against the guide, printed without a verdict |
 | `check` | Pass or fail of the finished mix and caption timing; exits 1 on a failure |
+| `harness` | All of the above except `analyze`, repairing the settings until `check` passes |
 
-Only `transcribe`, `captions`, `tune`, `mix`, `render`, `verify` and `check` have run on real material through
-this CLI. `separate`, `analyze`, `align` and `section` are tested with mocks only. Downloading the
-sources and making the stems' mixture files are outside the stages.
+`separate` and `analyze` are tested with mocks only; the other stages have run on real material through
+this CLI. Downloading the sources and making the stems' mixture files are outside the stages.
 
 `tune` moves each phrase as a whole and cuts between phrases at the quietest frame, so a cut does not
 open a hole in a vowel. `align.syllable_spans` lists source-time ranges to fit to the song syllable by
@@ -51,7 +50,7 @@ the voice itself: harmonics that outweigh the mids on high notes, and a fixed pe
 the second brings each line's voice to the mean of all lines, which holds the total level, and sets the
 backing by how far the line's quiet voice stands above it. The backing rises only under a clear surplus,
 because a line's average can hide a quiet end, and by 1.5 dB at most. The backing's voice band also
-ducks under a soft voice, so it does not come back on the end of a word. `mix.lifts` lists source-time
+ducks under a soft voice, so it does not come back on the end of a word. `mix.lifts` lists lead-time
 `[start, stop]` spans to raise by 3 dB on top of the line's gain, editing intent for a soft opening
 chosen by ear, so it stays empty unless one sounds too quiet. Overlapping spans add up, so a syllable
 that is still too soft takes a second, shorter span.
@@ -79,7 +78,7 @@ listening. `tests/test_cover_check.py` holds each rule on synthetic signals, pas
 | `peak` | Limiter missing | Largest sample of either channel | at most 0.85 |
 | `lost_dynamics` | Flat voice, distortion | Sounding level range lost against the raw voice | at most 4 dB |
 | `top_lift` | Tinny voice | Top bands above 5.5 kHz against the mids, compared with the raw voice | at most +3 dB |
-| `backing_top_loss` | Harp and high notes missing | Backing above 8 kHz against the mids, compared with the bounce | at most 1 dB |
+| `backing_top_loss` | Harp and high notes missing | Backing above 8 kHz against the mids, compared with the stem | at most 1 dB |
 | `processed_tilt` | Processed voice, lost detail | Per line, 2.1-3.6 kHz against 1.5-2.1 kHz, compared with the raw voice | at most +3.5 dB |
 | `squeezed_sound` | Cramped vowel | Rate of the sounding frames, 1st percentile | at least 0.79 |
 | `timing` | Lines off the song | Per line, typical distance of sound starts and ends from the guide's | at most 60 ms |
@@ -114,21 +113,33 @@ approved one. A doubled voice, a light voice and a clipped low note were not mea
 because the stems of those versions were not kept. Reject a mix by ear whatever `check` says, then look
 for a measure before moving a limit.
 
-## Bouncing the backing in Logic Pro
+## Running a new song
 
-Apple's generic steps are in [apple-logic-pro](../.agents/skills/apple-logic-pro/SKILL.md). This is
-what produced the backing, through Executor's `ui_*` tools on `app: "logicPro"`:
+`harness` is the one command for a new song once the sources and the stems' mixture files exist. It
+stops at the first missing file and names it.
 
-1. `ファイル > 新規`, then `app_open_document` with the backing stem.
-2. In the import dialog press `プロジェクトを変更` so the project takes the file's tempo.
-3. Extend the project end so it covers the section. Without a region reaching the end, or with the
-   project too short, the bounce menu stays disabled. Which control sets the end was not confirmed.
-4. `ファイル > 別名で保存…` under the work folder. Never import into `名称未設定`.
-5. `ファイル > バウンス > プロジェクトまたは選択範囲…`. Choose WAVE, normalize off and offline in the
-   dialog, press OK and then save in the panel under a new name.
-6. Compare the bounce with the stem before using it as `paths.backing_bounce`.
+It writes the repaired settings to `<config>.harness.json` beside the config and never changes the
+config itself. Each stage runs only if its settings, input files or code changed or an output is
+missing, so a lift repeats `mix` alone and a run after a stop goes on from there. Editing the config
+starts the repairs over. `align`'s fit fills `section.slope` and `section.intercept`, so the config's
+values for those two do not matter. `render/harness-log.jsonl` keeps each round's measures and spans.
 
-The dialog's element paths differ between Logic versions, so read them with `ui_inspect` first.
+| Rule failed | Repair |
+| --- | --- |
+| `buried_note` | `mix.lifts` over the note |
+| `buried_end` | `mix.lifts` over the end of the note |
+| `weak_opening` | `mix.lifts` over the line's first 0.25 s of sound |
+| `timing` | `align.rhythm_spans` over the line, on the acapella clock, alone in that round |
 
-Status: these steps ran once, by hand through the tools, and produced the backing in use. A second
-run was not possible yet: the bounce menu stayed disabled while the user was working on the Mac.
+A place takes two lifts at most, and a line already inside the rhythm spans takes no more. The other
+rules have no setting to repair them, and the limits never move. When no repair is left, or after six
+rounds, the harness exits 1 with the failing measures and renders nothing. After a pass it renders,
+runs `verify` and decodes the whole video.
+
+`align.hold_spans` and `align.syllable_spans` stay editing intent, so the harness never adds them. A
+pass still means only that `check` passed: the limits come from one song, and the listening comes
+after it.
+
+So far it has run on that one song, starting from no spans at all. It passed in four rounds and found
+the approved fit to the digit, but it stopped as soon as the rules passed: `timing` ended at 60 ms, on
+the limit, where the approved version's rhythm span over three lines reached 45 ms.

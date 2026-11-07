@@ -19,7 +19,6 @@ PATH_KEYS = frozenset(
         "guide_stem",
         "mixture_stem",
         "backing_stem",
-        "backing_bounce",
         "render_dir",
         "output_video",
     }
@@ -63,7 +62,6 @@ class CoverPaths:
     guide_stem: Path
     mixture_stem: Path
     backing_stem: Path
-    backing_bounce: Path
     render_dir: Path
     output_video: Path
 

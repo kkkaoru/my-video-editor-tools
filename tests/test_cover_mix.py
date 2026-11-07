@@ -19,7 +19,6 @@ def make_config(root: Path) -> CoverConfig:
                 "guide_stem": "g.wav",
                 "mixture_stem": "m.wav",
                 "backing_stem": "b.wav",
-                "backing_bounce": "o.wav",
                 "render_dir": "render",
                 "output_video": "v.mp4",
             },
@@ -109,7 +108,7 @@ def test_section_stretches_the_backing_and_the_guide(
 
     monkeypatch.setattr(cover_mix, "stretch_section", fake_stretch)
     cover_mix.section(make_config(tmp_path))
-    assert calls == [("o.wav", "oke-sec.wav", 0.8), ("g.wav", "guide-sec.wav", 0.8)]
+    assert calls == [("b.wav", "oke-sec.wav", 0.8), ("g.wav", "guide-sec.wav", 0.8)]
     assert (tmp_path / "render").is_dir()
 
 

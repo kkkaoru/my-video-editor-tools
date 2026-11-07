@@ -15,7 +15,6 @@ def valid_data() -> dict[str, object]:
             "guide_stem": "stems/g.wav",
             "mixture_stem": "stems/m.wav",
             "backing_stem": "stems/b.wav",
-            "backing_bounce": "bounce.wav",
             "render_dir": "render",
             "output_video": "out/final.mp4",
         },

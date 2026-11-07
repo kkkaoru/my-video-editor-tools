@@ -67,7 +67,7 @@ def section(config: CoverConfig) -> None:
     """Backing and guide, both on the acapella clock."""
     render = config.paths.render_dir
     render.mkdir(parents=True, exist_ok=True)
-    stretch_section(config.paths.backing_bounce, render / "oke-sec.wav", timing=config.section)
+    stretch_section(config.paths.backing_stem, render / "oke-sec.wav", timing=config.section)
     stretch_section(config.paths.guide_stem, render / "guide-sec.wav", timing=config.section)
 
 

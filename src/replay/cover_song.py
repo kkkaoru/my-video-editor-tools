@@ -12,6 +12,7 @@ from replay.cover_align import align, analyze, separate
 from replay.cover_captions import captions, transcribe
 from replay.cover_check import check
 from replay.cover_config import CoverConfig, load_cover_config
+from replay.cover_harness import run_harness
 from replay.cover_mix import mix, section
 from replay.cover_tune import tune
 from replay.cover_verify import verify
@@ -30,15 +31,19 @@ STAGES: Mapping[str, Callable[[CoverConfig], None]] = {
     "verify": verify,
     "check": check,
 }
+HARNESS = "harness"
 
 
 def main(arguments: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=sorted(STAGES))
+    parser.add_argument("stage", choices=sorted([*STAGES, HARNESS]))
     parser.add_argument("--config", required=True, type=Path)
     options = parser.parse_args(arguments)
     try:
-        STAGES[options.stage](load_cover_config(options.config))
+        if options.stage == HARNESS:
+            run_harness(options.config, stages=STAGES)
+        else:
+            STAGES[options.stage](load_cover_config(options.config))
     except ReplayError as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1

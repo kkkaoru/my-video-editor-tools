@@ -91,6 +91,26 @@ class Result:
     at: float | None = None
 
 
+@dataclass(frozen=True, kw_only=True)
+class Note:
+    """One long sound of the lead and the voice's margin over the backing on it."""
+
+    start: float
+    stop: float
+    tail_start: float
+    body: float
+    tail: float
+
+
+@dataclass(frozen=True, kw_only=True)
+class Opening:
+    """How the first sound of a lyric line stands against the rest of the line."""
+
+    level: float
+    line_start: float
+    sound_start: float
+
+
 def sound_runs(levels: Floats) -> list[tuple[int, int]]:
     """Start and stop frames of each sound, also when the signal is already sounding at frame 0."""
     edges = np.flatnonzero(np.diff(np.r_[0, sounding(levels).astype(int), 0]))
@@ -108,10 +128,8 @@ def _windowed_band_db(samples: Floats, *, start: float, stop: float) -> float:
     return float(np.mean(10 * np.log10((spectrum**2).sum(axis=1) / size**2 + 1e-12)))
 
 
-def note_margins(
-    voice: Floats, backing: Floats, *, lead: Floats
-) -> list[tuple[float, float, float]]:
-    """Start, whole-note margin and tail margin of the voice over the backing, per long sound."""
+def note_margins(voice: Floats, backing: Floats, *, lead: Floats) -> list[Note]:
+    """Whole-note margin and tail margin of the voice over the backing, per long sound."""
     count = min(len(voice), len(backing), len(lead))
     margins = []
     for a, b in sound_runs(energy(lead[:count])):
@@ -120,11 +138,13 @@ def note_margins(
         start, stop = a / FRAMES_PER_SECOND, b / FRAMES_PER_SECOND
         tail = stop - max(TAIL_SHARE * (stop - start), TAIL_MIN_SECONDS)
         margins.append(
-            (
-                start,
-                _windowed_band_db(voice, start=start, stop=stop)
+            Note(
+                start=start,
+                stop=stop,
+                tail_start=tail,
+                body=_windowed_band_db(voice, start=start, stop=stop)
                 - _windowed_band_db(backing, start=start, stop=stop),
-                _windowed_band_db(voice, start=tail, stop=stop)
+                tail=_windowed_band_db(voice, start=tail, stop=stop)
                 - _windowed_band_db(backing, start=tail, stop=stop),
             )
         )
@@ -136,11 +156,19 @@ def note_margins(
 def buried_rules(voice: Floats, backing: Floats, *, lead: Floats) -> tuple[Result, Result]:
     """Whether any long sound, or the end of one, sits too close to the backing."""
     margins = note_margins(voice, backing, lead=lead)
-    body = min(margins, key=lambda note: note[1])
-    tail = min(margins, key=lambda note: note[2])
+    body = min(margins, key=lambda note: note.body)
+    tail = min(margins, key=lambda note: note.tail)
     return (
-        Result("buried_note", body[1], MIN_BODY_MARGIN_DB, body[1] >= MIN_BODY_MARGIN_DB, body[0]),
-        Result("buried_end", tail[2], MIN_TAIL_MARGIN_DB, tail[2] >= MIN_TAIL_MARGIN_DB, tail[0]),
+        Result(
+            "buried_note",
+            body.body,
+            MIN_BODY_MARGIN_DB,
+            body.body >= MIN_BODY_MARGIN_DB,
+            body.start,
+        ),
+        Result(
+            "buried_end", tail.tail, MIN_TAIL_MARGIN_DB, tail.tail >= MIN_TAIL_MARGIN_DB, tail.start
+        ),
     )
 
 
@@ -166,8 +194,8 @@ def _line_runs(runs: list[tuple[int, int]], line: Span) -> list[tuple[int, int]]
     return [run for run in runs if low <= run[0] / FRAMES_PER_SECOND <= line[1]]
 
 
-def opening_rule(voice: Floats, *, lines: list[Span]) -> Result:
-    """Whether a line starts softer than the rest of it, which reads as a weak entry."""
+def line_openings(voice: Floats, *, lines: list[Span]) -> list[Opening]:
+    """The opening of each lyric line that holds any sound."""
     runs = sound_runs(energy(voice))
     band = energy(_band_pass(voice, VOICE_BAND_HZ))
     openings = []
@@ -177,12 +205,23 @@ def opening_rule(voice: Floats, *, lines: list[Span]) -> Result:
             typical = np.median(np.concatenate([band[a:b] for a, b in inside]))
             first = inside[0][0]
             openings.append(
-                (float(np.median(band[first : first + OPENING_FRAMES]) - typical), line[0])
+                Opening(
+                    level=float(np.median(band[first : first + OPENING_FRAMES]) - typical),
+                    line_start=line[0],
+                    sound_start=first / FRAMES_PER_SECOND,
+                )
             )
     if not openings:
         raise ReplayError("No lyric line holds any sound")
-    value, at = min(openings)
-    return Result("weak_opening", value, MIN_OPENING_DB, value >= MIN_OPENING_DB, at)
+    return openings
+
+
+def opening_rule(voice: Floats, *, lines: list[Span]) -> Result:
+    """Whether a line starts softer than the rest of it, which reads as a weak entry."""
+    worst = min(line_openings(voice, lines=lines), key=lambda item: item.level)
+    return Result(
+        "weak_opening", worst.level, MIN_OPENING_DB, worst.level >= MIN_OPENING_DB, worst.line_start
+    )
 
 
 def peak_rule(peak: float) -> Result:
@@ -258,8 +297,10 @@ def _nearest_errors(voice: list[int], guide: list[int]) -> list[float]:
     return [float(gap * MILLISECONDS_PER_FRAME) for gap in gaps if gap <= EDGE_REACH_FRAMES]
 
 
-def timing_rule(lead: Floats, *, guide: Floats, lines: list[Span]) -> Result:
-    """Whether a line's sounds typically start or stop away from the song's."""
+def line_timing_errors(
+    lead: Floats, *, guide: Floats, lines: list[Span]
+) -> list[tuple[float, Span]]:
+    """Typical distance from the song's edges and the line, for each line's starts and stops."""
     runs = sound_runs(energy(lead))
     reference = sound_runs(energy(guide))
     errors = []
@@ -268,11 +309,16 @@ def timing_rule(lead: Floats, *, guide: Floats, lines: list[Span]) -> Result:
         for edge in (0, 1):
             found = _nearest_errors([run[edge] for run in inside], [run[edge] for run in reference])
             if found:
-                errors.append((float(np.median(found)), line[0]))
+                errors.append((float(np.median(found)), line))
     if not errors:
         raise ReplayError("No lyric line has a sound near the guide")
-    value, at = max(errors)
-    return Result("timing", value, MAX_EDGE_ERROR_MS, value <= MAX_EDGE_ERROR_MS, at)
+    return errors
+
+
+def timing_rule(lead: Floats, *, guide: Floats, lines: list[Span]) -> Result:
+    """Whether a line's sounds typically start or stop away from the song's."""
+    value, line = max(line_timing_errors(lead, guide=guide, lines=lines))
+    return Result("timing", value, MAX_EDGE_ERROR_MS, value <= MAX_EDGE_ERROR_MS, line[0])
 
 
 def caption_lead_rules(
@@ -356,13 +402,18 @@ def load_stems(config: CoverConfig) -> Stems:
     )
 
 
-def check(config: CoverConfig) -> None:
-    """Print each rule's measure, and fail the stage if any rule fails."""
-    results = evaluate(load_stems(config))
+def print_results(results: list[Result]) -> None:
+    """One line per rule: its verdict, measure, limit and worst place."""
     for item in results:
         place = "" if item.at is None else f" at {item.at:.2f}s"
         verdict = "ok" if item.passed else "FAIL"
         print(f"{verdict:4} {item.rule}: {item.value:.2f} (limit {item.limit:g}){place}")
+
+
+def check(config: CoverConfig) -> None:
+    """Print each rule's measure, and fail the stage if any rule fails."""
+    results = evaluate(load_stems(config))
+    print_results(results)
     failed = [item.rule for item in results if not item.passed]
     if failed:
         raise ReplayError(f"The mix failed: {', '.join(failed)}")
