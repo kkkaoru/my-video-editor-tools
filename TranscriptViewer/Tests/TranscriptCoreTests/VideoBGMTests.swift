@@ -18,6 +18,48 @@ struct VideoBGMTests {
         for _ in 0..<1000 where !done() { try await Task.sleep(for: .milliseconds(10)) }
     }
 
+    @Test func anExportTakesTheBGMAtTheLevelItPlaysUnderTheRanges() async throws {
+        let fixture = try BGMFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        try fixture.add()
+        let library = BGMLibraryModel(root: fixture.root, volume: 1, defaultID: "CYzeUrG3p9o")
+        let model = VideoBGMModel(library: library, settings: [:])
+        model.store = { _ in }
+        model.loadLevels = { _ in [Double](repeating: -20, count: 30) }
+        #expect(model.exportMusic(over: []) == nil)
+        model.open(Self.video("first"))
+        try await Self.waitUntil { model.videoLevels != nil }
+        let bgm = try #require(model.track)
+        let ranges = [ExportRange(start: 2, end: 3), ExportRange(start: 40, end: 41)]
+        let chosen = try #require(model.exportMusic(over: ranges))
+        #expect(chosen.file == bgm.audioURL)
+        let expected = BGMLevel.gain(
+            video: -20, bgm: bgm.loudness ?? BGMLevel.typicalBGMDB, offsetDB: -22)
+        #expect(abs(chosen.gain - expected) < 1e-4)
+        model.setting.mode = .manual
+        model.setting.volume = 0.25
+        #expect(model.exportMusic(over: ranges)?.gain == 0.25)
+    }
+
+    @Test func aClipWhoseAudioHoldsItsBGMPlaysWithoutOne() throws {
+        let fixture = try BGMFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        try fixture.add()
+        let library = BGMLibraryModel(root: fixture.root, volume: 1, defaultID: "CYzeUrG3p9o")
+        let model = VideoBGMModel(library: library, settings: [:])
+        var saved = 0
+        model.store = { _ in saved += 1 }
+        let movie = fixture.root.appending(path: "clip.mp4")
+        let clip = VideoTranscript(title: "c", movieURL: movie, transcriptURL: movie, cues: [])
+        model.open(clip)
+        #expect(model.track != nil)
+        try Data("{}".utf8).write(to: LoopClipFiles.bgmMark(of: movie))
+        model.open(clip)
+        #expect(model.track == nil)
+        model.select(.libraryDefault)
+        #expect(saved == 0)
+    }
+
     @Test func eachVideoKeepsItsOwnChoiceAndTheOthersFollowTheDefault() throws {
         let fixture = try BGMFixture()
         defer { #expect(throws: Never.self) { try fixture.remove() } }

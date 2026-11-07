@@ -34,12 +34,103 @@ struct ExportRange: Identifiable, Equatable {
 struct ExportJob: Sendable {
     let movie: URL
     let plan: CaptionPlan?
-    let ranges: [CaptionExportRange]
+    var ranges: [CaptionExportRange]
     let fill: CaptionFill?
     let speakerFills: [String: CaptionFill]
     let nameplate: MotionCaptionBitmap?
     let allowBurned: Bool
     let output: URL
+    /// A BGM mixed under the movie so it loops with it (`CaptionExport`).
+    var music: CaptionExportMusic?
+}
+
+/// The files beside a clip exported with BGM, and beside the movie it came from: the movie's
+/// ranges, kept so the clip can be made again, the clip's transcript so the library lists it,
+/// and the mark that its audio already holds a BGM.
+enum LoopClipFiles {
+    struct SavedRanges: Codable, Equatable {
+        let ranges: [CaptionExportRange]
+    }
+
+    static func rangesURL(of movie: URL) -> URL {
+        DeliveryCaptions.sibling(of: movie, ".export-ranges.json")
+    }
+
+    static func bgmMark(of clip: URL) -> URL { DeliveryCaptions.sibling(of: clip, ".bgm.json") }
+
+    static func holdsBGM(_ clip: URL) -> Bool {
+        FileManager.default.fileExists(atPath: bgmMark(of: clip).path(percentEncoded: false))
+    }
+
+    /// The movie's kept ranges; none when there are none or they cannot be read.
+    static func savedRanges(of movie: URL) -> [ExportRange] {
+        guard let data = try? Data(contentsOf: rangesURL(of: movie)),
+            let saved = try? JSONDecoder().decode(SavedRanges.self, from: data)
+        else { return [] }
+        return saved.ranges.map { ExportRange(start: $0.start, end: $0.end) }
+    }
+
+    /// The cues the ranges show, on the clip's clock; a cue across a range's edge is cut there. A
+    /// cue with less than half inside is left out: only its display's end falls there, not its
+    /// speech (user, 2026-11-08).
+    /// shortcut: cues hold no word times, so half stands in for "speech inside"; a range well
+    /// inside one long cue loses it. Read the plan's onsets if clip transcripts come to matter.
+    static func transcript(_ cues: [TranscriptCue], ranges: [CaptionExportRange]) -> String {
+        var blocks: [String] = []
+        var offset = 0.0
+        for range in ranges {
+            for cue in cues {
+                let start = max(cue.startSeconds, range.start) - range.start + offset
+                let end = min(cue.endSeconds, range.end) - range.start + offset
+                guard end - start >= (cue.endSeconds - cue.startSeconds) / 2, end > start
+                else { continue }
+                blocks.append(
+                    "\(blocks.count + 1)\n\(stamp(start)) --> \(stamp(end))\n\(cue.text)\n")
+            }
+            offset += range.end - range.start
+        }
+        return blocks.joined(separator: "\n")
+    }
+
+    static func stamp(_ seconds: Double) -> String {
+        let total = Int((seconds * 1000).rounded())
+        return String(
+            format: "%02d:%02d:%02d,%03d", total / 3_600_000, total / 60000 % 60,
+            total / 1000 % 60, total % 1000)
+    }
+
+    /// Where a clip of `movie` goes so the library lists it, as a folder of its own beside the
+    /// recording's; the first free `-loop-<start second>` name. Nil unless `movie` lies in a
+    /// folder named `recordingID`.
+    static func output(movie: URL, recordingID: String, start: Double) -> URL? {
+        var folder = movie.deletingLastPathComponent()
+        while folder.lastPathComponent != recordingID {
+            guard folder.pathComponents.count > 1 else { return nil }
+            folder = folder.deletingLastPathComponent()
+        }
+        let stem = movie.deletingPathExtension().lastPathComponent
+        guard stem.hasSuffix("-review") else { return nil }
+        let base = "\(recordingID)-loop-\(Int(start))"
+        for attempt in 1... {
+            let label = attempt == 1 ? base : "\(base)-\(attempt)"
+            let place = folder.deletingLastPathComponent().appending(path: label)
+            if !FileManager.default.fileExists(atPath: place.path(percentEncoded: false)) {
+                let name = stem.replacing(recordingID, with: label)
+                return place.appending(path: "delivery").appending(path: name + ".mp4")
+            }
+        }
+        return nil
+    }
+
+    /// Writes the clip's files once it exists.
+    static func write(_ job: ExportJob, cues: [TranscriptCue]) throws {
+        let mark = try JSONEncoder().encode(["file": job.music?.file.lastPathComponent ?? ""])
+        try mark.write(to: bgmMark(of: job.output), options: .atomic)
+        try Data(transcript(cues, ranges: job.ranges).utf8).write(
+            to: DeliveryCaptions.sibling(of: job.output, ".srt"), options: .atomic)
+        try JSONEncoder().encode(SavedRanges(ranges: job.ranges)).write(
+            to: rangesURL(of: job.movie), options: .atomic)
+    }
 }
 
 /// Free and total bytes of the volume holding a folder, and whether it is the startup volume.
@@ -66,6 +157,8 @@ final class ExportModel {
     var pendingStart: Double?
     /// Burns the captions again into a movie that already has them (chosen explicitly).
     var allowsBurned = false
+    /// Mixes the video's BGM into the export so that the export loops with it.
+    var includesBGM = false
     private(set) var movie: URL?
     private(set) var progress: Double?
     private(set) var status: String?
@@ -91,7 +184,8 @@ final class ExportModel {
     func open(_ movie: URL?) {
         guard movie != self.movie else { return }
         self.movie = movie
-        ranges = []
+        ranges = movie.map(LoopClipFiles.savedRanges) ?? []
+        includesBGM = !ranges.isEmpty
         pendingStart = nil
         allowsBurned = false
         if !isExporting {
@@ -142,16 +236,19 @@ final class ExportModel {
     }
 
     /// Exports the ranges to `output` with the captions as `captions` shows them.
-    func export(to output: URL, captions: CaptionsModel) {
+    func export(
+        to output: URL, captions: CaptionsModel, music: CaptionExportMusic? = nil,
+        cues: [TranscriptCue] = []
+    ) {
         guard problem(captions: captions) == nil, let movie else { return }
         // The plan as the player shows it: placed, without hidden speakers.
         let shown = captions.isShown ? captions.placed : nil
-        let job = ExportJob(
+        var job = ExportJob(
             movie: movie, plan: shown,
             ranges: ranges.map { CaptionExportRange(start: $0.start, end: $0.end) },
             fill: captions.fill, speakerFills: captions.speakerFills,
             nameplate: shown == nil ? nil : captions.underlay?.bitmap,
-            allowBurned: allowsBurned, output: output)
+            allowBurned: allowsBurned, output: output, music: music)
         let seconds = duration
         progress = 0
         status = "書き出し中…"
@@ -159,13 +256,25 @@ final class ExportModel {
         task = Task { [exporter, space] in
             do {
                 try await Self.checkSpace(job, seconds: seconds, space: space)
+                if music != nil {
+                    // What is cut at the wrap must be a pause, whatever was marked.
+                    job.ranges = try await LoopBoundary.snapped(movie: movie, ranges: job.ranges)
+                    ranges = job.ranges.map { ExportRange(start: $0.start, end: $0.end) }
+                }
+                let job = job
                 let (fractions, continuation) = AsyncStream.makeStream(
                     of: Double.self, bufferingPolicy: .bufferingNewest(1))
                 async let done: Void = Self.write(job, exporter, continuation)
                 for await fraction in fractions { progress = fraction }
                 try await done
+                if music != nil { try LoopClipFiles.write(job, cues: cues) }
                 finished = output
                 status = "書き出しました: \(output.lastPathComponent)"
+                if music != nil, let check = try? await LoopAudioCheck.measure(output),
+                    !check.isClean
+                {
+                    status! += "（ループの音声に問題: \(check.problems.joined(separator: "; "))）"
+                }
                 workspace.activateFileViewerSelecting([output])
             } catch is CancellationError {
                 status = "書き出しをキャンセルしました"
@@ -236,7 +345,7 @@ final class ExportModel {
             movie: job.movie, plan: job.plan, ranges: job.ranges, fill: job.fill,
             speakerFills: job.speakerFills,
             nameplate: job.nameplate, output: job.output, allowBurned: job.allowBurned,
-            progress: progress)
+            music: job.music, progress: progress)
     }
 }
 

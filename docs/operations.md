@@ -873,6 +873,27 @@ in `edits/`. **BGMを止める** pauses the BGM for every video without changing
 volume; **BGMを再開** continues the track where it stopped. The stop lasts until resumed or the app
 quits (it is not saved).
 
+### Clips that loop with their BGM
+
+書き出し joins ranges in the order listed, so a clip can start after a sentence and end with it: list
+the later part first, and let the last range end where the first starts, in a pause. **BGMをループで入れる**
+mixes the video's BGM into the MP4 at the constant gain 自動 would use over the ranges
+(`CaptionExportMusic`). The BGM's part is chosen by comparing log-band spectra a loop's length apart
+(`MusicLoopFit`), allowing a 2.5 % pitch-preserving stretch; the end of the rendered BGM folds over
+its first 2 s with equal power, so its last sample runs on into its first. The speech is untouched
+except 15 ms fades at joins of separate ranges. With BGM, each cut moves to the quietest frame nearby
+(`LoopBoundary`: 0.5 s at the wrap, 0.25 s at joins), so ranges need not be marked exactly in a pause.
+A title on screen in a range where none of its graphemes is spoken is not drawn there and the report
+names it in `speechlessTitles`; the clip's `.srt` leaves out a cue with under half inside. The export
+measures its own seam: `loopAudio` in the report, the status line in the Viewer, and
+`caption-burn check-loop MOVIE` for any finished file (exit 1 with `problems`: length off the video,
+a click, a hole, a level jump, a cut through speech, an abrupt change of spectrum). The save panel suggests `<recording>-loop-<start second>/delivery/`, where the library lists
+the clip; beside it go `.srt` and `.bgm.json` (the mark that makes the Viewer play no BGM over it), and
+beside the source goes `.export-ranges.json`, which refills the ranges when that video is opened.
+`caption-burn --range ... --music FILE --music-gain-db DB` makes the same MP4 without the side files.
+L in the Viewer loops by seeking, which is not gapless. For a clip with BGM the ∞ button beside it
+opens a separate player (`AVPlayerLooper`) that repeats the file with no seek.
+
 ### Looping BGM from a talk stream
 
 When a stream's BGM is a loop under continuous talk, rebuild it from the separation residual

@@ -269,6 +269,143 @@ struct ExportModelTests {
 }
 
 @MainActor
+struct LoopClipFilesTests {
+    static func cue(_ start: Double, _ end: Double, _ text: String) -> TranscriptCue {
+        TranscriptCue(
+            id: Int(start), startSeconds: start, endSeconds: end, startLabel: "", endLabel: "",
+            text: text)
+    }
+
+    @Test func aCueWithOnlyItsDisplaysEndInARangeIsLeftOut() {
+        let cues = [Self.cue(8, 10.5, "前の字幕"), Self.cue(11, 12, "中")]
+        let text = LoopClipFiles.transcript(
+            cues, ranges: [CaptionExportRange(start: 10, end: 14)])
+        #expect(
+            text == """
+                1
+                00:00:01,000 --> 00:00:02,000
+                中
+
+                """)
+    }
+
+    @Test func theTranscriptFollowsTheRangesOnTheClipsClock() {
+        let cues = [
+            Self.cue(0, 1, "前"), Self.cue(9, 11, "跨ぐ"), Self.cue(12, 13, "中"), Self.cue(4, 6, "後"),
+        ]
+        let text = LoopClipFiles.transcript(
+            cues,
+            ranges: [CaptionExportRange(start: 10, end: 14), CaptionExportRange(start: 5, end: 7)])
+        #expect(
+            text == """
+                1
+                00:00:00,000 --> 00:00:01,000
+                跨ぐ
+
+                2
+                00:00:02,000 --> 00:00:03,000
+                中
+
+                3
+                00:00:04,000 --> 00:00:05,000
+                後
+
+                """)
+        #expect(LoopClipFiles.stamp(3_661.5) == "01:01:01,500")
+    }
+
+    @Test func aClipGoesInAFreeFolderBesideTheRecordings() throws {
+        let root = try BGMFixture().root.deletingLastPathComponent()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = "replay-77"
+        let movie = root.appending(
+            path: "\(id)/revisions/x/delivery/2026-01-01_00-00-00_JST_\(id)-review.mp4")
+        let first = try #require(LoopClipFiles.output(movie: movie, recordingID: id, start: 677.6))
+        #expect(
+            first
+                == root.appending(
+                    path:
+                        "\(id)-loop-677/delivery/2026-01-01_00-00-00_JST_\(id)-loop-677-review.mp4")
+        )
+        try FileManager.default.createDirectory(
+            at: root.appending(path: "\(id)-loop-677"), withIntermediateDirectories: true)
+        let second = try #require(LoopClipFiles.output(movie: movie, recordingID: id, start: 677.6))
+        #expect(second.pathComponents.contains("\(id)-loop-677-2"))
+        #expect(LoopClipFiles.output(movie: movie, recordingID: "replay-1", start: 1) == nil)
+        let other = root.appending(path: "\(id)/plain.mp4")
+        #expect(LoopClipFiles.output(movie: other, recordingID: id, start: 1) == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func anExportWithBGMWritesItsFilesAndTheMovieOffersTheRangesAgain() async throws {
+        let fixture = try CaptionPlanFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        try await writeCaptionMovie(fixture.movie)
+        let captions = CaptionsModel()
+        let recorder = ExportRecorder()
+        let model = ExportModel(
+            exporter: { job, _ in await recorder.record(job) }, space: ExportModelTests.roomy)
+        model.workspace = TestWorkspace()
+        model.open(fixture.movie)
+        #expect(model.ranges.isEmpty)
+        #expect(!model.includesBGM)
+        model.ranges = [ExportRange(start: 0.5, end: 1), ExportRange(start: 0, end: 0.5)]
+        let output = fixture.movie.deletingLastPathComponent().appending(path: "clip-review.mp4")
+        let music = CaptionExportMusic(file: URL(fileURLWithPath: "/b/t.m4a"), gain: 0.1)
+        model.export(to: output, captions: captions, music: music, cues: [Self.cue(0, 1, "字幕")])
+        await model.task?.value
+        #expect(model.finished == output)
+        #expect(await recorder.jobs.first?.music == music)
+        #expect(LoopClipFiles.holdsBGM(output))
+        #expect(!LoopClipFiles.holdsBGM(fixture.movie))
+        let srt = DeliveryCaptions.sibling(of: output, ".srt")
+        #expect(try String(contentsOf: srt, encoding: .utf8).contains("字幕"))
+        model.open(nil)
+        model.open(fixture.movie)
+        #expect(model.ranges.map(\.start) == [0.5, 0])
+        #expect(model.includesBGM)
+        // Nothing beside the movie is unusable data: it starts with no ranges.
+        try Data("x".utf8).write(to: LoopClipFiles.rangesURL(of: fixture.movie))
+        model.open(nil)
+        model.open(fixture.movie)
+        #expect(model.ranges.isEmpty)
+    }
+
+    @Test func thePanelOffersTheBGMAndSuggestsTheClipsPlace() async throws {
+        let fixture = try BGMFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        try fixture.add()
+        let library = BGMLibraryModel(root: fixture.root, volume: 1, defaultID: "CYzeUrG3p9o")
+        let session = PlaybackSession(
+            videoBGM: VideoBGMModel(library: library, settings: [:]))
+        session.videoBGM.loadLevels = { _ in nil }
+        let root = fixture.root.appending(path: "library")
+        let id = "replay-77"
+        let movie = root.appending(path: "\(id)/delivery/2026-01-01_00-00-00_JST_\(id)-review.mp4")
+        try FileManager.default.createDirectory(
+            at: movie.deletingLastPathComponent(), withIntermediateDirectories: true)
+        session.videoBGM.open(
+            VideoTranscript(title: "t", movieURL: movie, transcriptURL: movie, cues: []))
+        session.export.open(movie)
+        session.export.ranges = [ExportRange(start: 5, end: 6)]
+        session.export.includesBGM = true
+        let panel = TestSavePanel()
+        ExportPanel(session: session, savePanel: { panel }).export()
+        // No video is selected, so nothing is suggested; a cancelled panel exports nothing.
+        #expect(panel.nameFieldStringValue.hasSuffix("-export.mp4"))
+        #expect(!session.export.isExporting)
+        let view = ExportPanel(session: session)
+        #expect(throws: Never.self) {
+            try view.inspect().find(
+                ViewType.Toggle.self,
+                where: {
+                    try $0.labelView().text().string() == "BGMをループで入れる"
+                })
+        }
+    }
+}
+
+@MainActor
 struct ExportPanelTests {
     @Test func panelMarksPreviewsRemovesAndExportsThroughTheSavePanel() async throws {
         let fixture = try CaptionPlanFixture([("\"burned\": false", "\"burned\": true")])
@@ -415,5 +552,28 @@ struct TimelineSelectionTests {
         #expect(session.export.ranges.map(\.start) == [3])
         #expect(session.export.ranges.map(\.end) == [4.5])
         #expect(session.detailTab == .export)
+    }
+}
+
+@MainActor
+struct SeamlessLoopTests {
+    @Test func theSheetOffersAWayOut() throws {
+        let sheet = SeamlessLoopSheet(movie: URL(fileURLWithPath: "/a/clip.mp4"))
+        #expect(try sheet.inspect().find(button: "閉じる").isDisabled() == false)
+    }
+
+    @Test func aClipRepeatsThroughTheLooper() async throws {
+        let fixture = try CaptionPlanFixture()
+        try await writeCaptionMovie(fixture.movie, seconds: 1)
+        let loop = SeamlessLoop(movie: fixture.movie)
+        loop.player.isMuted = true
+        loop.player.play()
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(20)
+        while loop.looper.loopCount < 1, clock.now < deadline {
+            try await clock.sleep(for: .milliseconds(100))
+        }
+        loop.player.pause()
+        #expect(loop.looper.loopCount >= 1)
     }
 }

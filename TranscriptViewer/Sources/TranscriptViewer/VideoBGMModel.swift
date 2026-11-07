@@ -1,4 +1,5 @@
 import AVFoundation
+import CaptionRender
 import Foundation
 import Observation
 import TranscriptCore
@@ -81,13 +82,15 @@ final class VideoBGMModel {
     /// Shows the video's saved BGM; it starts when the video plays.
     func open(_ video: VideoTranscript?) {
         if library.tracks.isEmpty { library.reload() }
-        // An unedited original plays without BGM, and nothing is saved for it.
-        let key = video.flatMap { $0.isOriginalOnly ? nil : VideoBGMSetting.key(for: $0) }
+        // An unedited original, or a clip whose audio holds its BGM, plays without one, and
+        // nothing is saved for it.
+        let plays = video.map { !$0.isOriginalOnly && !LoopClipFiles.holdsBGM($0.movieURL) }
+        let key = video.flatMap { plays == true ? VideoBGMSetting.key(for: $0) : nil }
         self.key = nil
         var silent = VideoBGMSetting()
         silent.selection = .off
         setting =
-            video?.isOriginalOnly == true
+            plays == false
             ? silent : key.flatMap { settings[$0] } ?? VideoBGMSetting()
         self.key = key
         movie = video?.movieURL
@@ -129,6 +132,31 @@ final class VideoBGMModel {
         }
         let bgmDB = track?.loudness ?? BGMLevel.typicalBGMDB
         return BGMLevel.gain(video: videoDB, bgm: bgmDB, offsetDB: setting.offsetDB) * videoVolume
+    }
+
+    /// The BGM at the level it plays at under `ranges`, to mix into an export: a constant gain,
+    /// so the export's end and start match.
+    func exportMusic(over ranges: [ExportRange]) -> CaptionExportMusic? {
+        guard let track else { return nil }
+        guard setting.mode == .automatic else {
+            return CaptionExportMusic(file: track.audioURL, gain: setting.volume)
+        }
+        var videoDB = BGMLevel.typicalVideoDB
+        if let videoLevels, !videoLevels.isEmpty {
+            let powers = ranges.flatMap { range in
+                (Int(range.start)...Int(range.end)).map {
+                    pow(10, videoLevels[min($0, videoLevels.count - 1)] / 10)
+                }
+            }
+            if !powers.isEmpty {
+                videoDB = 10 * log10(powers.reduce(0, +) / Double(powers.count))
+            }
+        }
+        return CaptionExportMusic(
+            file: track.audioURL,
+            gain: BGMLevel.gain(
+                video: videoDB, bgm: track.loudness ?? BGMLevel.typicalBGMDB,
+                offsetDB: setting.offsetDB))
     }
 
     private func refresh() {

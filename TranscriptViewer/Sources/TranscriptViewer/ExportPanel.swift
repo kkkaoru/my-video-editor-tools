@@ -58,6 +58,10 @@ struct ExportPanel: View {
                     Toggle("二重焼き込みを許可", isOn: $model.allowsBurned)
                         .help("この動画は字幕が焼き込み済みです。オンにすると字幕がもう一度書き込まれます")
                 }
+                if let track = session.videoBGM.track {
+                    Toggle("BGMをループで入れる", isOn: $model.includesBGM)
+                        .help("「\(track.title)」を動画の末尾と先頭がつながるように調整して動画に入れます")
+                }
                 Spacer()
                 if model.isExporting {
                     ProgressView(value: model.progress)
@@ -81,6 +85,10 @@ struct ExportPanel: View {
             {
                 Text(problem).font(.callout).foregroundStyle(.orange)
             }
+        }
+        // A clip with BGM has its transcript beside it now: list it.
+        .onChange(of: model.finished) { _, finished in
+            if finished != nil, model.includesBGM { session.refreshLibrary() }
         }
     }
 
@@ -132,12 +140,35 @@ struct ExportPanel: View {
 
     func export() {
         guard let movie = model.movie else { return }
-        let name = movie.deletingPathExtension().lastPathComponent + "-export.mp4"
+        var name = movie.deletingPathExtension().lastPathComponent + "-export.mp4"
         let panel = savePanel()
         panel.allowedContentTypes = [.mpeg4Movie]
-        panel.nameFieldStringValue = name
         panel.canCreateDirectories = true
-        guard panel.runModal() == .OK, let output = panel.url else { return }
-        model.export(to: output, captions: session.captions)
+        // A clip with BGM goes where the library lists it.
+        let music = model.includesBGM ? session.videoBGM.exportMusic(over: model.ranges) : nil
+        var place: URL?
+        if music != nil, let id = session.selectedVideo?.recordingID,
+            let first = model.ranges.first,
+            let suggested = LoopClipFiles.output(movie: movie, recordingID: id, start: first.start),
+            (try? FileManager.default.createDirectory(
+                at: suggested.deletingLastPathComponent(), withIntermediateDirectories: true))
+                != nil
+        {
+            place = suggested.deletingLastPathComponent()
+            panel.directoryURL = place
+            name = suggested.lastPathComponent
+        }
+        panel.nameFieldStringValue = name
+        guard panel.runModal() == .OK, let output = panel.url else {
+            // Only the folders made above, and only while empty.
+            if let place {
+                rmdir(place.path(percentEncoded: false))
+                rmdir(place.deletingLastPathComponent().path(percentEncoded: false))
+            }
+            return
+        }
+        model.export(
+            to: output, captions: session.captions, music: music,
+            cues: session.selectedVideo?.cues ?? [])
     }
 }

@@ -22,7 +22,11 @@ let package = Package(
             dependencies: [.product(name: "CaptionRender", package: "caption-render")]),
         .target(name: "TranscriptSummaries", dependencies: ["TranscriptCore"]),
         .executableTarget(
-            name: "TranscriptViewer", dependencies: ["TranscriptCore", "TranscriptSummaries"]),
+            name: "TranscriptViewer",
+            dependencies: [
+                "TranscriptCore", "TranscriptSummaries",
+                .product(name: "CaptionRender", package: "caption-render"),
+            ]),
         .executableTarget(name: "TranscriptSummaryCLI", dependencies: ["TranscriptSummaries"]),
         .executableTarget(
             name: "TranscriptCheck", dependencies: ["TranscriptCore", "TranscriptSummaries"]),
@@ -30,6 +34,7 @@ let package = Package(
             name: "TranscriptCoreTests",
             dependencies: [
                 "TranscriptCore", "TranscriptViewer", "TranscriptSummaries",
+                .product(name: "CaptionRender", package: "caption-render"),
                 .product(name: "ViewInspector", package: "ViewInspector"),
             ]),
     ]

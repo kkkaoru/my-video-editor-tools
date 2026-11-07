@@ -85,6 +85,7 @@ struct TranscriptRootView: View {
     }
     /// The player's height, dragged by the user and kept across launches.
     @AppStorage("TranscriptViewer.playerHeight") var playerHeight = Double(Chrome.playerHeight)
+    @State var seamlessLoopMovie: SeamlessLoopMovie?
 
     var body: some View {
         NavigationSplitView(columnVisibility: $session.columnVisibility) {
@@ -212,27 +213,19 @@ struct TranscriptRootView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     // Pinned above everything that scrolls, so the video stays in sight while a
                     // clip, the summary or the transcript is browsed.
-                    // AVPlayerView's own controls show whole seconds only, so the millisecond
-                    // readout sits on the picture's corner.
-                    ZStack(alignment: .topTrailing) {
-                        PlayerSurface(
-                            player: session.player, selectedMovie: video.movieURL,
-                            captions: session.captions.overlaySettings,
-                            reportCaptionIssue: session.captions.report
-                        )
-                        .accessibilityLabel("動画プレーヤー \(video.title)")
-                        PlaybackTimeReadout(session: session)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .foregroundStyle(.white)
-                            .background(.black.opacity(0.6), in: .rect(cornerRadius: 6))
-                            .padding(8)
-                            .allowsHitTesting(false)
-                    }
+                    PlayerSurface(
+                        player: session.player, selectedMovie: video.movieURL,
+                        captions: session.captions.overlaySettings,
+                        reportCaptionIssue: session.captions.report
+                    )
+                    .accessibilityLabel("動画プレーヤー \(video.title)")
                     .frame(maxWidth: .infinity)
                     .frame(height: Chrome.clampedPlayerHeight(playerHeight))
                     .clipped()
                     PlayerHeightHandle(height: $playerHeight)
+                    // AVPlayerView's own controls show whole seconds only. Below the picture, as
+                    // a view laid over AVPlayerView did not show (2026-11-08).
+                    PlaybackTimeReadout(session: session)
                     if session.isUnavailable(video) {
                         Text("SSD 未接続のため再生できません。接続し直すと続きから開きます。")
                             .font(.callout)
@@ -278,8 +271,22 @@ struct TranscriptRootView: View {
                         .toggleStyle(.button)
                         .buttonStyle(.borderless)
                         .keyboardShortcut("l", modifiers: [])
-                        .help("L: この動画を最後まで再生したら途切れずに頭から繰り返す")
+                        .help("L: この動画を最後まで再生したら頭から繰り返す（シークするので一瞬途切れます）")
                         .accessibilityIdentifier("loop-video")
+                        if LoopClipFiles.holdsBGM(video.movieURL) {
+                            Button {
+                                session.player.pause()
+                                seamlessLoopMovie = SeamlessLoopMovie(url: video.movieURL)
+                            } label: {
+                                iconLabel("途切れなくループ再生", systemImage: "infinity")
+                            }
+                            .buttonStyle(.borderless)
+                            .help("書き出した切り抜きを実際のループと同じく継ぎ目なしで繰り返す")
+                            .accessibilityIdentifier("seamless-loop")
+                            .sheet(item: $seamlessLoopMovie) { movie in
+                                SeamlessLoopSheet(movie: movie.url)
+                            }
+                        }
                         CaptionControls(model: session.captions)
                         Spacer()
                     }
