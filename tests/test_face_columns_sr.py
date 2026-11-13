@@ -1,0 +1,332 @@
+"""The face-columns upscaler: tiles that equal a whole pass, ordered frames from two engines."""
+
+import hashlib
+import importlib
+import json
+import subprocess
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from replay import face_columns_sr as sr
+from replay.core import ReplayError
+
+
+def job_data(tmp_path: Path) -> dict[str, object]:
+    return {
+        "source": str(tmp_path / "source.mp4"), "start": 61.433, "frames": 3,
+        "sourceSize": [8, 4], "column": 3, "panel": [4, 6], "canvasWidth": 6,
+        "model": str(tmp_path / "model.pth"),
+        "windows": {"left": [0, 1, 2], "right": [5, 4, 3]},
+    }  # fmt: skip
+
+
+def written(tmp_path: Path, data: dict[str, object]) -> Path:
+    path = tmp_path / "job.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def job(tmp_path: Path) -> sr.Job:
+    return sr.load_job(written(tmp_path, job_data(tmp_path)))
+
+
+def test_a_job_names_its_source_windows_and_overlap(tmp_path: Path) -> None:
+    loaded = job(tmp_path)
+    assert (loaded.start, loaded.frames, loaded.width, loaded.height) == (61.433, 3, 8, 4)
+    assert (loaded.column, loaded.panel_width, loaded.panel_height) == (3, 4, 6)
+    assert loaded.overlap == 2
+    assert loaded.windows == {"left": [0, 1, 2], "right": [5, 4, 3]}
+
+
+def test_a_bad_job_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ReplayError, match="has exactly"):
+        sr.load_job(written(tmp_path, {"source": "x"}))
+    with pytest.raises(ReplayError, match="start is seconds"):
+        sr.load_job(written(tmp_path, {**job_data(tmp_path), "start": -1}))
+    with pytest.raises(ReplayError, match="frames is a whole number"):
+        sr.load_job(written(tmp_path, {**job_data(tmp_path), "frames": True}))
+    with pytest.raises(ReplayError, match="holds left and right"):
+        sr.load_job(written(tmp_path, {**job_data(tmp_path), "windows": {"left": []}}))
+    with pytest.raises(ReplayError, match="one window per frame"):
+        sr.load_job(written(tmp_path, {**job_data(tmp_path),
+                                       "windows": {"left": [0], "right": [0]}}))  # fmt: skip
+    with pytest.raises(ReplayError, match=r"sourceSize is \[width, height\]"):
+        sr.load_job(written(tmp_path, {**job_data(tmp_path), "sourceSize": [8]}))
+    with pytest.raises(ReplayError, match="runs past the source"):
+        sr.load_job(written(tmp_path, {**job_data(tmp_path), "column": 4}))
+    with pytest.raises(ReplayError, match="overlap inside the canvas"):
+        sr.load_job(written(tmp_path, {**job_data(tmp_path), "canvasWidth": 8}))
+
+
+def test_tiles_keep_equal_rows_with_the_networks_reach() -> None:
+    assert sr.tile_plan(1080, 1920) == [
+        sr.Tile(0, 306, 0, 270), sr.Tile(252, 306, 18, 270), sr.Tile(522, 306, 18, 270),
+        sr.Tile(774, 306, 36, 270),
+    ]  # fmt: skip
+    assert sr.tile_plan(200, 300) == [sr.Tile(0, 200, 0, 200)]
+    with pytest.raises(ReplayError, match="No row tiles split 997 and 1920 rows"):
+        sr.tile_plan(997, 1920)
+
+
+def test_each_tile_takes_its_band_of_the_row_resize() -> None:
+    tiles = sr.tile_plan(1080, 1920)
+    rows = sr.resize_matrix(torch, 4 * 1080, 1920)
+    found = sr.bands(rows, tiles, 1920)
+    assert [band.shape for band in found] == [(480, 1224)] * 4
+    assert np.array_equal(found[1], rows[480:960, 1008:2232])
+    with pytest.raises(ReplayError, match="Tile 0's resize reaches outside the tile"):
+        sr.bands(np.ones((4, 16), np.float32), [sr.Tile(0, 2, 0, 1), sr.Tile(1, 2, 0, 1)], 4)
+
+
+def test_the_resize_matrix_is_pytorchs_antialiased_bicubic() -> None:
+    picture = torch.rand(1, 1, 12, 9)
+    matrix = sr.resize_matrix(torch, 12, 5)
+    expected = torch.nn.functional.interpolate(picture, size=(5, 9), mode="bicubic",
+                                               antialias=True)[0, 0].numpy()  # fmt: skip
+    assert np.allclose(matrix @ picture[0, 0].numpy(), expected, atol=1e-5)
+
+
+def test_the_columns_join_with_the_right_one_fading_in(tmp_path: Path) -> None:
+    loaded = job(tmp_path)
+    frame = np.arange(4 * 8 * 3, dtype=np.uint8).reshape(4, 8, 3)
+    windows = sr.windows_of(frame, loaded, 1)
+    assert windows.shape == (2, 4, 3, 3)
+    assert np.array_equal(windows[1], frame[:, 4:7])
+    columns = np.stack([np.full((6, 4, 3), 0, np.uint8), np.full((6, 4, 3), 200, np.uint8)])
+    canvas = sr.joined(columns, loaded, sr.ramp(loaded))
+    assert canvas.shape == (6, 6, 3)
+    assert canvas[0, :, 0].tolist() == [0, 0, 50, 150, 200, 200]
+
+
+def test_frames_come_from_the_source_at_the_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loaded = job(tmp_path)
+    seen: list[list[str]] = []
+
+    class Decoder:
+        def __init__(self, command: list[str], stdout: int) -> None:
+            seen.append(command)
+            chunks = iter([bytes(96), bytes(96), b"x"])
+            self.stdout = SimpleNamespace(read=lambda size: next(chunks))
+
+        def __enter__(self) -> "Decoder":
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+    monkeypatch.setattr(subprocess, "Popen", Decoder)
+    frames = list(sr.decoded(loaded))
+    assert [frame.shape for frame in frames] == [(4, 8, 3), (4, 8, 3)]
+    assert seen[0][4:8] == ["-ss", "61.433", "-i", str(tmp_path / "source.mp4")]
+
+
+def test_frames_need_a_decoder_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class Decoder:
+        stdout = None
+
+        def __init__(self, command: list[str], stdout: int) -> None:
+            return None
+
+        def __enter__(self) -> "Decoder":
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+    monkeypatch.setattr(subprocess, "Popen", Decoder)
+    with pytest.raises(ReplayError, match="no output"):
+        list(sr.decoded(job(tmp_path)))
+
+
+def frames_of(count: int) -> Iterator[np.ndarray]:
+    return (np.full((4, 8, 3), index, np.uint8) for index in range(count))
+
+
+def engine(windows: np.ndarray) -> np.ndarray:
+    return np.full((2, 6, 4, 3), windows[0, 0, 0, 0] * 10, np.uint8)
+
+
+def dropped() -> list[bytes]:
+    return []
+
+
+def test_two_engines_write_every_canvas_in_order(tmp_path: Path) -> None:
+    loaded = job(tmp_path)
+    written_frames: list[bytes] = []
+    sr.upscale(loaded, frames_of(3), [engine, engine], written_frames.append)
+    assert [frame[0] for frame in written_frames] == [0, 10, 20]
+    assert len(written_frames[0]) == 6 * 6 * 3
+
+
+def test_an_engine_failure_stops_the_writer(tmp_path: Path) -> None:
+    def broken(windows: np.ndarray) -> np.ndarray:
+        raise RuntimeError("engine")
+
+    with pytest.raises(ReplayError, match="Upscaling failed"):
+        sr.upscale(job(tmp_path), frames_of(3), [broken], dropped().append)
+
+
+def test_a_short_or_broken_source_stops_the_writer(tmp_path: Path) -> None:
+    with pytest.raises(ReplayError, match="Upscaling failed"):
+        sr.upscale(job(tmp_path), frames_of(2), [engine], dropped().append)
+
+    def broken() -> Iterator[np.ndarray]:
+        yield np.zeros((4, 8, 3), np.uint8)
+        raise OSError("decoder")
+
+    with pytest.raises(ReplayError, match="Upscaling failed"):
+        sr.upscale(job(tmp_path), broken(), [engine], dropped().append)
+
+
+def tensors() -> dict[str, np.ndarray]:
+    """Small random SRVGGNetCompact weights: 3 -> 64 ... 64 -> 48 channels."""
+    generator = np.random.default_rng(1)
+    middle = range(2, sr.LAYERS - 1, 2)
+    convolutions = {
+        "body.0.weight": generator.normal(0, 0.05, (64, 3, 3, 3)),
+        f"body.{sr.LAYERS - 1}.weight": generator.normal(0, 0.05, (48, 64, 3, 3)),
+        **{f"body.{n}.weight": generator.normal(0, 0.05, (64, 64, 3, 3)) for n in middle},
+        "body.0.bias": np.zeros(64), f"body.{sr.LAYERS - 1}.bias": np.zeros(48),
+        **{f"body.{n}.bias": np.zeros(64) for n in middle},
+        **{f"body.{n}.weight": np.full(64, 0.2) for n in range(1, sr.LAYERS, 2)},
+    }  # fmt: skip
+    return {key: value.astype(np.float32) for key, value in convolutions.items()}
+
+
+def test_the_weights_are_the_pinned_compact_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loaded = job(tmp_path)
+    params = {key: torch.from_numpy(value) for key, value in tensors().items()}
+    torch.save({"params": params}, loaded.model)
+    with pytest.raises(ReplayError, match="does not match its pin"):
+        sr.weights(torch, loaded)
+    monkeypatch.setattr(sr, "MODEL_SHA256", hashlib.sha256(loaded.model.read_bytes()).hexdigest())
+    assert sr.weights(torch, loaded).keys() == sr.TENSORS
+    torch.save({"params": {"body.0.weight": params["body.0.weight"]}}, loaded.model)
+    monkeypatch.setattr(sr, "MODEL_SHA256", hashlib.sha256(loaded.model.read_bytes()).hexdigest())
+    with pytest.raises(ReplayError, match="not SRVGGNetCompact"):
+        sr.weights(torch, loaded)
+
+
+def test_the_gpu_engine_upscales_both_windows_to_the_column(tmp_path: Path) -> None:
+    run = sr.gpu_engine(torch, tensors(), job(tmp_path), device="cpu")
+    windows = np.full((2, 4, 3, 3), 128, np.uint8)
+    columns = run(windows)
+    assert columns.shape == (2, 6, 4, 3)
+    assert columns.dtype == np.uint8
+
+
+class Builder(ModuleType):
+    """Records the MIL program as op names."""
+
+    def __init__(self) -> None:
+        super().__init__("builder")
+        self.ops: list[str] = []
+
+    def program(self, input_specs: list[object], opset_version: object) -> Callable[..., object]:
+        return lambda body: body("x")
+
+    def __getattr__(self, name: str) -> Callable[..., str]:
+        def op(**arguments: object) -> str:
+            self.ops.append(name)
+            return name
+
+        return op
+
+
+def program_tensors() -> dict[str, np.ndarray]:
+    found = tensors()
+    found["rows"] = sr.resize_matrix(torch, 4 * 1080, 1920)
+    found["cols"] = sr.resize_matrix(torch, 4 * 326, 580)
+    return found
+
+
+def test_the_program_runs_tiles_through_the_network_and_resizes_each_band(tmp_path: Path) -> None:
+    builder = Builder()
+    big = sr.Job(source=tmp_path, start=0, frames=1, width=1920, height=1080, column=326,
+                 panel_width=580, panel_height=1920, canvas_width=1080, model=tmp_path,
+                 windows={"left": [0], "right": [0]})  # fmt: skip
+    assert sr.program(builder, "fp16", program_tensors(), big, "macOS15") == "add"
+    assert builder.ops.count("conv") == 18
+    assert builder.ops.count("prelu") == 17
+    assert builder.ops.count("matmul") == 5
+    assert builder.ops[:3] == ["TensorSpec", "transpose", "slice_by_index"]
+
+
+def test_the_ane_engine_builds_its_program_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    big = sr.Job(source=tmp_path, start=0, frames=1, width=1920, height=1080, column=326,
+                 panel_width=580, panel_height=1920, canvas_width=1080,
+                 model=tmp_path / "model.pth", windows={"left": [0], "right": [0]})  # fmt: skip
+    saved: list[str] = []
+
+    class Converted:
+        def save(self, path: str) -> None:
+            saved.append(path)
+            Path(path).mkdir()
+
+    class Loaded:
+        def __init__(self, path: str, compute_units: str) -> None:
+            assert compute_units == "CPU_AND_NE"
+
+        def predict(self, inputs: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+            return {"columns": np.full((2, 1920, 580, 3), 255.5, np.float16)}
+
+    coreml = SimpleNamespace(
+        target=SimpleNamespace(macOS15="macOS15"), precision=SimpleNamespace(FLOAT16="fp16"),
+        TensorType=lambda **_: "output", convert=lambda *_, **__: Converted(),
+        ComputeUnit=SimpleNamespace(CPU_AND_NE="CPU_AND_NE"),
+        models=SimpleNamespace(MLModel=Loaded),
+    )  # fmt: skip
+    modules = {
+        "coremltools": coreml,
+        "coremltools.converters.mil": SimpleNamespace(Builder=Builder()),
+        "coremltools.converters.mil.mil.types": SimpleNamespace(fp16="fp16"),
+    }
+    monkeypatch.setattr(importlib, "import_module", modules.__getitem__)
+    run = sr.ane_engine(big, program_tensors())
+    assert run(np.zeros((2, 1080, 326, 3), np.uint8)).max() == 255
+    sr.ane_engine(big, program_tensors())
+    assert len(saved) == 1
+    assert Path(saved[0]).name.startswith("partial-columns-v1-1080x326-to-1920x580-")
+
+
+def test_main_writes_the_canvases_from_the_chosen_engines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsysbinary: pytest.CaptureFixture[bytes]
+) -> None:
+    path = written(tmp_path, job_data(tmp_path))
+    asked: list[list[str]] = []
+
+    def engines(loaded: sr.Job, names: list[str]) -> list[Callable[[np.ndarray], np.ndarray]]:
+        asked.append(names)
+        return [engine]
+
+    monkeypatch.setattr(sr, "engines", engines)
+    monkeypatch.setattr(sr, "decoded", lambda loaded: frames_of(3))
+    assert sr.main([str(path), "--engines", "gpu"]) == 0
+    assert asked == [["gpu"]]
+    assert len(capsysbinary.readouterr().out) == 3 * 6 * 6 * 3
+    with pytest.raises(ReplayError, match="--engines takes ane, gpu"):
+        sr.main([str(path), "--engines", "cpu"])
+
+
+def test_the_engines_share_the_weights_and_resize(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loaded = job(tmp_path)
+    seen: list[object] = []
+    monkeypatch.setattr(importlib, "import_module", lambda name: torch)
+    monkeypatch.setattr(sr, "weights", lambda module, given: tensors())
+    monkeypatch.setattr(sr, "ane_engine", lambda given, found: seen.append(found["rows"].shape))
+    monkeypatch.setattr(sr, "gpu_engine", lambda module, found, given: seen.append("gpu"))
+    sr.engines(loaded, ["ane", "gpu"])
+    assert seen == [(6, 16), "gpu"]

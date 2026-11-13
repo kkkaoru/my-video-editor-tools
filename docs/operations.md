@@ -839,6 +839,29 @@ either viewer recomputes. `bun run clips:eval` (in `web-viewer/`) measures accur
 the shipping code, a rule check and a separately calibrated judge model; run it on held-out videos
 before bumping `ALGORITHM`. Details: [web-viewer/README.md](../web-viewer/README.md#切り抜き).
 
+### Full-screen two-character clips
+
+`replay.face_columns_clip` (user 2026-11-14): a short
+vertical clip that shows both characters filling the 9:16 screen, each in a full-height column.
+Every frame must show both characters and both faces; speaker-follow and top/bottom splits are
+not wanted. The config is `edits/<clip folder>/face-columns.json` (fields in the module
+docstring). `faces CONFIG NATIVE` finds Vision faces on every frame of the range. `render CONFIG`
+writes the clip into its own deliveries folder, together with a caption plan (live captions,
+centred at `captionTop`, no icons), an SRT, the speakers and default caption edits. Caption edits
+the Viewer has already saved are kept. The two 580 px columns overlap by 80 px, and the right one
+fades in across the overlap, as the delivery's panels do. Each window pans so that every face it
+saw stays in the clear part of its column. Vision misses some faces (a cap or a profile), so look
+at those frames yourself.
+
+The windows are upscaled by AI, not stretched (user, 2026-11-14): `replay.face_columns_sr`
+runs Real-ESRGAN realesr-animevideov3 on the Neural Engine (a Core ML program built from the
+pinned weights, row tiles with the network's 18-row reach, the resize inside) and on the GPU
+(PyTorch MPS) at once, each engine taking the next frame, and pipes the joined canvases into
+libx264 (crf 16, preset medium). It needs `edits/.venv-face-sr`:
+`UV_PROJECT_ENVIRONMENT="$PWD/edits/.venv-face-sr" uv sync --locked --no-dev --no-install-project
+--extra coreml-extraction --extra ctc-alignment`. `--engines ane` or `gpu` on the module runs one
+engine only, for timing.
+
 ## BGM library
 
 BGM is kept apart from TikTok/YouTube replays in `<library>/<video id>/`, where `<library>` is the
