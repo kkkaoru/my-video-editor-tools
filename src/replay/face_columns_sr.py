@@ -391,6 +391,8 @@ def ane_engine(job: Job, tensors: dict[str, npt.NDArray[np.float32]]) -> Engine:
         partial = package.with_name(f"partial-{name}")
         model.save(str(partial))
         partial.replace(package)
+    # shortcut: a program the ANE cannot compile runs on the CPU without an error (~4x slower);
+    # only the 1080-row source is measured, check MLComputePlan when another size comes.
     loaded = ct.models.MLModel(str(package), compute_units=ct.ComputeUnit.CPU_AND_NE)
 
     def run(windows: Pixels) -> Pixels:
