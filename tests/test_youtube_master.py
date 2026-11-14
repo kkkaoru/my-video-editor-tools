@@ -95,6 +95,20 @@ def test_the_master_keeps_the_delivery_audio_when_the_encode_trims_its_tail(
     assert proof["audioFrom"] == "delivery"
 
 
+def test_a_master_made_before_a_later_failure_is_returned_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(master, "checkout_root", lambda: tmp_path)
+    (tmp_path / master.DELETIONS).parent.mkdir(parents=True)
+    delivery, _ = excerpt(tmp_path)
+    published = master.master(delivery, ffmpeg=FFMPEG, ffprobe=FFPROBE)
+    assert not delivery.exists()
+    assert master.master(delivery, ffmpeg=FFMPEG, ffprobe=FFPROBE) == published
+    published.unlink()
+    with pytest.raises(ReplayError, match="or its YouTube encode is missing"):
+        master.master(delivery, ffmpeg=FFMPEG, ffprobe=FFPROBE)
+
+
 def test_an_encode_of_other_frames_or_pictures_is_refused(tmp_path: Path) -> None:
     delivery = movie(tmp_path / "a/delivery/S_JST_a-review.mp4")
     short = movie(youtube_encode.output_of(delivery), seconds=1.0)

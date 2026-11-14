@@ -198,6 +198,9 @@ def delete(paths: Sequence[Path], reason: str) -> None:
 def master(delivery: Path, *, ffmpeg: str, ffprobe: str) -> Path:
     """Make ``delivery``'s encode its master (see the module docstring); the master's path."""
     encode = youtube_encode.output_of(delivery)
+    earlier = None if delivery.is_file() else made(delivery)
+    if earlier is not None:
+        return earlier
     if not delivery.is_file() or not encode.is_file():
         raise ReplayError(f"{delivery.name} or its YouTube encode is missing")
     evidence = delivery.parents[1] / "metadata" / completion.INDEX_NAME
@@ -236,6 +239,18 @@ def master(delivery: Path, *, ffmpeg: str, ffprobe: str) -> Path:
             delete(sorted(summaries.iterdir()), reason)
             summaries.rmdir()
     return published
+
+
+def made(delivery: Path) -> Path | None:
+    """The master an earlier run made of ``delivery`` and recorded before deleting it, so a step
+    that failed after it (the viewer sync, 11/12 2026-11-14) runs again."""
+    for revisions in (delivery.parents[2], delivery.parents[1] / "revisions"):
+        for proof in sorted(revisions.glob(f"youtube-*/metadata/{RECORD}")):
+            done = json.loads(proof.read_text(encoding="utf-8"))
+            published = Path(str(record(done["master"])["path"]))
+            if record(done["delivery"])["path"] == str(delivery) and published.is_file():
+                return published
+    return None
 
 
 def republished(
