@@ -3,8 +3,13 @@
 import hashlib
 import importlib
 import json
+import multiprocessing
 import subprocess
+import threading
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from multiprocessing.connection import Connection
+from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -64,10 +69,7 @@ def test_a_bad_job_is_refused(tmp_path: Path) -> None:
 
 
 def test_tiles_keep_equal_rows_with_the_networks_reach() -> None:
-    assert sr.tile_plan(1080, 1920) == [
-        sr.Tile(0, 306, 0, 270), sr.Tile(252, 306, 18, 270), sr.Tile(522, 306, 18, 270),
-        sr.Tile(774, 306, 36, 270),
-    ]  # fmt: skip
+    assert sr.tile_plan(1080, 1920) == [sr.Tile(0, 576, 0, 540), sr.Tile(504, 576, 36, 540)]
     assert sr.tile_plan(200, 300) == [sr.Tile(0, 200, 0, 200)]
     with pytest.raises(ReplayError, match="No row tiles split 997 and 1920 rows"):
         sr.tile_plan(997, 1920)
@@ -77,8 +79,8 @@ def test_each_tile_takes_its_band_of_the_row_resize() -> None:
     tiles = sr.tile_plan(1080, 1920)
     rows = sr.resize_matrix(torch, 4 * 1080, 1920)
     found = sr.bands(rows, tiles, 1920)
-    assert [band.shape for band in found] == [(480, 1224)] * 4
-    assert np.array_equal(found[1], rows[480:960, 1008:2232])
+    assert [band.shape for band in found] == [(960, 2304), (960, 2304)]
+    assert np.array_equal(found[1], rows[960:1920, 2016:4320])
     with pytest.raises(ReplayError, match="Tile 0's resize reaches outside the tile"):
         sr.bands(np.ones((4, 16), np.float32), [sr.Tile(0, 2, 0, 1), sr.Tile(1, 2, 0, 1)], 4)
 
@@ -89,6 +91,11 @@ def test_the_resize_matrix_is_pytorchs_antialiased_bicubic() -> None:
     expected = torch.nn.functional.interpolate(picture, size=(5, 9), mode="bicubic",
                                                antialias=True)[0, 0].numpy()  # fmt: skip
     assert np.allclose(matrix @ picture[0, 0].numpy(), expected, atol=1e-5)
+
+
+def test_each_block_of_outputs_reads_only_the_inputs_its_weights_reach() -> None:
+    matrix = np.array([[0, 1, 1, 0, 0], [0, 0, 1, 0, 0], [0, 0, 0, 1, 1]], np.float32)
+    assert sr.spans(matrix, 2) == [(0, 2, 1, 3), (2, 3, 3, 5)]
 
 
 def test_the_columns_join_with_the_right_one_fading_in(tmp_path: Path) -> None:
@@ -216,12 +223,23 @@ def test_the_weights_are_the_pinned_compact_model(
         sr.weights(torch, loaded)
 
 
-def test_the_gpu_engine_upscales_both_windows_to_the_column(tmp_path: Path) -> None:
-    run = sr.gpu_engine(torch, tensors(), job(tmp_path), device="cpu")
-    windows = np.full((2, 4, 3, 3), 128, np.uint8)
-    columns = run(windows)
-    assert columns.shape == (2, 6, 4, 3)
-    assert columns.dtype == np.uint8
+def small_tensors() -> dict[str, np.ndarray]:
+    found = tensors()
+    found["rows"] = sr.resize_matrix(torch, 4 * 4, 6)
+    found["cols"] = sr.resize_matrix(torch, 4 * 3, 4)
+    return found
+
+
+def test_the_gpu_engine_upscales_both_windows_to_the_column(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    windows = np.random.default_rng(2).integers(0, 256, (2, 4, 3, 3), np.uint8)
+    whole = sr.gpu_engine(torch, small_tensors(), job(tmp_path), device="cpu")(windows)
+    assert whole.shape == (2, 6, 4, 3)
+    assert whole.dtype == np.uint8
+    monkeypatch.setattr(sr, "GPU_BLOCK", 2)
+    banded = sr.gpu_engine(torch, small_tensors(), job(tmp_path), device="cpu")(windows)
+    assert np.abs(banded.astype(int) - whole.astype(int)).max() <= 1
 
 
 class Builder(ModuleType):
@@ -257,7 +275,7 @@ def test_the_program_runs_tiles_through_the_network_and_resizes_each_band(tmp_pa
     assert sr.program(builder, "fp16", program_tensors(), big, "macOS15") == "add"
     assert builder.ops.count("conv") == 18
     assert builder.ops.count("prelu") == 17
-    assert builder.ops.count("matmul") == 5
+    assert builder.ops.count("matmul") == 3
     assert builder.ops[:3] == ["TensorSpec", "transpose", "slice_by_index"]
 
 
@@ -297,7 +315,7 @@ def test_the_ane_engine_builds_its_program_once(
     assert run(np.zeros((2, 1080, 326, 3), np.uint8)).max() == 255
     sr.ane_engine(big, program_tensors())
     assert len(saved) == 1
-    assert Path(saved[0]).name.startswith("partial-columns-v1-1080x326-to-1920x580-")
+    assert Path(saved[0]).name.startswith("partial-columns-v2-1080x326-to-1920x580-")
 
 
 def test_main_writes_the_canvases_from_the_chosen_engines(
@@ -306,9 +324,10 @@ def test_main_writes_the_canvases_from_the_chosen_engines(
     path = written(tmp_path, job_data(tmp_path))
     asked: list[list[str]] = []
 
-    def engines(loaded: sr.Job, names: list[str]) -> list[Callable[[np.ndarray], np.ndarray]]:
+    @contextmanager
+    def engines(loaded: sr.Job, names: list[str]) -> Iterator[list[sr.Engine]]:
         asked.append(names)
-        return [engine]
+        yield [engine]
 
     monkeypatch.setattr(sr, "engines", engines)
     monkeypatch.setattr(sr, "decoded", lambda loaded: frames_of(3))
@@ -319,14 +338,135 @@ def test_main_writes_the_canvases_from_the_chosen_engines(
         sr.main([str(path), "--engines", "cpu"])
 
 
-def test_the_engines_share_the_weights_and_resize(
+def test_the_tensors_hold_the_weights_and_both_resizes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sr, "weights", lambda module, given: tensors())
+    found = sr.tensors_of(torch, job(tmp_path))
+    assert (found["rows"].shape, found["cols"].shape) == ((6, 16), (4, 12))
+
+
+def test_the_engines_open_the_ane_process_and_the_gpu(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     loaded = job(tmp_path)
-    seen: list[object] = []
+    seen: list[str] = []
+
+    @contextmanager
+    def process(given: sr.Job) -> Iterator[sr.Engine]:
+        seen.append("opened")
+        yield engine
+        seen.append("closed")
+
     monkeypatch.setattr(importlib, "import_module", lambda name: torch)
-    monkeypatch.setattr(sr, "weights", lambda module, given: tensors())
-    monkeypatch.setattr(sr, "ane_engine", lambda given, found: seen.append(found["rows"].shape))
-    monkeypatch.setattr(sr, "gpu_engine", lambda module, found, given: seen.append("gpu"))
-    sr.engines(loaded, ["ane", "gpu"])
-    assert seen == [(6, 16), "gpu"]
+    monkeypatch.setattr(sr, "tensors_of", lambda module, given: {})
+    monkeypatch.setattr(sr, "ane_process", process)
+    monkeypatch.setattr(sr, "gpu_engine", lambda module, found, given: engine)
+    with sr.engines(loaded, ["ane", "gpu"]) as built:
+        assert built == [engine, engine]
+        assert seen == ["opened"]
+    assert seen == ["opened", "closed"]
+
+
+class Kept:
+    """The child's end of the pipe, which the parent's ``close`` must not close in a thread."""
+
+    def __init__(self, connection: Connection) -> None:
+        self.connection = connection
+
+    def send(self, value: object) -> None:
+        self.connection.send(value)
+
+    def recv(self) -> object:
+        return self.connection.recv()
+
+    def close(self) -> None:
+        return None
+
+
+class Worker:
+    """A spawned process stand-in: the target runs in a thread; the sentinel turns ready at exit."""
+
+    made: list["Worker"] = []
+
+    def __init__(self, target: Callable[..., None], daemon: bool, args: tuple[object, ...]) -> None:
+        self.target, self.args = target, args
+        self.alive, self.sentinel = multiprocessing.Pipe()
+        self.pid: int | None = None
+        self.thread = threading.Thread(target=self.run)
+        Worker.made.append(self)
+
+    def run(self) -> None:
+        try:
+            self.target(*self.args)
+        finally:
+            self.alive.close()
+
+    def start(self) -> None:
+        self.pid = 1
+        self.thread.start()
+
+    def join(self) -> None:
+        self.thread.join()
+
+
+def threaded(monkeypatch: pytest.MonkeyPatch) -> None:
+    def pipe() -> tuple[Connection, Kept]:
+        parent, child = multiprocessing.Pipe()
+        return parent, Kept(child)
+
+    context = SimpleNamespace(Pipe=pipe, Process=Worker)
+    monkeypatch.setattr(multiprocessing, "get_context", lambda method: context)
+    monkeypatch.setattr(sr, "quiet_stdout", lambda: None)
+    monkeypatch.setattr(importlib, "import_module", lambda name: torch)
+    monkeypatch.setattr(sr, "tensors_of", lambda module, given: {})
+
+
+def test_the_ane_process_upscales_through_shared_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    threaded(monkeypatch)
+    monkeypatch.setattr(sr, "ane_engine", lambda given, found: engine)
+    Worker.made.clear()
+    with sr.ane_process(job(tmp_path)) as run:
+        first = run(np.full((2, 4, 3, 3), 1, np.uint8))
+        second = run(np.full((2, 4, 3, 3), 2, np.uint8))
+    assert (first.shape, int(first.max()), int(second.max())) == ((2, 6, 4, 3), 10, 20)
+    small, names, _ = Worker.made[0].args
+    assert isinstance(small, sr.Job)
+    assert small.windows == {}
+    assert isinstance(names, list)
+    with pytest.raises(FileNotFoundError):
+        SharedMemory(name=names[0])
+
+
+def test_an_ane_process_failure_is_raised(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    threaded(monkeypatch)
+
+    def broken(windows: np.ndarray) -> np.ndarray:
+        raise RuntimeError("no engine")
+
+    monkeypatch.setattr(sr, "ane_engine", lambda given, found: broken)
+    with (
+        pytest.raises(ReplayError, match="The Neural Engine failed: RuntimeError: no engine"),
+        sr.ane_process(job(tmp_path)) as run,
+    ):
+        run(np.zeros((2, 4, 3, 3), np.uint8))
+
+
+def test_an_ane_process_that_ends_unanswered_is_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    threaded(monkeypatch)
+    monkeypatch.setattr(sr, "serve", lambda given, names, channel: None)
+    with pytest.raises(ReplayError, match="The Neural Engine process ended"):
+        sr.ane_process(job(tmp_path)).__enter__()
+
+
+def test_a_closed_channel_means_the_process_ended() -> None:
+    parent, child = multiprocessing.Pipe()
+    child.close()
+    alive, sentinel = multiprocessing.Pipe()
+    with pytest.raises(ReplayError, match="The Neural Engine process ended"):
+        sr.answer(parent, sentinel.fileno())
+    alive.close()

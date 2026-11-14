@@ -5,13 +5,19 @@ Real-ESRGAN realesr-animevideov3 (SRVGGNetCompact, x4, pinned in ``edits/models`
 source window; PyTorch's antialiased bicubic takes it down to the column. Two engines pull frames
 from one queue, each as fast as it can:
 
-- Core ML on the Neural Engine, one call per frame. Both windows go in as row tiles with
-  ``REACH`` rows of margin (what 18 stacked 3 x 3 convolutions see), so the stitched columns equal
-  a whole-window pass, and the resize runs inside as two matmuls on each tile's band, so the x4
-  picture never leaves the engine. The 0..255 scaling, the layout changes and the rounding are
-  folded into the program, leaving the CPU one cast per frame. The program is built here from the
-  weights (coremltools' MIL builder) and kept beside them, keyed by shape and weights.
-- PyTorch on the GPU (Metal Performance Shaders), the reference pass.
+- Core ML on the Neural Engine, one call per frame, in its own process: ``predict`` keeps the GIL
+  (other threads ran at a quarter speed), which starved the GPU engine and the writer, so frames
+  go there and back through shared memory (22.7 s -> 17.5 s for the 330-frame clip). Both
+  windows go in as row tiles with ``REACH`` rows of margin (what 18 stacked 3 x 3 convolutions
+  see), so the stitched columns equal a whole-window pass, and the resize runs inside as two
+  matmuls on each tile's band, so the x4 picture never leaves the engine. The 0..255 scaling,
+  the layout changes and the rounding are folded into the program, leaving the CPU one cast per
+  frame. The program is built here from the weights (coremltools' MIL builder) and kept beside
+  them, keyed by shape and weights.
+- PyTorch on the GPU (Metal Performance Shaders): the network in channels-last memory, then the
+  same resize as half precision band matmuls, each block of ``GPU_BLOCK`` outputs reading only
+  the inputs its weights reach (65 -> 58 ms a frame together; the columns stay within 1/255 of
+  the antialiased interpolation).
 
 The ANE's columns are within 2/255 of the GPU's (every 10th frame of the first clip; no step at
 the tile seams). The process decodes the source, crops each frame's windows, upscales, joins the
@@ -34,12 +40,18 @@ import argparse
 import hashlib
 import importlib
 import json
+import math
+import multiprocessing
+import os
 import queue
 import subprocess
 import sys
 import threading
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, replace
+from multiprocessing.connection import Connection, wait
+from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
 from types import ModuleType
 
@@ -57,12 +69,15 @@ MODEL_SHA256 = "b8a8376811077954d82ca3fcf476f1ac3da3e8a68a4f4d71363008000a18b75d
 SCALE = 4
 LAYERS = 35  # body.0 .. body.34: 18 convolutions with a PReLU after all but the last
 REACH = 18  # source rows each output row depends on
-MAX_TILE = 306  # the tallest tile measured to compile for the ANE with two windows (1080 fails)
+# the tallest tile measured on the ANE with two windows: 576 rows (2 tiles) runs 6% faster than 306
+# (4 tiles, 13% of the rows twice) with the same columns; 1080 falls back to the CPU
+MAX_TILE = 576
 BAND_LEAK = 1e-4  # resize weight a tile may lose outside its rows
 WINDOWS = 2
 SIDES = ("left", "right")
 IN_FLIGHT = 12  # decoded frames not yet written
-BUILD = 1  # the Core ML program's layout; part of its file name
+GPU_BLOCK = 120  # outputs per band matmul on the GPU (120 and 240 measured alike, 960 slower)
+BUILD = 2  # the Core ML program's layout; part of its file name
 CHUNK_BYTES = 1 << 20
 ENGINES = ("ane", "gpu")
 TENSORS = frozenset(
@@ -180,6 +195,25 @@ def bands(rows: Matrix, tiles: Sequence[Tile], out_height: int) -> list[Matrix]:
         if float(np.abs(wanted).sum() - np.abs(band).sum()) > BAND_LEAK:
             raise ReplayError(f"Tile {k}'s resize reaches outside the tile")
         found.append(np.ascontiguousarray(band, np.float32))
+    return found
+
+
+def windows_shape(job: Job) -> tuple[int, int, int, int]:
+    return WINDOWS, job.height, job.column, 3
+
+
+def columns_shape(job: Job) -> tuple[int, int, int, int]:
+    return WINDOWS, job.panel_height, job.panel_width, 3
+
+
+def spans(matrix: Matrix, block: int) -> list[tuple[int, int, int, int]]:
+    """``(first, end, first input, end input)`` for each block of ``block`` output rows of a resize
+    matrix: the inputs its weights reach."""
+    found = []
+    for first in range(0, matrix.shape[0], block):
+        end = min(first + block, matrix.shape[0])
+        used = np.flatnonzero(np.abs(matrix[first:end]).sum(axis=0))
+        found.append((first, end, int(used[0]), int(used[-1]) + 1))
     return found
 
 
@@ -301,12 +335,25 @@ def gpu_engine(torch: ModuleType, tensors: dict[str, npt.NDArray[np.float32]], j
                device: str = "mps") -> Engine:  # fmt: skip
     """The x4 network and the resize in PyTorch (half precision)."""
     where = torch.device(device)
-    params = {key: torch.from_numpy(tensors[key]).to(where).half() for key in TENSORS}
+    last = torch.channels_last
+
+    def tensor(values: Matrix) -> object:
+        found = torch.from_numpy(np.ascontiguousarray(values)).to(where).half()
+        # convolution weights in the same channels-last memory as the pictures
+        return found.contiguous(memory_format=last) if values.ndim == 4 else found
+
+    params = {key: tensor(tensors[key]) for key in TENSORS}
+    rows, cols = tensors["rows"], tensors["cols"]
+    row_bands = [(tensor(rows[first:end, start:stop]), start, stop)
+                 for first, end, start, stop in spans(rows, GPU_BLOCK)]  # fmt: skip
+    col_bands = [(tensor(cols[first:end, start:stop].T), start, stop)
+                 for first, end, start, stop in spans(cols, GPU_BLOCK)]  # fmt: skip
     functional = torch.nn.functional
 
     def run(windows: Pixels) -> Pixels:
         with torch.inference_mode():
-            x = torch.from_numpy(windows).to(where).permute(0, 3, 1, 2).half() / 255
+            x = torch.from_numpy(windows).to(where).permute(0, 3, 1, 2).half()
+            x = x.contiguous(memory_format=last) / 255
             out = x
             for layer in range(0, LAYERS, 2):
                 out = functional.conv2d(out, params[f"body.{layer}.weight"],
@@ -314,9 +361,11 @@ def gpu_engine(torch: ModuleType, tensors: dict[str, npt.NDArray[np.float32]], j
                 if layer < LAYERS - 1:
                     out = functional.prelu(out, params[f"body.{layer + 1}.weight"])
             base = functional.interpolate(x, scale_factor=SCALE, mode="nearest")
-            big = (functional.pixel_shuffle(out, SCALE) + base).clamp(0, 1).float()
-            small = functional.interpolate(big, size=(job.panel_height, job.panel_width),
-                                           mode="bicubic", antialias=True)  # fmt: skip
+            big = (functional.pixel_shuffle(out, SCALE) + base).clamp(0, 1)
+            narrow = torch.cat([big[..., start:stop] @ band for band, start, stop in col_bands], 3)
+            small = torch.cat(
+                [band @ narrow[:, :, start:stop] for band, start, stop in row_bands], 2
+            )
             pixels = (small.clamp(0, 1) * 255 + 0.5).byte().permute(0, 2, 3, 1)
             return np.asarray(pixels.cpu().numpy(), np.uint8)
 
@@ -402,14 +451,95 @@ def ane_engine(job: Job, tensors: dict[str, npt.NDArray[np.float32]]) -> Engine:
     return run
 
 
-def engines(job: Job, names: Sequence[str]) -> list[Engine]:
-    torch = importlib.import_module("torch")
+def view(memory: SharedMemory, shape: tuple[int, ...]) -> Pixels:
+    """Pixels in shared memory; keep no reference, or the memory cannot close."""
+    return np.ndarray(shape, np.uint8, memory.buf)
+
+
+def quiet_stdout() -> None:
+    os.dup2(2, 1)  # the parent's stdout is the canvas pipe: nothing else may reach it
+
+
+def serve(job: Job, names: Sequence[str], channel: Connection) -> None:
+    """The Neural Engine's loop in its own process: windows in shared memory ``names[0]``, columns
+    back in ``names[1]``, one message each way per frame. The process's exit unmaps the memory."""
+    quiet_stdout()
+    inputs, outputs = (SharedMemory(name=name) for name in names)
+    try:
+        engine = ane_engine(job, tensors_of(importlib.import_module("torch"), job))
+        channel.send(True)
+        while True:
+            channel.recv()  # EOFError once the parent closes its end
+            view(outputs, columns_shape(job))[:] = engine(view(inputs, windows_shape(job)))
+            channel.send(True)
+    except EOFError:
+        return
+    except Exception as error:  # sent to the parent, which raises it
+        channel.send(f"{type(error).__name__}: {error}")
+
+
+def answer(channel: Connection, sentinel: int) -> None:
+    """The process's reply; its exit (even before it could close the channel) raises."""
+    if channel not in wait([channel, sentinel]):
+        raise ReplayError("The Neural Engine process ended")
+    try:
+        reply = channel.recv()
+    except EOFError as error:
+        raise ReplayError("The Neural Engine process ended") from error
+    if reply is not True:
+        raise ReplayError(f"The Neural Engine failed: {reply}")
+
+
+@contextmanager
+def ane_process(job: Job) -> Iterator[Engine]:
+    """``ane_engine`` run by ``serve`` in a spawned process."""
+    context = multiprocessing.get_context("spawn")
+    shapes = windows_shape(job), columns_shape(job)
+    memories = [SharedMemory(create=True, size=math.prod(shape)) for shape in shapes]
+    parent, child = context.Pipe()
+    # small arguments: spawn writes them while holding the pipe's read end, so a child that dies
+    # before reading 64 KiB would block the parent; the child loads the weights itself
+    small = replace(job, windows={})
+    worker = context.Process(target=serve, daemon=True,
+                             args=(small, [memory.name for memory in memories], child))  # fmt: skip
+    try:
+        worker.start()
+        child.close()
+        answer(parent, worker.sentinel)
+
+        def run(windows: Pixels) -> Pixels:
+            view(memories[0], shapes[0])[:] = windows
+            parent.send(True)
+            answer(parent, worker.sentinel)
+            return view(memories[1], shapes[1]).copy()
+
+        yield run
+    finally:
+        parent.close()
+        if worker.pid is not None:
+            worker.join()
+        for memory in memories:
+            memory.close()
+            memory.unlink()
+
+
+def tensors_of(torch: ModuleType, job: Job) -> dict[str, npt.NDArray[np.float32]]:
+    """The weights and both resize matrices."""
     tensors = weights(torch, job)
     tensors["rows"] = resize_matrix(torch, SCALE * job.height, job.panel_height)
     tensors["cols"] = resize_matrix(torch, SCALE * job.column, job.panel_width)
-    made = {"ane": lambda: ane_engine(job, tensors),
-            "gpu": lambda: gpu_engine(torch, tensors, job)}  # fmt: skip
-    return [made[name]() for name in names]
+    return tensors
+
+
+@contextmanager
+def engines(job: Job, names: Sequence[str]) -> Iterator[list[Engine]]:
+    torch = importlib.import_module("torch")
+    with ExitStack() as stack:
+        made: dict[str, Callable[[], Engine]] = {
+            "ane": lambda: stack.enter_context(ane_process(job)),
+            "gpu": lambda: gpu_engine(torch, tensors_of(torch, job), job),
+        }
+        yield [made[name]() for name in names]
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -421,7 +551,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not names or not set(names) <= set(ENGINES):
         raise ReplayError(f"--engines takes {', '.join(ENGINES)}")
     job = load_job(arguments.job)
-    upscale(job, decoded(job), engines(job, names), sys.stdout.buffer.write)
+    with engines(job, names) as built:
+        upscale(job, decoded(job), built, sys.stdout.buffer.write)
     sys.stdout.buffer.flush()
     return 0
 
