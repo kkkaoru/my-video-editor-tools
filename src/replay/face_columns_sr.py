@@ -14,10 +14,11 @@ from one queue, each as fast as it can:
   the layout changes and the rounding are folded into the program, leaving the CPU one cast per
   frame. The program is built here from the weights (coremltools' MIL builder) and kept beside
   them, keyed by shape and weights.
-- PyTorch on the GPU (Metal Performance Shaders): the network in channels-last memory, then the
-  same resize as half precision band matmuls, each block of ``GPU_BLOCK`` outputs reading only
-  the inputs its weights reach (65 -> 58 ms a frame together; the columns stay within 1/255 of
-  the antialiased interpolation).
+- PyTorch on the GPU (Metal Performance Shaders): the network in channels-last memory, then two
+  Metal kernels (``TAIL_SHADER``): the pixel shuffle, the residual, the clamp and the column
+  resize in one pass that never writes the x4 picture, then the row resize straight to bytes.
+  Each output reads only the taps its resize weights reach (65 -> 53 ms a frame with
+  channels-last; the columns stay within 1/255 of the antialiased interpolation).
 
 The ANE's columns are within 2/255 of the GPU's (every 10th frame of the first clip; no step at
 the tile seams). The process decodes the source, crops each frame's windows, upscales, joins the
@@ -76,7 +77,6 @@ BAND_LEAK = 1e-4  # resize weight a tile may lose outside its rows
 WINDOWS = 2
 SIDES = ("left", "right")
 IN_FLIGHT = 12  # decoded frames not yet written
-GPU_BLOCK = 120  # outputs per band matmul on the GPU (120 and 240 measured alike, 960 slower)
 BUILD = 2  # the Core ML program's layout; part of its file name
 CHUNK_BYTES = 1 << 20
 ENGINES = ("ane", "gpu")
@@ -89,6 +89,46 @@ LAYER_SCALE = {0: 1 / 255, LAYERS - 1: 255.0}
 JOB_KEYS = frozenset({
     "source", "start", "frames", "sourceSize", "column", "panel", "canvasWidth", "model", "windows",
 })  # fmt: skip
+# The GPU's tail. columns: (N, H, W, 48) half network output (channels-last; channel c*16+a*4+b is
+# x4 pixel (4i+a, 4j+b) of colour c) plus the (N, H, W, 3) byte windows -> (N, 3, 4H, PW) half, each
+# output column summing its taps of the clamped x4 row; rows: -> (N, PH, PW, 3) bytes, rounded as
+# PyTorch's half ``(v * 255 + 0.5).byte()``. dims: H, W, PW, column taps, PH, row taps.
+TAIL_SHADER = """
+#include <metal_stdlib>
+using namespace metal;
+kernel void columns(device const half* out [[buffer(0)]], device const uchar* x8 [[buffer(1)]],
+                    device const float* weights [[buffer(2)]],
+                    device const int* firsts [[buffer(3)]], device half* narrow [[buffer(4)]],
+                    constant int* dims [[buffer(5)]], uint3 at [[thread_position_in_grid]]) {
+    int H = dims[0], W = dims[1], PW = dims[2], L = dims[3];
+    int k = at.x, r = at.y, nc = at.z;
+    if (k >= PW || r >= 4 * H) return;
+    int c = nc % 3, i = r >> 2, a = r & 3;
+    long row = (long(nc / 3) * H + i) * W;
+    float sum = 0.0f;
+    for (int t = 0; t < L; t++) {
+        int m = firsts[k] + t, j = m >> 2, b = m & 3;
+        half base = half(float(x8[(row + j) * 3 + c]) / 255.0f);
+        half v = out[(row + j) * 48 + c * 16 + a * 4 + b] + base;
+        sum += weights[k * L + t] * float(clamp(v, half(0), half(1)));
+    }
+    narrow[(long(nc) * 4 * H + r) * PW + k] = half(sum);
+}
+kernel void rows(device const half* narrow [[buffer(0)]], device const float* weights [[buffer(1)]],
+                 device const int* firsts [[buffer(2)]], device uchar* pixels [[buffer(3)]],
+                 constant int* dims [[buffer(4)]], uint3 at [[thread_position_in_grid]]) {
+    int H = dims[0], PW = dims[2], PH = dims[4], L = dims[5];
+    int k = at.x, p = at.y, nc = at.z;
+    if (k >= PW || p >= PH) return;
+    float sum = 0.0f;
+    for (int t = 0; t < L; t++)
+        sum += weights[p * L + t] * float(narrow[(long(nc) * 4 * H + firsts[p] + t) * PW + k]);
+    half v = clamp(half(sum), half(0), half(1));
+    long at_pixel = ((long(nc / 3) * PH + p) * PW + k) * 3 + nc % 3;
+    pixels[at_pixel] = uchar(float(v * half(255) + half(0.5)));
+}
+"""
+GROUP = (64, 4, 1)  # threads per group: 64 output columns by 4 rows
 
 
 @dataclass(frozen=True)
@@ -206,15 +246,14 @@ def columns_shape(job: Job) -> tuple[int, int, int, int]:
     return WINDOWS, job.panel_height, job.panel_width, 3
 
 
-def spans(matrix: Matrix, block: int) -> list[tuple[int, int, int, int]]:
-    """``(first, end, first input, end input)`` for each block of ``block`` output rows of a resize
-    matrix: the inputs its weights reach."""
-    found = []
-    for first in range(0, matrix.shape[0], block):
-        end = min(first + block, matrix.shape[0])
-        used = np.flatnonzero(np.abs(matrix[first:end]).sum(axis=0))
-        found.append((first, end, int(used[0]), int(used[-1]) + 1))
-    return found
+def taps(matrix: Matrix) -> tuple[Matrix, npt.NDArray[np.int32]]:
+    """Each output row of a resize matrix as the same number of consecutive weights from its first
+    input: ``(weights[out, taps], firsts[out])``, every nonzero weight kept."""
+    used = [np.flatnonzero(row) for row in matrix]
+    count = max(int(found[-1] - found[0]) + 1 for found in used)
+    firsts = np.array([min(int(found[0]), matrix.shape[1] - count) for found in used], np.int32)
+    weights = np.stack([matrix[k, first : first + count] for k, first in enumerate(firsts)])
+    return np.ascontiguousarray(weights, np.float32), firsts
 
 
 def windows_of(frame: Pixels, job: Job, index: int) -> Pixels:
@@ -333,40 +372,48 @@ def resize_matrix(torch: ModuleType, size: int, out: int) -> Matrix:
 
 def gpu_engine(torch: ModuleType, tensors: dict[str, npt.NDArray[np.float32]], job: Job,
                device: str = "mps") -> Engine:  # fmt: skip
-    """The x4 network and the resize in PyTorch (half precision)."""
+    """The x4 network in PyTorch (half precision), the tail in ``TAIL_SHADER``."""
     where = torch.device(device)
     last = torch.channels_last
+    kernels = torch.mps.compile_shader(TAIL_SHADER)
 
     def tensor(values: Matrix) -> object:
         found = torch.from_numpy(np.ascontiguousarray(values)).to(where).half()
         # convolution weights in the same channels-last memory as the pictures
         return found.contiguous(memory_format=last) if values.ndim == 4 else found
 
+    def placed(values: npt.NDArray[np.float32] | npt.NDArray[np.int32]) -> object:
+        return torch.from_numpy(values).to(where)
+
     params = {key: tensor(tensors[key]) for key in TENSORS}
-    rows, cols = tensors["rows"], tensors["cols"]
-    row_bands = [(tensor(rows[first:end, start:stop]), start, stop)
-                 for first, end, start, stop in spans(rows, GPU_BLOCK)]  # fmt: skip
-    col_bands = [(tensor(cols[first:end, start:stop].T), start, stop)
-                 for first, end, start, stop in spans(cols, GPU_BLOCK)]  # fmt: skip
+    col_taps, row_taps = taps(tensors["cols"]), taps(tensors["rows"])
+    sizes = [job.height, job.column, job.panel_width, col_taps[0].shape[1], job.panel_height,
+             row_taps[0].shape[1]]  # fmt: skip
+    dims = placed(np.array(sizes, np.int32))
+    col_weights, col_firsts = placed(col_taps[0]), placed(col_taps[1])
+    row_weights, row_firsts = placed(row_taps[0]), placed(row_taps[1])
+    col_grid = (job.panel_width, SCALE * job.height, WINDOWS * 3)
+    row_grid = (job.panel_width, job.panel_height, WINDOWS * 3)
     functional = torch.nn.functional
 
     def run(windows: Pixels) -> Pixels:
         with torch.inference_mode():
-            x = torch.from_numpy(windows).to(where).permute(0, 3, 1, 2).half()
-            x = x.contiguous(memory_format=last) / 255
+            bytes_in = torch.from_numpy(np.ascontiguousarray(windows)).to(where)
+            x = bytes_in.permute(0, 3, 1, 2).half().contiguous(memory_format=last) / 255
             out = x
             for layer in range(0, LAYERS, 2):
                 out = functional.conv2d(out, params[f"body.{layer}.weight"],
                                         params[f"body.{layer}.bias"], padding=1)  # fmt: skip
                 if layer < LAYERS - 1:
                     out = functional.prelu(out, params[f"body.{layer + 1}.weight"])
-            base = functional.interpolate(x, scale_factor=SCALE, mode="nearest")
-            big = (functional.pixel_shuffle(out, SCALE) + base).clamp(0, 1)
-            narrow = torch.cat([big[..., start:stop] @ band for band, start, stop in col_bands], 3)
-            small = torch.cat(
-                [band @ narrow[:, :, start:stop] for band, start, stop in row_bands], 2
-            )
-            pixels = (small.clamp(0, 1) * 255 + 0.5).byte().permute(0, 2, 3, 1)
+            out = out.contiguous(memory_format=last)
+            narrow = torch.empty((WINDOWS, 3, SCALE * job.height, job.panel_width),
+                                 dtype=torch.float16, device=where)  # fmt: skip
+            kernels.columns(out, bytes_in, col_weights, col_firsts, narrow, dims,
+                            threads=col_grid, group_size=GROUP)  # fmt: skip
+            pixels = torch.empty(columns_shape(job), dtype=torch.uint8, device=where)
+            kernels.rows(narrow, row_weights, row_firsts, pixels, dims, threads=row_grid,
+                         group_size=GROUP)  # fmt: skip
             return np.asarray(pixels.cpu().numpy(), np.uint8)
 
     return run

@@ -856,8 +856,8 @@ at those frames yourself.
 The windows are upscaled by AI, not stretched (user, 2026-11-14): `replay.face_columns_sr`
 runs Real-ESRGAN realesr-animevideov3 on the Neural Engine (a Core ML program built from the
 pinned weights, row tiles with the network's 18-row reach, the resize inside, in its own process
-because Core ML's predict keeps the GIL) and on the GPU (PyTorch MPS, channels-last, the resize as
-band matmuls) at once, each engine taking the next frame, and pipes the joined canvases into
+because Core ML's predict keeps the GIL) and on the GPU (PyTorch MPS, channels-last, then two
+Metal kernels for the pixel shuffle, residual and resize) at once, each engine taking the next frame, and pipes the joined canvases into
 libx264 (crf 16, preset medium). It needs `edits/.venv-face-sr`:
 `UV_PROJECT_ENVIRONMENT="$PWD/edits/.venv-face-sr" uv sync --locked --no-dev --no-install-project
 --extra coreml-extraction --extra ctc-alignment`. `--engines ane` or `gpu` on the module runs one

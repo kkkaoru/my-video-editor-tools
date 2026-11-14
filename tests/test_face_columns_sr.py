@@ -93,9 +93,11 @@ def test_the_resize_matrix_is_pytorchs_antialiased_bicubic() -> None:
     assert np.allclose(matrix @ picture[0, 0].numpy(), expected, atol=1e-5)
 
 
-def test_each_block_of_outputs_reads_only_the_inputs_its_weights_reach() -> None:
-    matrix = np.array([[0, 1, 1, 0, 0], [0, 0, 1, 0, 0], [0, 0, 0, 1, 1]], np.float32)
-    assert sr.spans(matrix, 2) == [(0, 2, 1, 3), (2, 3, 3, 5)]
+def test_each_output_keeps_the_same_count_of_consecutive_taps() -> None:
+    matrix = np.array([[0, 1, 2, 0, 0], [0, 0, 3, 0, 0], [0, 0, 0, 4, 5]], np.float32)
+    weights, firsts = sr.taps(matrix)
+    assert firsts.tolist() == [1, 2, 3]
+    assert weights.tolist() == [[1, 2], [3, 0], [4, 5]]
 
 
 def test_the_columns_join_with_the_right_one_fading_in(tmp_path: Path) -> None:
@@ -223,23 +225,30 @@ def test_the_weights_are_the_pinned_compact_model(
         sr.weights(torch, loaded)
 
 
-def small_tensors() -> dict[str, np.ndarray]:
-    found = tensors()
+def silent_tensors(last_bias: np.ndarray) -> dict[str, np.ndarray]:
+    """Zero convolutions: the network gives only the last bias, one value per x4 subpixel."""
+    found = {key: np.zeros_like(value) for key, value in tensors().items()}
+    found[f"body.{sr.LAYERS - 1}.bias"] = last_bias.astype(np.float32)
     found["rows"] = sr.resize_matrix(torch, 4 * 4, 6)
     found["cols"] = sr.resize_matrix(torch, 4 * 3, 4)
     return found
 
 
-def test_the_gpu_engine_upscales_both_windows_to_the_column(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_the_gpu_engine_shuffles_adds_the_source_and_resizes(tmp_path: Path) -> None:
     windows = np.random.default_rng(2).integers(0, 256, (2, 4, 3, 3), np.uint8)
-    whole = sr.gpu_engine(torch, small_tensors(), job(tmp_path), device="cpu")(windows)
-    assert whole.shape == (2, 6, 4, 3)
-    assert whole.dtype == np.uint8
-    monkeypatch.setattr(sr, "GPU_BLOCK", 2)
-    banded = sr.gpu_engine(torch, small_tensors(), job(tmp_path), device="cpu")(windows)
-    assert np.abs(banded.astype(int) - whole.astype(int)).max() <= 1
+    bias = np.random.default_rng(3).normal(0, 0.2, 48)
+    columns = sr.gpu_engine(torch, silent_tensors(bias), job(tmp_path))(windows)
+    source = torch.from_numpy(windows).permute(0, 3, 1, 2).float() / 255
+    network = torch.from_numpy(bias.astype(np.float32)).view(1, 48, 1, 1).expand(2, 48, 4, 3)
+    big = torch.nn.functional.pixel_shuffle(network, 4)
+    big = (big + torch.nn.functional.interpolate(source, scale_factor=4, mode="nearest")).clamp(
+        0, 1
+    )
+    small = torch.nn.functional.interpolate(big, size=(6, 4), mode="bicubic", antialias=True)
+    expected = (small.clamp(0, 1) * 255 + 0.5).byte().permute(0, 2, 3, 1).numpy()
+    assert columns.shape == (2, 6, 4, 3)
+    assert columns.dtype == np.uint8
+    assert np.abs(columns.astype(int) - expected.astype(int)).max() <= 1
 
 
 class Builder(ModuleType):
