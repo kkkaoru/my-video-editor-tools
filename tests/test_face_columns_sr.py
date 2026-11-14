@@ -23,7 +23,7 @@ from replay.core import ReplayError
 
 def job_data(tmp_path: Path) -> dict[str, object]:
     return {
-        "source": str(tmp_path / "source.mp4"), "start": 61.433, "frames": 3,
+        "source": str(tmp_path / "source.mp4"), "segments": [[61.433, 2], [70, 1]],
         "sourceSize": [8, 4], "column": 3, "panel": [4, 6], "canvasWidth": 6,
         "model": str(tmp_path / "model.pth"),
         "windows": {"left": [0, 1, 2], "right": [5, 4, 3]},
@@ -42,7 +42,8 @@ def job(tmp_path: Path) -> sr.Job:
 
 def test_a_job_names_its_source_windows_and_overlap(tmp_path: Path) -> None:
     loaded = job(tmp_path)
-    assert (loaded.start, loaded.frames, loaded.width, loaded.height) == (61.433, 3, 8, 4)
+    assert loaded.segments == ((61.433, 2), (70.0, 1))
+    assert (loaded.frames, loaded.width, loaded.height) == (3, 8, 4)
     assert (loaded.column, loaded.panel_width, loaded.panel_height) == (3, 4, 6)
     assert loaded.overlap == 2
     assert loaded.windows == {"left": [0, 1, 2], "right": [5, 4, 3]}
@@ -51,10 +52,16 @@ def test_a_job_names_its_source_windows_and_overlap(tmp_path: Path) -> None:
 def test_a_bad_job_is_refused(tmp_path: Path) -> None:
     with pytest.raises(ReplayError, match="has exactly"):
         sr.load_job(written(tmp_path, {"source": "x"}))
-    with pytest.raises(ReplayError, match="start is seconds"):
-        sr.load_job(written(tmp_path, {**job_data(tmp_path), "start": -1}))
+    with pytest.raises(ReplayError, match="segments is a list"):
+        sr.load_job(written(tmp_path, {**job_data(tmp_path), "segments": []}))
+    with pytest.raises(ReplayError, match=r"A segment is \[seconds, frames\]"):
+        sr.load_job(written(tmp_path, {**job_data(tmp_path), "segments": [[1]]}))
+    with pytest.raises(ReplayError, match="starts at seconds"):
+        sr.load_job(written(tmp_path, {**job_data(tmp_path), "segments": [[-1, 3]]}))
     with pytest.raises(ReplayError, match="frames is a whole number"):
-        sr.load_job(written(tmp_path, {**job_data(tmp_path), "frames": True}))
+        sr.load_job(written(tmp_path, {**job_data(tmp_path), "segments": [[1, True]]}))
+    with pytest.raises(ReplayError, match="A segment has frames"):
+        sr.load_job(written(tmp_path, {**job_data(tmp_path), "segments": [[1, 0], [2, 3]]}))
     with pytest.raises(ReplayError, match="holds left and right"):
         sr.load_job(written(tmp_path, {**job_data(tmp_path), "windows": {"left": []}}))
     with pytest.raises(ReplayError, match="one window per frame"):
@@ -121,7 +128,7 @@ def test_frames_come_from_the_source_at_the_start(
     class Decoder:
         def __init__(self, command: list[str], stdout: int) -> None:
             seen.append(command)
-            chunks = iter([bytes(96), bytes(96), b"x"])
+            chunks = iter([bytes(96), bytes(96), b"x"] if len(seen) == 1 else [bytes(96), b""])
             self.stdout = SimpleNamespace(read=lambda size: next(chunks))
 
         def __enter__(self) -> "Decoder":
@@ -132,8 +139,9 @@ def test_frames_come_from_the_source_at_the_start(
 
     monkeypatch.setattr(subprocess, "Popen", Decoder)
     frames = list(sr.decoded(loaded))
-    assert [frame.shape for frame in frames] == [(4, 8, 3), (4, 8, 3)]
-    assert seen[0][4:8] == ["-ss", "61.433", "-i", str(tmp_path / "source.mp4")]
+    assert [frame.shape for frame in frames] == [(4, 8, 3), (4, 8, 3), (4, 8, 3)]
+    assert seen[0][4:10] == ["-ss", "61.4330", "-i", str(tmp_path / "source.mp4"), "-frames:v", "2"]
+    assert seen[1][4:10] == ["-ss", "70.0000", "-i", str(tmp_path / "source.mp4"), "-frames:v", "1"]
 
 
 def test_frames_need_a_decoder_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -278,7 +286,7 @@ def program_tensors() -> dict[str, np.ndarray]:
 
 def test_the_program_runs_tiles_through_the_network_and_resizes_each_band(tmp_path: Path) -> None:
     builder = Builder()
-    big = sr.Job(source=tmp_path, start=0, frames=1, width=1920, height=1080, column=326,
+    big = sr.Job(source=tmp_path, segments=((0, 1),), width=1920, height=1080, column=326,
                  panel_width=580, panel_height=1920, canvas_width=1080, model=tmp_path,
                  windows={"left": [0], "right": [0]})  # fmt: skip
     assert sr.program(builder, "fp16", program_tensors(), big, "macOS15") == "add"
@@ -291,7 +299,7 @@ def test_the_program_runs_tiles_through_the_network_and_resizes_each_band(tmp_pa
 def test_the_ane_engine_builds_its_program_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    big = sr.Job(source=tmp_path, start=0, frames=1, width=1920, height=1080, column=326,
+    big = sr.Job(source=tmp_path, segments=((0, 1),), width=1920, height=1080, column=326,
                  panel_width=580, panel_height=1920, canvas_width=1080,
                  model=tmp_path / "model.pth", windows={"left": [0], "right": [0]})  # fmt: skip
     saved: list[str] = []

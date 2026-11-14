@@ -29,7 +29,7 @@ It runs in ``edits/.venv-face-sr`` (``--extra coreml-extraction --extra ctc-alig
 coremltools, torch), started by ``replay.face_columns_clip render`` with a job written beside the
 config::
 
-    {"source": SOURCE.mp4, "start": SECONDS, "frames": N, "sourceSize": [W, H], "column": C,
+    {"source": SOURCE.mp4, "segments": [[SECONDS, FRAMES], ...], "sourceSize": [W, H], "column": C,
      "panel": [PW, PH], "canvasWidth": CW, "model": MODEL.pth, "windows": {"left": [X...], ...}}
 
     python -m replay.face_columns_sr JOB [--engines ane,gpu]
@@ -87,7 +87,7 @@ TENSORS = frozenset(
 # The program takes 0..255 and gives 0..255: the first convolution divides, the last multiplies.
 LAYER_SCALE = {0: 1 / 255, LAYERS - 1: 255.0}
 JOB_KEYS = frozenset({
-    "source", "start", "frames", "sourceSize", "column", "panel", "canvasWidth", "model", "windows",
+    "source", "segments", "sourceSize", "column", "panel", "canvasWidth", "model", "windows",
 })  # fmt: skip
 # The GPU's tail. columns: (N, H, W, 48) half network output (channels-last; channel c*16+a*4+b is
 # x4 pixel (4i+a, 4j+b) of colour c) plus the (N, H, W, 3) byte windows -> (N, 3, 4H, PW) half, each
@@ -134,8 +134,7 @@ GROUP = (64, 4, 1)  # threads per group: 64 output columns by 4 rows
 @dataclass(frozen=True)
 class Job:
     source: Path
-    start: float
-    frames: int
+    segments: tuple[tuple[float, int], ...]  # (seconds into the source, frames), decoded in turn
     width: int
     height: int
     column: int
@@ -144,6 +143,10 @@ class Job:
     canvas_width: int
     model: Path
     windows: dict[str, list[int]]
+
+    @property
+    def frames(self) -> int:
+        return sum(count for _, count in self.segments)
 
     @property
     def overlap(self) -> int:
@@ -164,6 +167,23 @@ def whole(value: object, name: str) -> int:
     return value
 
 
+def listed(value: object) -> list[object]:
+    if not isinstance(value, list) or not value:
+        raise ReplayError("segments is a list of [seconds, frames]")
+    return value
+
+
+def segment_of(value: object) -> tuple[float, int]:
+    if not isinstance(value, list) or len(value) != WINDOWS:
+        raise ReplayError("A segment is [seconds, frames]")
+    start, count = value
+    if isinstance(start, bool) or not isinstance(start, int | float) or start < 0:
+        raise ReplayError("A segment starts at seconds from the source's start")
+    if whole(count, "A segment's frames") == 0:
+        raise ReplayError("A segment has frames")
+    return float(start), count
+
+
 def pair(value: object, name: str) -> tuple[int, int]:
     if not isinstance(value, list) or len(value) != WINDOWS:
         raise ReplayError(f"{name} is [width, height]")
@@ -175,10 +195,8 @@ def load_job(path: Path) -> Job:
     raw = record(json.loads(path.read_text(encoding="utf-8")))
     if set(raw) != JOB_KEYS:
         raise ReplayError(f"A face-columns SR job has exactly {', '.join(sorted(JOB_KEYS))}")
-    start = raw["start"]
-    if isinstance(start, bool) or not isinstance(start, int | float) or start < 0:
-        raise ReplayError("start is seconds from the source's start")
-    frames = whole(raw["frames"], "frames")
+    segments = tuple(segment_of(item) for item in listed(raw["segments"]))
+    frames = sum(count for _, count in segments)
     windows = record(raw["windows"])
     if set(windows) != set(SIDES):
         raise ReplayError("windows holds left and right")
@@ -194,7 +212,7 @@ def load_job(path: Path) -> Job:
     if any(x + column > width for side in SIDES for x in paths[side]):
         raise ReplayError("A window runs past the source")
     job = Job(
-        source=Path(str(raw["source"])), start=float(start), frames=frames, width=width,
+        source=Path(str(raw["source"])), segments=segments, width=width,
         height=height, column=column, panel_width=panel_width, panel_height=panel_height,
         canvas_width=whole(raw["canvasWidth"], "canvasWidth"), model=Path(str(raw["model"])),
         windows=paths,
@@ -279,17 +297,18 @@ def joined(columns: Pixels, job: Job, alpha: npt.NDArray[np.float32]) -> Pixels:
 
 
 def decoded(job: Job) -> Iterator[Pixels]:
-    """The source's rgb24 frames from ``start``."""
+    """The source's rgb24 frames of each segment in turn."""
     size = job.width * job.height * 3
-    command = ["ffmpeg", "-v", "error", "-nostdin", "-ss", f"{job.start:.3f}",
-               "-i", str(job.source), "-frames:v", str(job.frames), "-f", "rawvideo",
-               "-pix_fmt", "rgb24", "-"]  # fmt: skip
-    with subprocess.Popen(command, stdout=subprocess.PIPE) as process:
-        stream = process.stdout
-        if stream is None:
-            raise ReplayError("The decoder has no output")
-        while len(data := stream.read(size)) == size:
-            yield np.frombuffer(data, np.uint8).reshape(job.height, job.width, 3)
+    for start, count in job.segments:
+        command = ["ffmpeg", "-v", "error", "-nostdin", "-ss", f"{start:.4f}",
+                   "-i", str(job.source), "-frames:v", str(count), "-f", "rawvideo",
+                   "-pix_fmt", "rgb24", "-"]  # fmt: skip
+        with subprocess.Popen(command, stdout=subprocess.PIPE) as process:
+            stream = process.stdout
+            if stream is None:
+                raise ReplayError("The decoder has no output")
+            while len(data := stream.read(size)) == size:
+                yield np.frombuffer(data, np.uint8).reshape(job.height, job.width, 3)
 
 
 def upscale(job: Job, frames: Iterable[Pixels], engines: Sequence[Engine],
