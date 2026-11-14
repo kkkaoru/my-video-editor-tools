@@ -370,10 +370,9 @@ def resize_matrix(torch: ModuleType, size: int, out: int) -> Matrix:
     return np.asarray(found[0, 0].numpy(), np.float32)
 
 
-def gpu_engine(torch: ModuleType, tensors: dict[str, npt.NDArray[np.float32]], job: Job,
-               device: str = "mps") -> Engine:  # fmt: skip
+def gpu_engine(torch: ModuleType, tensors: dict[str, npt.NDArray[np.float32]], job: Job) -> Engine:
     """The x4 network in PyTorch (half precision), the tail in ``TAIL_SHADER``."""
-    where = torch.device(device)
+    where = torch.device("mps")  # the tail kernels are Metal
     last = torch.channels_last
     kernels = torch.mps.compile_shader(TAIL_SHADER)
 
