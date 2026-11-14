@@ -187,7 +187,7 @@ MP4の埋込み字幕は同時表示する字幕の集合を元のSRT境界で�
 ASR区間は推定値であり、選択・全編デコードの成功だけで表記や話者の正しさが
 証明されるわけではありません。
 
-Nemotron-3-Diarization の使用には、このモデルの GGUF（`pre_ln` 対応）を読めるビルドの `nemo-speech` が別途必要です。公開済みバイナリがモデルに対応しない場合、話者分離を成功したものとして扱わないでください。16kHzモノラルPCM WAVを `nemo-speech diarize input.wav --model /absolute/path/Nemotron-3-Diarization.gguf --preset offline --format json -o diarization.json` で解析できます。Nemotron-3-Diarization は音声上の話者時刻を推定しますが、話者番号と画面内の人物の対応や重なった声の文字起こしを自動で確定するモデルではありません。画面上の位置まで検証された `start,end,speaker,text` CSV（`speaker` は `left` / `middle` / `right`、判定不能な箇所は `unassigned` として灰色表示）に対して `uv run --locked python -m replay.speaker_subtitles cues.csv captions.ass --srt captions.srt` で、1920×1080向けの紫・緑・水色＋白縁取りのASSと、TranscriptViewer向けの重複発話を保持したSRTを作れます。検証できない語は `replay.diarized_words` が推測で話者に割り当てません。SRTと同名のMP4を編集ライブラリに配置した場合に限りTranscriptViewerが読み込みます。字幕焼き込みには libass 対応の `ffmpeg-full` が必要です。
+話者分離は Nemotron 3.5 Transcribe の話者部分を使います。16kHzモノラルPCM WAVを `uv run --locked python -m replay.speaker_turns input.wav diarization.json` で解析します（文字起こしアプリのパッチ済み `nemo-speech serve`、`edits/models/nemotron-3.5-speaker/` の201MBエンコーダー、アプリのゼロ重みデコーダー代用）。話者時刻を推定しますが、話者番号と画面内の人物の対応や重なった声の文字起こしを自動で確定するモデルではありません。画面上の位置まで検証された `start,end,speaker,text` CSV（`speaker` は `left` / `middle` / `right`、判定不能な箇所は `unassigned` として灰色表示）に対して `uv run --locked python -m replay.speaker_subtitles cues.csv captions.ass --srt captions.srt` で、1920×1080向けの紫・緑・水色＋白縁取りのASSと、TranscriptViewer向けの重複発話を保持したSRTを作れます。検証できない語は `replay.diarized_words` が推測で話者に割り当てません。SRTと同名のMP4を編集ライブラリに配置した場合に限りTranscriptViewerが読み込みます。字幕焼き込みには libass 対応の `ffmpeg-full` が必要です。
 
 ### TikTok縦動画の字幕位置と色
 

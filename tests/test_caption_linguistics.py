@@ -1067,3 +1067,9 @@ def test_a_split_word_breaks_elsewhere_than_at_a_sokuon() -> None:
 def test_a_sokuon_before_a_kanji_splits_no_sound() -> None:
     assert caption_linguistics.splits_sound("あっ今", 2) is False
     assert caption_linguistics.splits_sound("あって", 2) is True
+
+
+def test_readings_compare_spellings_by_sound() -> None:
+    assert caption_linguistics.readings("おはようちゃん。") == "オハヨウチャン"
+    assert caption_linguistics.readings("ABC !") == "abc"
+    assert caption_linguistics.readings("") == ""

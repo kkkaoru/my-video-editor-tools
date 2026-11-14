@@ -20,6 +20,9 @@ from replay.caption_timing import SpokenToken
 
 DEPENDENT_PARTS = frozenset({"助詞", "助動詞"})
 MAX_TEXT_LENGTH = 8192
+READING_FEATURE = 7  # IPADIC: the reading of a morpheme
+KANA_SHIFT = 0x60  # from hiragana to the katakana of the same sound
+UNSPOKEN_MARKS = frozenset("、。!?！？,.・「」『』…ー~〜-")
 MAX_LAYOUT_CANDIDATES = 65_536
 DICTIONARY_PATH = Path("edits/models/vibrato/system.dic")
 DICTIONARY_SHA256 = "f3ddd9cacbd6eff696e49bb9266824eed28dceaa89c55e75e4a13384cc7f9d02"
@@ -175,6 +178,23 @@ def boundaries(text: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
         previous = pos
     phrases.append(len(text))
     return tuple(phrases), tuple(item.end() for item in morphemes if item.end() not in protected)
+
+
+def readings(text: str) -> str:
+    """``text`` as it sounds: each morpheme's IPADIC reading (its surface when it has none) in
+    katakana, lower-case, without spaces or marks nobody says, so spellings compare by sound (the
+    transcribe app's ``Segmenter::readings``)."""
+    if not text:
+        return ""
+    spoken = []
+    for item in _tokenizer().tokenize(text):
+        known = item.feature().split(",")[READING_FEATURE:][:1]
+        spoken.append(item.surface() if known in ([], ["*"], [""]) else known[0])
+    return "".join(
+        chr(ord(char) + KANA_SHIFT) if "\u3041" <= char <= "\u3096" else char
+        for char in "".join(spoken).lower()
+        if not char.isspace() and char not in UNSPOKEN_MARKS
+    )
 
 
 def wrap_two_lines(text: str, *, width: int = 18) -> str:
