@@ -46,7 +46,7 @@ def test_a_damaged_request_file_is_refused(tmp_path: Path) -> None:
 
 def test_chunks_force_the_cleanups_consumers_not_the_cleanup() -> None:
     assert redo.forcing(redo.Request(("cleanup", "paging"), (4,))).names == (
-        "retire-intermediates", "compose", "paging"
+        "retire-intermediates", "analysis", "compose", "paging"
     )  # fmt: skip
     assert redo.forcing(redo.Request(("cleanup",))).names == ("cleanup",)
 

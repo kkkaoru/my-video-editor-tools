@@ -243,3 +243,24 @@ def test_observations_with_a_caption_band_are_not_band_free(
         plan, "load", lambda _path, **_options: SimpleNamespace(times=tuple(range(10)), data={})
     )
     assert absence.band_free(tmp_path / "r.json", tmp_path) is False
+
+
+def test_a_recording_that_keeps_its_captions_is_summarised_and_verified_again(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "edit"
+    root.mkdir()
+    config = root / "video-config.json"
+    config.write_text(
+        json.dumps({"version": 1, "cleanup": {"sourceCaptions": False}}), encoding="utf-8"
+    )
+    pinned = absence.kept(root, tmp_path / "absence")
+    assert pinned is not None
+    assert absence.kept(root, tmp_path / "absence") == pinned
+    summary = json.loads(Path(pinned["path"]).read_text(encoding="utf-8"))
+    assert summary["reason"] == "source-captions-kept-by-choice"
+    assert absence.verify(pinned) is None
+    config.write_text(
+        json.dumps({"version": 1, "cleanup": {"sourceCaptions": True}}), encoding="utf-8"
+    )
+    assert absence.verify(pinned) == "the recording now removes its source captions"

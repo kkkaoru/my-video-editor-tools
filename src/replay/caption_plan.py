@@ -59,13 +59,26 @@ NAMEPLATE_KEYS = frozenset(
      "name", "nameFont", "nameFontSha256", "nameFontVariation", "nameSize", "nameColour",
      "nameStrokeWidth", "nameStrokeColour", "nameX", "nameY", "nameAnchor"}
 )  # fmt: skip
-SAFE_KEYS = frozenset({"safeLeft", "safeRight"})  # margins, both or neither
+SAFE_SIDE_KEYS = frozenset({"safeLeft", "safeRight"})  # margins, both or neither
+SAFE_VERTICAL_KEYS = frozenset({"safeTop", "safeBottom"})  # likewise; optional
+SAFE_KEYS = SAFE_SIDE_KEYS | SAFE_VERTICAL_KEYS
 # The caption logic that wrote the plan (``replay.caption_revision``); absent means 0.
 REVISION_KEY, REVISION = "captionRevision", 7
 WHITE, BLACK = "#FFFFFF", "#000000"
 SPEAKERS_VERSION = 2  # several speakers (``docs/caption-plan.md`` "Multiple speakers")
 SPEAKER_KEYS = frozenset({"id", "name", "colorTop", "colorBottom", "laneX"})
 SPEAKER_ICON_KEYS = frozenset({"icon", "iconSha256"})
+ICON_BOX = "iconBox"  # [x, y, width, height]: draw the icon file as it is there (rows of captions)
+# Motion x of the speaker's face when it is not over its lane: aboveFace's bands use it.
+FACE_LANE = "faceLaneX"
+SPEAKER_OPTIONS = SPEAKER_ICON_KEYS | {ICON_BOX, FACE_LANE}
+# [[startFrame, endFrame], ...] in order: frames where the speakers' icons are not drawn (a clip's
+# footage from another movie); version 2 only
+ICONS_HIDDEN = "iconsHidden"
+# [{"speaker", "box": [x, y, width, height], "startFrame", "endFrame"}, ...]: the speakers' icons
+# drawn only there and then, instead of for the whole movie (titles in moving slots); version 2
+ICON_SPANS = "iconSpans"
+ICON_SPAN_KEYS = frozenset({"speaker", "box", "startFrame", "endFrame"})
 UNASSIGNED = "unassigned"  # reserved: the titles without a speaker
 COLOUR = re.compile(r"#[0-9A-Fa-f]{6}")
 
@@ -176,17 +189,34 @@ def nameplate(value: object) -> dict[str, object] | None:
     return data
 
 
+def icon_box(value: object) -> list[int]:
+    """A speaker icon's ``[x, y, width, height]`` in canvas pixels, origin top left."""
+    if (
+        not isinstance(value, list)
+        or len(value) != 4
+        or not all(type(item) is int and item >= 0 for item in value)
+        or min(value[2:]) < 1
+    ):
+        raise ReplayError("An iconBox or icon is [x, y, width, height] in whole pixels")
+    return value
+
+
 def speakers(value: object) -> list[dict[str, object]]:
     """A version-2 speaker table: at least two speakers in lane order, unique ids."""
     table = rows(value, "speakers")
     for item in table:
         if (
-            not SPEAKER_KEYS <= set(item) <= SPEAKER_KEYS | SPEAKER_ICON_KEYS
+            not SPEAKER_KEYS <= set(item) <= SPEAKER_KEYS | SPEAKER_OPTIONS
             or len(set(item) & SPEAKER_ICON_KEYS) == 1
+            or ICON_BOX in item
+            and "icon" not in item
         ):
             raise ReplayError(
-                f"A speaker has {', '.join(sorted(SPEAKER_KEYS))} (+ icon, iconSha256)"
+                f"A speaker has {', '.join(sorted(SPEAKER_KEYS))} (+ icon, iconSha256, iconBox, "
+                "faceLaneX)"
             )
+        if ICON_BOX in item:
+            icon_box(item[ICON_BOX])
         for key in ("id", "name", *(set(item) & SPEAKER_ICON_KEYS)):
             if not isinstance(item[key], str) or not str(item[key]).strip():
                 raise ReplayError(f"A speaker's {key} must be a non-empty string")
@@ -199,6 +229,7 @@ def speakers(value: object) -> list[dict[str, object]]:
         if not all(COLOUR.fullmatch(str(item[key])) for key in ("colorTop", "colorBottom")):
             raise ReplayError(f"Speaker {item['id']!r} colours are #RRGGBB")
         real(item["laneX"], "laneX")
+        real(item.get(FACE_LANE, 0), FACE_LANE)
     ids = [item["id"] for item in table]
     if len(ids) < SPEAKERS_VERSION or len(set(ids)) != len(ids):
         raise ReplayError("A version-2 plan has at least two speakers with unique ids")
@@ -206,21 +237,30 @@ def speakers(value: object) -> list[dict[str, object]]:
 
 
 def safe_margins(plan: Mapping[str, object]) -> None:
-    """Refuse margins that come alone or leave none of the width."""
+    """Refuse margins that come alone or leave no part of the frame."""
     given = set(plan) & SAFE_KEYS
     if not given:
         return
-    if given != SAFE_KEYS:
-        raise ReplayError("A plan's safeLeft and safeRight come together")
-    left, right = integer(plan["safeLeft"], "safeLeft"), integer(plan["safeRight"], "safeRight")
+    for pair in (SAFE_SIDE_KEYS, SAFE_VERTICAL_KEYS):
+        if given & pair and given & pair != pair:
+            raise ReplayError(f"A plan's {', '.join(sorted(pair))} come together")
+    left = integer(plan.get("safeLeft", 0), "safeLeft")
+    right = integer(plan.get("safeRight", 0), "safeRight")
     if left < 0 or right < 0 or left + right >= integer(plan["width"], "width"):
         raise ReplayError("A plan's margins must leave part of its width")
+    top = integer(plan.get("safeTop", 0), "safeTop")
+    bottom = integer(plan.get("safeBottom", 0), "safeBottom")
+    if given & SAFE_VERTICAL_KEYS and (
+        top < 0 or bottom < 0 or top + bottom >= integer(plan["height"], "height")
+    ):
+        raise ReplayError("A plan's margins must leave part of its height")
 
 
 def margins(width: int, height: int) -> dict[str, object]:
     """The plan keys of this frame size's margins."""
     left, right = caption_safe_zone.safe_zone(width, height)
-    return {"safeLeft": left, "safeRight": right}
+    top, bottom = caption_safe_zone.safe_vertical(height)
+    return {"safeLeft": left, "safeRight": right, "safeTop": top, "safeBottom": bottom}
 
 
 def validate(value: object) -> dict[str, object]:
@@ -231,7 +271,9 @@ def validate(value: object) -> dict[str, object]:
     version = plan.get("version")
     keys = PLAN_KEYS | ({"speakers"} if version == SPEAKERS_VERSION else set())
     if (
-        set(plan) - SAFE_KEYS - {REVISION_KEY} != keys
+        set(plan) - SAFE_KEYS - {REVISION_KEY, ICONS_HIDDEN, ICON_SPANS} != keys
+        or (ICONS_HIDDEN in plan or ICON_SPANS in plan)
+        and version != SPEAKERS_VERSION
         or version not in (VERSION, SPEAKERS_VERSION)
         or plan["clock"] != CLOCK
     ):
@@ -247,7 +289,8 @@ def validate(value: object) -> dict[str, object]:
             raise ReplayError(f"The plan's {key} must be positive")
     safe_margins(plan)
     style(plan["style"])
-    ids = {str(item["id"]) for item in speakers(plan["speakers"])} if "speakers" in plan else set()
+    table = speakers(plan["speakers"]) if "speakers" in plan else []
+    ids = {str(item["id"]) for item in table}
     ends: dict[object, int] = {}  # per speaker (version 1: one lane), the last title's end
     first = 0
     for item in rows(plan["titles"], "titles"):
@@ -268,7 +311,55 @@ def validate(value: object) -> dict[str, object]:
         if not stacked:
             ends[lane] = end
     nameplate(plan["nameplate"])
+    icons_hidden(plan.get(ICONS_HIDDEN, []), int(str(plan["frames"])))
+    iconic = {str(item["id"]) for item in table if "icon" in item}
+    icon_spans(plan.get(ICON_SPANS, []), iconic, int(str(plan["frames"])))
     return plan
+
+
+def icon_spans(value: object, iconic: set[str], frames: int) -> list[dict[str, object]]:
+    """A plan's ``iconSpans``, refused unless each names a speaker with an icon, a box and frames
+    inside the movie."""
+    found = rows(value, ICON_SPANS)
+    for item in found:
+        if set(item) != ICON_SPAN_KEYS or item["speaker"] not in iconic:
+            raise ReplayError(
+                f"An icon span has exactly {', '.join(sorted(ICON_SPAN_KEYS))}, for a speaker "
+                "with an icon"
+            )
+        icon_box(item["box"])
+        start, end = integer(item["startFrame"], ICON_SPANS), integer(item["endFrame"], ICON_SPANS)
+        if not 0 <= start < end <= frames:
+            raise ReplayError("Icon spans are inside the movie")
+    return found
+
+
+def icons_hidden(value: object, frames: int) -> list[tuple[int, int]]:
+    """A plan's ``iconsHidden`` spans, refused unless each is a [start, end] of frames inside the
+    movie, after the one before."""
+    found: list[tuple[int, int]] = []
+    for item in value if isinstance(value, list) else [None]:
+        if not (isinstance(item, list) and len(item) == 2):
+            raise ReplayError("iconsHidden is a list of [startFrame, endFrame]")
+        start, end = integer(item[0], ICONS_HIDDEN), integer(item[1], ICONS_HIDDEN)
+        if not (found[-1][1] if found else 0) <= start < end <= frames:
+            raise ReplayError("iconsHidden spans are inside the movie, in order")
+        found.append((start, end))
+    return found
+
+
+def hide_icons(plan: dict[str, object], spans: list[tuple[int, int]]) -> dict[str, object]:
+    """``plan`` (version 2) with no speaker icons over ``spans`` and every title wholly inside one
+    centred across the canvas, the room the icons left (user, 2026-11-13)."""
+    titles = plan.get("titles")
+    centred = [
+        {key: item for key, item in title.items() if key != "alignment"} | {"x": 0.0}
+        if isinstance(title, dict)
+        and any(low <= title["startFrame"] and title["endFrame"] <= high for low, high in spans)
+        else title
+        for title in (titles if isinstance(titles, list) else [])
+    ]
+    return validate(plan | {ICONS_HIDDEN: [list(span) for span in spans], "titles": centred})
 
 
 def recorded_movie(root: Path, movie: Path) -> None:

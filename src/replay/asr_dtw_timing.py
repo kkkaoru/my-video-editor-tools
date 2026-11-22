@@ -11,6 +11,14 @@ matched times.
 end and 0.13 s after its start, further with each character. A token therefore starts after the
 token before it, or, after a pause, as long before its end as its beats take at the local rate.
 
+Where only one recognition heard some text, the times between its anchors are shared out, and a
+label can land seconds from its voice: on n9aJ72etN0Q (2026-11-08) 694 of 25611 labels moved more
+than 2 s, Whisper's own span held the speech energy 12 times as often as the warped one, and the
+moved words were shown in other words' places or squeezed onto a cut's edge. A label moved further
+than a word drifts keeps the time whose span holds more speech, Whisper's on a tie. A match more
+than that far from its character's own time is no anchor at all: whisper.cpp can loop one sentence
+for minutes, and matching its repeats dragged labels hundreds of seconds (2026-11-11).
+
     python -m replay.asr_dtw_timing LABELS WAV BINARY BINARY-SHA256 MODEL MODEL-SHA256 WORK OUTPUT
 """
 
@@ -19,11 +27,11 @@ import json
 import math
 import statistics
 import subprocess
-import wave
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from replay import asr_hallucination as hallucination
 from replay.core import ReplayError
 from replay.recordings import record
 from replay.stages import file_digest
@@ -45,6 +53,7 @@ LONGEST_SPOKEN_CHARACTER_SECONDS = 0.25
 SEGMENT_MARGIN_SECONDS = 1.0
 ALIGNMENT_BAND_CHARACTERS = 200  # how far the two recognitions' texts may drift apart
 SHORTEST_LABEL_SECONDS = 0.01  # consumers refuse an empty label
+LONGEST_TRUSTED_SHIFT_SECONDS = 1.5  # Whisper's own times sit within half a second of the voice
 STEP_MATCH, STEP_UP, STEP_LEFT = 1, 2, 3
 
 
@@ -267,27 +276,68 @@ def closed(
     return result
 
 
+def trusted(
+    labels: Sequence[dict[str, object]], starts: Sequence[float], envelope: hallucination.Envelope
+) -> list[float]:
+    """The warped starts, except where one moved a label further than it drifts and the label's own
+    span holds at least as much speech as the warped one."""
+    kept: list[float] = []
+    for label, start in zip(labels, starts, strict=True):
+        own = float(str(label["start"]))
+        if abs(start - own) <= LONGEST_TRUSTED_SHIFT_SECONDS:
+            kept.append(start)
+            continue
+        length = max(float(str(label["end"])) - own, SHORTEST_LABEL_SECONDS)
+        warped = envelope.activity(start, start + length)
+        kept.append(start if warped > envelope.activity(own, own + length) else own)
+    return kept
+
+
+def heard_times(labels: Sequence[dict[str, object]]) -> list[float]:
+    """Each non-space character's own time, its label's span shared out evenly."""
+    times: list[float] = []
+    for label in labels:
+        count = sum(not c.isspace() for c in str(label["text"]))
+        start, end = float(str(label["start"])), float(str(label["end"]))
+        times.extend(start + (end - start) * index / count for index in range(count))
+    return times
+
+
 def retimed(
-    labels: Sequence[dict[str, object]], tokens: Sequence[TimedToken], duration: float
+    labels: Sequence[dict[str, object]],
+    tokens: Sequence[TimedToken],
+    duration: float,
+    envelope: hallucination.Envelope | None = None,
 ) -> tuple[list[dict[str, object]], int, int]:
     """Labels on the tokens' clock, with how many of their characters matched and how many exist.
-    A character only one recognition heard shares the time between its matched neighbours."""
+    A character only one recognition heard shares the time between its matched neighbours; with
+    the voice's ``envelope``, a far move must be borne out by speech (``trusted``)."""
     other = timed_characters(tokens)
     own = "".join(c for label in labels for c in str(label["text"]) if not c.isspace())
     if not other or not own:
         raise ReplayError("The timing recognition or the labels have no text")
     keys = "".join(c for c, _ in other)
     matched = matched_characters(own, keys)
-    anchors = [(index, other[at][1]) for index, at in enumerate(matched) if at is not None]
+    if all(at is None for at in matched):
+        raise ReplayError("No character of the labels matched the timing recognition")
+    heard = heard_times(labels)
+    # A match far from the character's own time is the other recognition repeating or skipping
+    # text (whisper.cpp looped one sentence 121 times on LYaNLub0FWk, 2026-11-11): never an anchor.
+    # Each anchor is kept as its correction of the character's own time; a character between
+    # anchors takes its own time plus the correction shared out, so no label moves further.
+    corrections = [
+        (index, other[at][1] - heard[index])
+        for index, at in enumerate(matched)
+        if at is not None and abs(other[at][1] - heard[index]) <= LONGEST_TRUSTED_SHIFT_SECONDS
+    ]
     starts: list[float] = []
     position = 0
     for label in labels:
-        found = time_at(position, anchors)
-        if found is None:
-            raise ReplayError("No character of the labels matched the timing recognition")
-        starts.append(found)
+        starts.append(heard[position] + (time_at(position, corrections) or 0.0))
         position += sum(not c.isspace() for c in str(label["text"]))
-    return closed(labels, starts, duration), len(anchors), len(own)
+    if envelope is not None:
+        starts = trusted(labels, starts, envelope)
+    return closed(labels, starts, duration), len(corrections), len(own)
 
 
 def recognize(wav: Path, binary: Path, model: Path, work: Path) -> bytes:
@@ -306,20 +356,21 @@ def recognize(wav: Path, binary: Path, model: Path, work: Path) -> bytes:
     return output.read_bytes()
 
 
-def audio_seconds(wav: Path) -> float:
-    with wave.open(str(wav), "rb") as stream:
-        return stream.getnframes() / stream.getframerate()
-
-
 def write(
-    labels_path: Path, raw: bytes, duration: float, model_sha256: str, output: Path
+    labels_path: Path,
+    raw: bytes,
+    envelope: hallucination.Envelope,
+    model_sha256: str,
+    output: Path,
 ) -> dict[str, object]:
     """The labels' own document with warped times, refused when a recognition did not match."""
     document = record(json.loads(labels_path.read_text(encoding="utf-8")))
     labels = document["labels"]
     if not isinstance(labels, list):
         raise ReplayError(f"{labels_path} has no labels")
-    moved, matched, total = retimed([record(item) for item in labels], parse_tokens(raw), duration)
+    moved, matched, total = retimed(
+        [record(item) for item in labels], parse_tokens(raw), envelope.duration, envelope
+    )
     timed = {
         **document,
         "labels": moved,
@@ -351,8 +402,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     binary = verified(Path(args.binary), args.binary_sha256)
     model = verified(Path(args.model), args.model_sha256)
     raw = recognize(Path(args.wav), binary, model, Path(args.work))
-    duration = audio_seconds(Path(args.wav))
-    print(json.dumps(write(Path(args.labels), raw, duration, args.model_sha256, Path(args.output))))
+    envelope = hallucination.measure(Path(args.wav))
+    print(json.dumps(write(Path(args.labels), raw, envelope, args.model_sha256, Path(args.output))))
     return 0
 
 

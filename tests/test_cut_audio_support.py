@@ -10,7 +10,16 @@ from replay.audio_clock import AudioFrameClock
 from replay.caption_projection import CutSpan
 from replay.caption_repair import ClockLabel
 from replay.core import ReplayError
-from replay.cut_audio_support import RATE_CHANGE, _binding, _cuts, _local, intersect, main, run
+from replay.cut_audio_support import (
+    RATE_CHANGE,
+    _binding,
+    _bridges_holes,
+    _cuts,
+    _local,
+    intersect,
+    main,
+    run,
+)
 from replay.stages import StageError, file_digest
 
 
@@ -302,6 +311,28 @@ def test_audible_speech_or_a_point_in_an_audio_hole_is_refused(label: ClockLabel
         intersect((CutSpan(0, 40, 0),), (label,), clock, fps=10)
 
 
+def test_speech_across_a_whole_audio_hole_keeps_both_ends_and_is_kept() -> None:
+    # 11/13 (2026-11-14): 「治」 recognized from before a 2 s source hole to after it.
+    clock = AudioFrameClock((0, 20000), (8000, 8000), 8000, Fraction(1, 8000))
+    label = ClockLabel("治", 0.8, 2.7, "raw:1")
+    result = intersect((CutSpan(0, 40, 0),), (label,), clock, fps=10)
+    assert result.removed == ((10, 25), (35, 40))
+    assert result.cuts == (CutSpan(0, 10, 0), CutSpan(25, 35, 10))
+    assert result.silent_labels == ()
+
+
+def test_a_whole_removed_frame_of_decoded_audio_under_a_bridging_label_is_not_bridged() -> None:
+    decoded = ((Fraction(0), Fraction(11, 10)), (Fraction(5, 2), Fraction(4)))
+    assert not _bridges_holes(Fraction(4, 5), Fraction(27, 10), ((10, 25),), 10, decoded)
+    assert _bridges_holes(
+        Fraction(4, 5), Fraction(27, 10), ((10, 25),), 10, ((Fraction(0), Fraction(1)),)
+    )
+    assert not _bridges_holes(
+        Fraction(4, 5), Fraction(2), ((10, 25),), 10, ((Fraction(0), Fraction(1)),)
+    )
+    assert not _bridges_holes(Fraction(4, 5), Fraction(9, 10), ((10, 25),), 10, decoded)
+
+
 def test_a_short_cut_mostly_inside_a_sub_second_hole_is_split_around_it() -> None:
     # eWgX9jkjNpA (2026-11-03): a 0.998 s hole left 1538 samples for a 1.03 s cut.
     clock = AudioFrameClock((0, 15000), (7000, 8000), 8000, Fraction(1, 8000))
@@ -312,3 +343,13 @@ def test_a_short_cut_mostly_inside_a_sub_second_hole_is_split_around_it() -> Non
 
 def test_the_rate_bound_is_the_clocked_audio_stages_own() -> None:
     assert float(RATE_CHANGE) == caption_native_continuation.MAXIMUM_RATE_CHANGE
+
+
+def test_speech_ending_with_the_audio_is_kept_despite_its_microsecond_rounding() -> None:
+    # 11/11 (2026-11-11): audio ends 1.0222292 s, its last word at 1.022230 s (written rounded up).
+    clock = AudioFrameClock((0,), (49067,), 48000, Fraction(1, 48000))
+    result = intersect((CutSpan(0, 40, 0),), (ClockLabel("す!", 0.9, 1.02223, "a"),), clock, fps=30)
+    assert result.removed == ((30, 40),)
+    assert result.cuts == (CutSpan(0, 30, 0),)
+    with pytest.raises(ReplayError, match="recognized"):
+        intersect((CutSpan(0, 40, 0),), (ClockLabel("す!", 0.9, 1.022232, "a"),), clock, fps=30)

@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from replay import caption_faces, caption_position
-from replay.caption_plan import rows
+from replay.caption_plan import integer, rows
 from replay.core import ReplayError
 from replay.recordings import record
 
@@ -344,3 +344,67 @@ def test_a_track_with_malformed_faces_is_refused(
     ffprobe(monkeypatch, VIDEO)
     with pytest.raises(ReplayError, match="faces must be a list"):
         caption_faces.build(work, movie)
+
+
+def face_track(samples: list[dict[str, object]]) -> dict[str, object]:
+    return {
+        "version": 1, "clock": "delivery", "rate": 30, "width": 1080, "height": 1920,
+        "source": {"model": "m", "modelSha256": "a" * 64, "file": "t.json", "sha256": "b" * 64},
+        "samples": samples,
+    }  # fmt: skip
+
+
+BOX = {"x": 1.0, "y": 2.0, "w": 3.0, "h": 4.0, "score": 0.5}
+
+
+def test_joined_moves_samples_onto_each_range_and_drops_the_rest() -> None:
+    faces = face_track([
+        {"frame": 1, "faceCount": 0, "box": None},
+        {"frame": 3, "faceCount": 1, "box": BOX},
+        {"frame": 7, "faceCount": 1, "box": BOX},
+        {"frame": 11, "faceCount": 0, "box": None},
+    ])  # fmt: skip
+    moved = caption_faces.joined(faces, [(2, 8), (10, 14)])
+    assert [integer(sample["frame"], "frame") for sample in rows(moved["samples"], "samples")] == [
+        1,
+        5,
+        7,
+    ]
+    assert moved["source"] == faces["source"]
+    assert (moved["rate"], moved["width"], moved["height"]) == (30, 1080, 1920)
+
+
+def test_joined_repeats_an_overlapping_span_in_display_order() -> None:
+    faces = face_track([
+        {"frame": 3, "faceCount": 1, "box": BOX},
+        {"frame": 7, "faceCount": 1, "box": BOX},
+        {"frame": 11, "faceCount": 0, "box": None},
+    ])  # fmt: skip
+    moved = caption_faces.joined(faces, [(2, 8), (6, 12)])
+    assert [integer(sample["frame"], "frame") for sample in rows(moved["samples"], "samples")] == [
+        1,
+        5,
+        7,
+        11,
+    ]
+
+
+def test_joined_keeps_a_version_2_tracks_boxes() -> None:
+    faces = {
+        "version": 2, "clock": "delivery", "rate": 30, "width": 1080, "height": 1920,
+        "source": {"model": "m", "modelSha256": "a" * 64, "file": "t.json", "sha256": "b" * 64},
+        "samples": [{"frame": 5, "boxes": [BOX]}],
+    }  # fmt: skip
+    moved = caption_faces.joined(faces, [(4, 6)])
+    assert moved["version"] == 2
+    assert moved["samples"] == [{"frame": 1, "boxes": [BOX]}]
+
+
+def test_joined_refuses_an_empty_range_or_an_invalid_track() -> None:
+    faces = face_track([{"frame": 3, "faceCount": 0, "box": None}])
+    with pytest.raises(ReplayError, match="START before END"):
+        caption_faces.joined(faces, [(3, 3)])
+    with pytest.raises(ReplayError, match="out of order"):
+        caption_faces.joined({**faces, "samples": [{"frame": 3, "faceCount": 0, "box": None},
+                                                   {"frame": 3, "faceCount": 0, "box": None}]},
+                             [(0, 4)])  # fmt: skip

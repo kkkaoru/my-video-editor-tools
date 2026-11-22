@@ -5,8 +5,9 @@ embedded), `<title> [<id>].jpg` and `track.json`. The audio is 24-bit Apple Loss
 best audio stream (usually Opus) decoded once, so no second lossy generation is added and Final
 Cut Pro, Logic Pro and AVFoundation all read it. `loudness` is the audio's mean level, measured
 like a replay's per-second levels (`replay.excitement`), so TranscriptViewer sets a BGM under a
-video from stored numbers instead of decoding audio. A track is either the video's own audio or,
-for a talk stream, a looping BGM rebuilt locally (`replay.bgm_loop`) and marked `loop`. A track
+video from stored numbers instead of decoding audio. A track is either the video's own audio,
+for a talk stream a looping BGM rebuilt locally (`replay.bgm_loop`) and marked `loop`, or a
+local variant (an off-vocal stem) kept in `ROOT/<video id>-<label>/` with `source`. A track
 is staged in a hidden directory and renamed into place only after its audio decodes, so a listed
 track is always complete. Only an allowlist of metadata is stored; signed media URLs never are.
 No cookies or login are used.
@@ -18,6 +19,7 @@ import argparse
 import fcntl
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -45,6 +47,7 @@ LOSSLESS_CODEC = ("-c:a", "alac", "-sample_fmt", "s32p", "-bits_per_raw_sample",
 SOURCE_STEM = ".source"
 SECONDS_PER_MINUTE = 60
 LEVEL_DIGITS = 2
+VARIANT_LABEL = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 
 # Fills the staging directory; returns the metadata, audio, thumbnail and record overrides.
 Stage = Callable[[Path], tuple[object, Path, Path, dict[str, object]]]
@@ -211,9 +214,10 @@ def _publish(
         metadata, audio, thumbnail, overrides = stage(staging)
         if not decodes(audio, ffmpeg):
             raise ReplayError(f"{identifier}: track audio does not decode")
+        source = overrides.get("source", identifier)
         value = track_record(
-            metadata, identifier=identifier, audio=audio, thumbnail=thumbnail,
-            loop=overrides.pop("loop", False) is True,
+            metadata, identifier=source if isinstance(source, str) else identifier,
+            audio=audio, thumbnail=thumbnail, loop=overrides.pop("loop", False) is True,
         )  # fmt: skip
         value.update(overrides)
         value["loudness"] = loudness(audio)
@@ -292,6 +296,48 @@ def add_loop(
     return _publish(identifier, root=root, ffmpeg=ffmpeg, stage=stage, replace=replace)
 
 
+def add_variant(
+    url: str, audio: Path, label: str, *, root: Path, ffmpeg: str, replace: bool = False,
+    timed: bool = False,
+) -> tuple[str, str]:  # fmt: skip
+    """Publish a local variant of the video's audio (an off-vocal stem) as `<id>-<label>`.
+
+    `timed` marks a BGM made on one video's clock: the Viewer plays it at the video's time
+    instead of looping it from where it stopped."""
+    source = video_id(url)
+    if not VARIANT_LABEL.fullmatch(label):
+        raise ReplayError(f"Variant label must be lowercase words joined by '-': {label}")
+    identifier = f"{source}-{label}"
+    with opened(audio) as stream:
+        seconds = stream.frames / stream.rate
+
+    def stage(staging: Path) -> tuple[object, Path, Path, dict[str, object]]:
+        metadata = _yt_dlp(
+            url, source,
+            ["--no-simulate", "--skip-download", "--dump-single-json", "--no-overwrites",
+             "--ffmpeg-location", str(Path(ffmpeg).parent),
+             "--write-thumbnail", "--convert-thumbnails", "jpg",
+             "-o", str(staging / "%(title)s [%(id)s].%(ext)s")],
+            METADATA_TIMEOUT_SECONDS,
+        )  # fmt: skip
+        thumbnail = _only(staging, ".jpg")
+        data = record(metadata)
+        title = f"{_text(data, 'title') or source} ({label.replace('-', ' ')})"
+        encoded = _encode(
+            audio, thumbnail, identifier=identifier, ffmpeg=ffmpeg,
+            tags={"title": title, "artist": _channel(data),
+                  "comment": f"{label} of https://www.youtube.com/watch?v={source}"},
+        )  # fmt: skip
+        overrides: dict[str, object] = {
+            "id": identifier, "source": source, "title": title, "duration": seconds
+        }  # fmt: skip
+        if timed:
+            overrides["timed"] = True
+        return metadata, encoded, thumbnail, overrides
+
+    return _publish(identifier, root=root, ffmpeg=ffmpeg, stage=stage, replace=replace)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -306,6 +352,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     looping.add_argument("--root", type=Path, help="default: edits/bgm-library.json or edits")
     looping.add_argument("--ffmpeg", default=shutil.which("ffmpeg") or "ffmpeg")
     looping.add_argument("--replace", action="store_true", help="swap out an existing track")
+    variant = commands.add_parser("add-variant", help="publish a local variant of a video's audio")
+    variant.add_argument("url")
+    variant.add_argument("audio", type=Path, help="PCM WAV, e.g. an off-vocal stem")
+    variant.add_argument("--label", required=True, help="folder suffix and title, e.g. off-vocal")
+    variant.add_argument("--root", type=Path, help="default: edits/bgm-library.json or edits")
+    variant.add_argument("--ffmpeg", default=shutil.which("ffmpeg") or "ffmpeg")
+    variant.add_argument("--replace", action="store_true", help="swap out an existing track")
+    variant.add_argument("--timed", action="store_true", help="made on a video's clock")
     measuring = commands.add_parser("loudness", help="store each track's mean level")
     measuring.add_argument("--root", type=Path, help="default: edits/bgm-library.json or edits")
     measuring.add_argument("--force", action="store_true", help="measure tracks that have one")
@@ -319,6 +373,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         identifier, state = add_loop(
             args.url, args.audio, root=args.root, ffmpeg=args.ffmpeg, replace=args.replace
         )
+        print(json.dumps({"url": args.url, "id": identifier, "status": state}), flush=True)
+        return 0
+    if args.command == "add-variant":
+        identifier, state = add_variant(
+            args.url, args.audio, args.label, root=args.root, ffmpeg=args.ffmpeg,
+            replace=args.replace, timed=args.timed,
+        )  # fmt: skip
         print(json.dumps({"url": args.url, "id": identifier, "status": state}), flush=True)
         return 0
     status = 0

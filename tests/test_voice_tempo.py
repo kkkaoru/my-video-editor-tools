@@ -94,13 +94,18 @@ def test_invalid_plans_are_refused(tmp_path: Path) -> None:
         tempo.run(voice, plan(tmp_path / "e.json", [cut(0, 2_000, 0, 2_000)]), tmp_path / "e")
 
 
-def test_an_output_over_the_wav_limit_is_refused(
+def test_an_output_over_the_wav_limit_is_written_with_placeholder_sizes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     voice = write(tmp_path / "voice.wav", 1_000)
     monkeypatch.setattr(tempo, "MAX_WAVE_BYTES", 100)
-    with pytest.raises(ReplayError, match="4 GiB"):
-        tempo.run(voice, plan(tmp_path / "plan.json", [cut(0, 100, 0, 100)]), tmp_path / "out")
+    receipt = tempo.run(voice, plan(tmp_path / "plan.json", [cut(0, 400, 0, 390)]),
+                        tmp_path / "out")  # fmt: skip
+    movie = tmp_path / "out" / "candidate.wav"
+    # FFmpeg's convention for a WAV past its 32-bit size field: readers resolve it by file size.
+    assert movie.read_bytes()[:8] == b"RIFF\xff\xff\xff\xff"
+    assert repair.pcm(movie).frames == 390
+    assert json.loads(receipt.read_text(encoding="utf-8"))["outputEndSample"] == 390
 
 
 def test_the_cli_replaces_a_render_cut_short(

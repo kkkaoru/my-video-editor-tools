@@ -60,6 +60,23 @@ def test_gate_must_be_positive() -> None:
         residual.flagged([1], gate=0)
 
 
+def test_one_flagged_sample_is_a_moving_object_not_a_residual() -> None:
+    # A caption keeps its colour for consecutive audit samples; a character crossing the band
+    # colours one sample only.
+    assert residual.flagged([0, 40, 0, 80, 90, 0]) == (3, 4)
+    with pytest.raises(ValueError, match="positive"):
+        residual.flagged([1], runs=0)
+
+
+def test_a_recording_without_outlined_captions_lets_no_pink_judge() -> None:
+    # Pink is scene colour there (49 px of background failed four chunks on 2026-11-22, on a
+    # stream whose captions are white boxes with dark text), so the counts stay evidence and
+    # nothing is flagged.
+    assert residual.flagged([49, 49], gate=None) == ()
+    assert residual.flagged([400, 400], gate=None) == ()
+    assert residual.flagged([49, 49]) == (0, 1)
+
+
 def test_a_scene_object_cut_by_caption_glyphs_and_restored_by_the_repair_is_not_counted() -> None:
     # A solid pink object under a white caption line: the glyphs cut it into strips narrower
     # than the opening in the original, and the repair restores it whole.

@@ -49,7 +49,7 @@ def test_above_face_falls_back_to_the_plan_beyond_the_drift() -> None:
     assert [title["basis"] for title in resolved("above-face-no-drift")] == [
         "face", "plan", "face"
     ]  # fmt: skip
-    assert resolved("above-face-no-drift")[1]["y"] == -322.0
+    assert resolved("above-face-no-drift")[1]["y"] == pytest.approx(-282.10873, abs=1e-5)
 
 
 def test_above_face_falls_back_to_the_plan_on_one_side() -> None:
@@ -63,12 +63,12 @@ def test_above_face_keeps_the_margin() -> None:
 
 
 def test_top_reproduces_the_region_top_origin() -> None:
-    assert resolved("top")[0]["y"] == pytest.approx(379.77127, abs=1e-5)
+    assert resolved("top")[0]["y"] == pytest.approx(311.77127, abs=1e-5)
 
 
-def test_bottom_offset_clamps_into_the_canvas() -> None:
+def test_bottom_offset_clamps_into_the_safe_zone() -> None:
     assert resolved("bottom-offset-clamped")[0] == {
-        "x": 960.0, "y": pytest.approx(-510.22873, abs=1e-5), "basis": "mode"
+        "x": 960.0, "y": pytest.approx(-402.22873, abs=1e-5), "basis": "mode"
     }  # fmt: skip
 
 
@@ -93,7 +93,7 @@ def test_a_title_style_sets_its_own_box() -> None:
 def test_above_face_without_faces_keeps_the_plan() -> None:
     assert caption_layout_file.resolve(
         load("caption-plan-v1.json"), {"version": 1, "mode": "aboveFace"}, None
-    )[0] == {"x": -460.0, "y": -404.0, "basis": "plan"}
+    )[0] == {"x": -460.0, "y": pytest.approx(-402.22873, abs=1e-5), "basis": "plan"}
 
 
 def test_resolve_refuses_faces_of_another_canvas() -> None:
@@ -171,7 +171,7 @@ def test_cli_resolve_counts_each_basis(tmp_path: Path, capsys: pytest.CaptureFix
 def test_cli_resolve_lists_titles(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert caption_position.main(["resolve", str(delivery(tmp_path)), "--titles"]) == 0
     assert json.loads(capsys.readouterr().out)["resolved"][0] == {
-        "x": -460.0, "y": -404.0, "basis": "plan"
+        "x": -460.0, "y": pytest.approx(-402.22873, abs=1e-5), "basis": "plan"
     }  # fmt: skip
 
 
@@ -195,6 +195,59 @@ def close(left: list[dict[str, object]], right: object) -> bool:
         and abs(float(str(a["y"])) - b["y"]) <= 1e-6
         for a, b in zip(left, right, strict=True)
     )
+
+
+def test_the_plan_margins_keep_a_block_off_the_top_and_bottom() -> None:
+    plan = load("caption-plan-v1.json")
+    titles = plan["titles"]
+    assert isinstance(titles, list)
+    plan["titles"] = [{**titles[0], "y": 500.0}]
+    layout = {"version": 1, "mode": "plan"}
+    assert caption_layout_file.resolve(plan, layout, None) == [
+        {"x": -460.0, "y": pytest.approx(311.77127, abs=1e-5), "basis": "plan"}
+    ]
+    plan["safeTop"], plan["safeBottom"] = 300, 200
+    assert caption_layout_file.resolve(plan, layout, None)[0]["y"] == pytest.approx(
+        311.77127 - 192, abs=1e-5
+    )
+
+
+def wide_title(plan: dict[str, object], text: str) -> dict[str, object]:
+    """The fixture's first title with ``text``, one onset frame per grapheme."""
+    titles = plan["titles"]
+    assert isinstance(titles, list)
+    return {**titles[0], "text": text, "graphemeFrames": [14] * len(text)}
+
+
+def test_escapes_reports_an_aligned_block_that_leaves_a_margin() -> None:
+    plan = load("caption-plan-v1.json")
+    assert caption_layout_file.escapes(plan, {"version": 1, "mode": "plan"}, None) == []
+    plan["titles"] = [wide_title(plan, "あ" * 14)]
+    found = caption_layout_file.escapes(plan, {"version": 1, "mode": "plan"}, None)
+    assert [title["crossed"] for title in found] == [["left"]]
+    assert found[0]["text"] == "あ" * 14
+
+
+def test_a_block_too_wide_for_the_margins_is_not_an_escape() -> None:
+    plan = load("caption-plan-v1.json")
+    plan["titles"] = [wide_title(plan, "あ" * 40)]
+    assert (
+        caption_layout_file.escapes(plan, {"version": 1, "mode": "plan", "offsetX": -5000.0}, None)
+        == []
+    )
+
+
+def test_cli_check_exits_1_when_a_block_leaves_a_margin(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    movie = delivery(tmp_path)
+    assert caption_position.main(["check", str(movie)]) == 0
+    assert json.loads(capsys.readouterr().out) == {"escapes": 0, "titles": []}
+    plan = load("caption-plan-v1.json")
+    plan["titles"] = [wide_title(plan, "あ" * 14)]
+    (tmp_path / "s.captions.json").write_text(json.dumps(plan), encoding="utf-8")
+    assert caption_position.main(["check", str(movie)]) == 1
+    assert json.loads(capsys.readouterr().out)["escapes"] == 1
 
 
 def test_v2_absent_layout_still_stacks_unassigned_titles() -> None:
@@ -287,3 +340,54 @@ def test_a_plan_without_margins_and_a_left_aligned_title_stay() -> None:
     assert caption_layout_file.inside_safe_zone(490.0, {"text": "あ"}, bare) == 490.0
     left = {"text": "あ", "alignment": "left"}
     assert caption_layout_file.inside_safe_zone(490.0, left, SAFE_PLAN) == 490.0
+
+
+def test_v2_a_boxed_speaker_icon_takes_its_own_box() -> None:
+    plan = load("caption-plan-v2.json")
+    table = plan["speakers"]
+    assert isinstance(table, list)
+    plan["speakers"] = [{**table[0], "iconBox": [10, 20, 100, 120]}, *table[1:]]
+    assert caption_layout_file.speaker_icons(plan) == [
+        {"id": "left", "x": 10, "y": 20, "size": 100, "height": 120, "ring": 0},
+        {"id": "right", "x": 1607, "y": 972, "size": 86, "ring": 2},
+    ]
+
+
+def test_v2_bands_split_at_the_speakers_faces_where_they_give_them() -> None:
+    speakers = [
+        {"id": "left", "name": "L", "colorTop": "#FFFFFF", "colorBottom": "#000000",
+         "laneX": -262.0, "faceLaneX": -250.0},
+        {"id": "right", "name": "R", "colorTop": "#FFFFFF", "colorBottom": "#000000",
+         "laneX": -262.0, "faceLaneX": 250.0},
+    ]  # fmt: skip
+    assert caption_layout_file.bands({"width": 1080, "speakers": speakers}) == {
+        "left": (float("-inf"), 540.0),
+        "right": (540.0, float("inf")),
+    }
+
+
+def test_v2_speakers_sharing_an_x_stack_in_every_mode() -> None:
+    plan = load("caption-plan-v2.json")
+    titles = plan["titles"]
+    assert isinstance(titles, list)
+    rows = [{**titles[0], "x": 0.0}, {**titles[1], "x": 0.0}, {**titles[2], "x": 0.0}]
+    shared = {**plan, "titles": rows}
+    top = caption_layout_file.resolve(shared, {"version": 1, "mode": "top"}, None)
+    assert [round(float(str(item["y"])), 1) for item in top] == [349.6, 265.3, 180.9]
+    kept = caption_layout_file.resolve(shared, {"version": 1, "mode": "plan"}, None)
+    assert [round(float(str(item["y"])), 1) for item in kept] == [-430.0, -345.7, -203.4]
+
+
+def test_v2_stacked_titles_keep_their_icons_clear() -> None:
+    plan = load("caption-plan-v2.json")
+    titles = plan["titles"]
+    assert isinstance(titles, list)
+    rows = [{**titles[0], "x": 0.0}, {**titles[2], "x": 0.0}]
+    span = {"speaker": "left", "box": [100, 880, 80, 190], "startFrame": 10, "endFrame": 60}
+    layout = {"version": 1, "mode": "top"}
+    bare = caption_layout_file.resolve({**plan, "titles": rows}, layout, None)
+    assert [round(float(str(item["y"])), 1) for item in bare] == [349.6, 265.3]
+    iconic = caption_layout_file.resolve(
+        {**plan, "titles": rows, "iconSpans": [span]}, layout, None
+    )
+    assert [round(float(str(item["y"])), 1) for item in iconic] == [349.6, 167.2]

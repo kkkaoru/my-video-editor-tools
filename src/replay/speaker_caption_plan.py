@@ -8,7 +8,8 @@ each speaker's icon pinned beside it (``<movie stem>.speaker-<id>.png``) and the
 
 - **Titles.** A speaker's consecutive cues that grow one text (each starting where the previous
   ends and leading with its whole text) are one revealing title, as ``motion_reveal_stages``
-  chains them: each grapheme appears on the first frame of the stage that shows it. Different
+  chains them: a stage reveals the graphemes it adds across its own speech, so a word of several
+  characters is not one instant. Different
   speakers are never merged. A cue shows on the frames ``ceil(seconds * rate)`` its times start
   and end on, as the ASS burn shows it; a title no frame shows is left out and counted.
 - **Speakers.** ``left``, ``middle`` and ``right`` in lane order with the lanes of
@@ -33,17 +34,19 @@ import argparse
 import hashlib
 import json
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
 
 import regex
 
-from replay import caption_layout_file, caption_plan
+from replay import caption_layout_file, caption_plan, speaker_reconcile
 from replay.caption_native_request import style
 from replay.caption_plan import graphemes, publish_once, read_json, rows
 from replay.core import ReplayError
 from replay.recordings import record
+from replay.speaker_reconcile import DiarizedSegment
 from replay.speaker_subtitles import (
     LANE_FILLS,
     SPEAKER_NAMES,
@@ -62,8 +65,26 @@ STYLE20_FONT_SIZE, STYLE20_STROKE, STYLE20_SHADOW = (
 )  # fmt: skip
 UNASSIGNED_COLOURS = {"gradientTop": "#E4E4E4", "gradientBottom": "#C8C8C8"}
 TABLE_KEYS = frozenset({"id", "name"})
-TABLE_OPTIONAL = frozenset({"color", "icon", "iconSha256"})
+TABLE_OPTIONAL = frozenset({"color", "icon", "iconSha256", caption_plan.ICON_BOX})
 SPEAKERS_SUFFIX = ".srt.speakers.json"
+LANE_WRAP = 12  # characters a lane line holds at the lane font size
+
+
+@dataclass(frozen=True, slots=True)
+class Geometry:
+    """Lanes placed by the caller instead of the 1920 px landscape lanes (a vertical canvas's
+    columns, ``replay.multi_speaker_still``): each speaker's ``laneX``, the font size in canvas
+    pixels, the wrap width in characters, and the top of the title box in canvas pixels (from the
+    canvas top) for speakers and for unassigned titles; ``tops`` gives a speaker a top of its own
+    (rows, one under the other)."""
+
+    lanes: Mapping[str, float] = field(default_factory=dict)
+    font_size: float = LANE_FONT_SIZE
+    wrap: int = LANE_WRAP
+    top: float = 0.0
+    unassigned_top: float = 0.0
+    tops: Mapping[str, float] = field(default_factory=dict)
+    left: bool = False  # speakers' titles start at their lane x (beside an icon), not centred
 
 
 def hex_colour(rgb: Sequence[int]) -> str:
@@ -75,9 +96,10 @@ def lighter(colour: str) -> str:
     return hex_colour([(int(colour[index : index + 2], 16) + 256) // 2 for index in (1, 3, 5)])
 
 
-def lane_style(width: int) -> dict[str, object]:
-    """Style 20 scaled to the lane font size on a ``width``-pixel canvas, in unassigned grey."""
-    size = LANE_FONT_SIZE * width / REFERENCE_WIDTH
+def lane_style(width: int, size: float | None = None) -> dict[str, object]:
+    """Style 20 scaled to the lane font size on a ``width``-pixel canvas (or to ``size``), in
+    unassigned grey."""
+    size = LANE_FONT_SIZE * width / REFERENCE_WIDTH if size is None else size
     scale = size / STYLE20_FONT_SIZE
     return style(font_size=size, stroke_scale=STYLE20_STROKE * scale,
                  shadow_scale=STYLE20_SHADOW * scale, palette=UNASSIGNED_COLOURS)  # fmt: skip
@@ -90,6 +112,11 @@ def lane_base(height: int, size: float) -> float:
     return height / 2 - (
         placed + caption_layout_file.PADDING + caption_layout_file.EM_ASCENT * size
     )
+
+
+def top_base(height: int, size: float, top: float) -> float:
+    """A title's Motion y whose box starts ``top`` pixels below the canvas top (``plan`` mode)."""
+    return height / 2 - (top + caption_layout_file.PADDING + caption_layout_file.EM_ASCENT * size)
 
 
 def speaker_table(value: object, used: set[str]) -> list[dict[str, object]]:
@@ -136,50 +163,85 @@ def chains(cues: Sequence[SpeakerCue]) -> list[list[SpeakerCue]]:
     return grouped
 
 
-def title(chain: list[SpeakerCue], rate: int) -> dict[str, object] | None:
+def title(
+    chain: list[SpeakerCue], rate: int, wrap: int = LANE_WRAP, *, frames: int
+) -> dict[str, object] | None:
     """The chain's revealing title (its final text wrapped as the ASS burn wraps it), or None
-    when no frame shows it."""
-    start, end = frame_of(chain[0].start, rate), frame_of(chain[-1].end, rate)
+    when no frame shows it. It ends by the movie's last frame: sound that ends inside a frame
+    (a clip's audio is not cut on frame bounds) leaves the movie a frame short of it."""
+    start, end = frame_of(chain[0].start, rate), min(frame_of(chain[-1].end, rate), frames)
     if end <= start:
         return None
-    text = wrap_text(clean_text(chain[-1].text))
-    shown = [(graphemes(clean_text(cue.text).replace("\n", "")), frame_of(cue.start, rate))
-             for cue in chain]  # fmt: skip
+    text = wrap_text(clean_text(chain[-1].text), wrap)
+    # A cue reveals the graphemes it adds over its own speech: a word of several characters
+    # is not one instant (the burned path's ``motion_reveal_stages`` spreads a token the same).
+    spoken: list[int] = []
+    previous = 0
+    for cue in chain:
+        length = graphemes(clean_text(cue.text).replace("\n", ""))
+        first, last = frame_of(cue.start, rate), frame_of(cue.end, rate)
+        added = length - previous
+        if added > 0:
+            spoken += [first + (last - first) * step // added for step in range(added)]
+        previous = max(previous, length)
+    shown = spoken or [start]
     onsets: list[int] = []
     count = 0  # graphemes of the flat text placed so far
     for grapheme in regex.findall(r"\X", text):
         if grapheme != "\n":
             count += 1
         # A line break appears with the grapheme before it.
-        onsets.append(next(frame for length, frame in shown if length >= max(count, 1)))
+        onsets.append(shown[min(max(count, 1), len(shown)) - 1])
     onsets = [min(max(frame, start), end - 1) for frame in onsets]
     return {"text": text, "startFrame": start, "endFrame": end, "graphemeFrames": onsets}
 
 
 def build(
-    cues: Sequence[SpeakerCue], table: object, movie: Path, *, burned: bool, ffprobe: str
+    cues: Sequence[SpeakerCue],
+    table: object,
+    movie: Path,
+    *,
+    burned: bool,
+    ffprobe: str,
+    geometry: Geometry | None = None,
 ) -> tuple[dict[str, object], dict[str, Path], int]:
     """The validated version-2 plan of ``movie``, the icon files to pin beside it (by their
-    name there) and how many titles no frame shows."""
+    name there) and how many titles no frame shows. ``geometry`` replaces the landscape lanes."""
     used = {cue.speaker for cue in cues} - {"unassigned"}
     if len(used) < caption_plan.SPEAKERS_VERSION:
         raise ReplayError("Fewer than two speakers: that is a single-speaker plan")
     speakers = speaker_table(table, used)
     width, height, rate, frames = caption_plan.probed(movie, ffprobe)
-    common = lane_style(width)
-    base = lane_base(height, float(str(common["fontSize"])))
+    common = lane_style(width, None if geometry is None else geometry.font_size)
+    size = float(str(common["fontSize"]))
+    base = lane_base(height, size)
+    bases: dict[str, float] = {}
+    unassigned = base
     lanes = {str(item["id"]): (STYLES[str(item["id"])][0] - REFERENCE_WIDTH / 2)
              * width / REFERENCE_WIDTH for item in speakers}  # fmt: skip
+    wrap = LANE_WRAP
+    aligned = geometry is not None and geometry.left
+    if geometry is not None:
+        if set(geometry.lanes) != set(lanes):
+            raise ReplayError("The geometry places each speaker of the table")
+        lanes = {lane: float(geometry.lanes[lane]) for lane in lanes}
+        base = top_base(height, size, geometry.top)
+        bases = {lane: top_base(height, size, top) for lane, top in geometry.tops.items()}
+        unassigned = top_base(height, size, geometry.unassigned_top)
+        wrap = geometry.wrap
     titles: list[dict[str, object]] = []
     dropped = 0
     for speaker in [*LANES, "unassigned"]:
         for chain in chains([cue for cue in cues if cue.speaker == speaker]):
-            shown = title(chain, rate)
+            shown = title(chain, rate, wrap, frames=frames)
             if shown is None:
                 dropped += 1
                 continue
-            titles.append({**shown, "x": lanes.get(speaker, 0.0), "y": base,
-                           **({"speaker": speaker} if speaker in lanes else {})})  # fmt: skip
+            titles.append({**shown, "x": lanes.get(speaker, 0.0),
+                           "y": bases.get(speaker, base) if speaker in lanes else unassigned,
+                           **({"speaker": speaker} if speaker in lanes else {}),
+                           **({"alignment": "left"} if aligned and speaker in lanes
+                              else {})})  # fmt: skip
     titles.sort(key=lambda item: int(str(item["startFrame"])))  # stable: lane order on ties
     icons: dict[str, Path] = {}
     table_out: list[dict[str, object]] = []
@@ -192,6 +254,8 @@ def build(
             name = f"{movie.stem}.speaker-{lane}.png"
             icons[name] = Path(str(item["icon"]))
             entry |= {"icon": name, "iconSha256": item["iconSha256"]}
+            if caption_plan.ICON_BOX in item:
+                entry[caption_plan.ICON_BOX] = item[caption_plan.ICON_BOX]
         table_out.append(entry)
     plan = caption_plan.validate({
         "version": caption_plan.SPEAKERS_VERSION, "clock": caption_plan.CLOCK,
@@ -201,6 +265,51 @@ def build(
         "speakers": table_out, caption_plan.REVISION_KEY: caption_plan.REVISION,
     })  # fmt: skip
     return plan, icons, dropped
+
+
+def recoloured(
+    plan: dict[str, object],
+    segments: tuple[DiarizedSegment, ...],
+    cuts: tuple[tuple[int, int], ...],
+) -> dict[str, object] | None:
+    """``plan`` (version 1) with each title's diarized speaker and the speakers' own colours
+    (version 2), or None when the diarization names fewer than two voices.
+
+    A title takes the only voice covering most of it. The voices take the lanes in the order they
+    first speak; a diarization of more than three leaves the rest unassigned (grey), the lanes
+    ``speaker_subtitles.STYLES`` gives.
+    """
+    if plan.get("version") != caption_plan.VERSION:
+        return None
+    rate = caption_plan.integer(plan["rate"], "rate")
+    lanes: dict[int, str] = {}
+    titles: list[dict[str, object]] = []
+    for item in caption_plan.rows(plan["titles"], "titles"):
+        start = caption_plan.integer(item["startFrame"], "startFrame") / rate
+        end = caption_plan.integer(item["endFrame"], "endFrame") / rate
+        number = speaker_reconcile.dominant_speaker(
+            speaker_reconcile.source_seconds(start, cuts),
+            speaker_reconcile.source_seconds(end, cuts),
+            segments,
+        )
+        lane = lanes.get(number) if number is not None else None
+        if number is not None and lane is None and len(lanes) < len(LANES):
+            lane = lanes[number] = LANES[len(lanes)]
+        titles.append({**item, **({"speaker": lane} if lane else {})})
+    if len(lanes) < caption_plan.SPEAKERS_VERSION:
+        return None
+    width = caption_plan.integer(plan["width"], "width")
+    table = [
+        {"id": lane, "name": SPEAKER_NAMES[lane],
+         "colorTop": lighter(hex_colour(LANE_FILLS[lane])),
+         "colorBottom": hex_colour(LANE_FILLS[lane]),
+         "laneX": (STYLES[lane][0] - REFERENCE_WIDTH / 2) * width / REFERENCE_WIDTH}
+        for lane in LANES if lane in lanes.values()
+    ]  # fmt: skip
+    return caption_plan.validate({
+        **{key: value for key, value in plan.items() if key != "titles"},
+        "version": caption_plan.SPEAKERS_VERSION, "titles": titles, "speakers": table,
+    })  # fmt: skip
 
 
 def speakers_json(plan: dict[str, object]) -> dict[str, object]:

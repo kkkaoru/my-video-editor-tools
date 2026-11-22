@@ -65,7 +65,13 @@ Fetch = Callable[[urllib.request.Request], dict[str, object]]
 
 def delivery(pipeline: Pipeline) -> Path:
     """The current movie (``<deliveryRoot>/<recording>/revisions/<rev>/delivery/<name>.mp4``):
-    the verified master once it replaced the publication, which then no longer holds the movie."""
+    the speech edit once it replaced the master (``replay.speech_edit``), else the verified master
+    once it replaced the publication, which then no longer holds the movie."""
+    edited = pipeline.steps / "speech-edit.json"
+    if edited.is_file():
+        made = record(json.loads(edited.read_text(encoding="utf-8"))["outputs"])
+        if "delivery" in made:
+            return Path(str(made["delivery"]))
     master = pipeline.steps / "youtube-master.json"
     if master.is_file():
         outputs = record(json.loads(master.read_text(encoding="utf-8"))["outputs"])
@@ -128,14 +134,18 @@ def upload_original(pipeline: Pipeline, run: Runner) -> dict[str, object]:
 
 def earlier_delivery(edit_root: Path) -> bool:
     """Whether a delivery of the recording exists already (a redo, 2026-11-03 eWgX9jkjNpA): the
-    catalog then lists the original under that delivery, never as an entry of its own."""
+    catalog then lists the original under that delivery, never as an entry of its own.
+
+    The delivery folder is what counts: an old movie may be cleaned or offloaded by now while
+    its transcripts stay beside it.
+    """
     config = edit_root / "edit-config.json"
     storage = (
         json.loads(config.read_text(encoding="utf-8")).get("storage_root")
         if config.is_file()
         else None
     )
-    return isinstance(storage, str) and any(Path(storage).glob("revisions/*/delivery/*.mp4"))
+    return isinstance(storage, str) and any(Path(storage).glob("revisions/*/delivery/*"))
 
 
 def gate(pipeline: Pipeline) -> dict[str, object]:
@@ -362,9 +372,15 @@ def clips(pipeline: Pipeline, run: Runner, *, fetch: Fetch = _fetch) -> dict[str
     """
     if video_config.value(pipeline.path_of("editRoot"), "clips", True) is False:
         return {"skipped": "video-config.json clips: false"}
+    return stored_clips(pipeline, run, delivery(pipeline).stem, pipeline.logs / "clips.log", fetch)
+
+
+def stored_clips(
+    pipeline: Pipeline, run: Runner, video: str, log: Path, fetch: Fetch
+) -> dict[str, object]:
+    """Compute ``video``'s clip points on the Mac; the viewer must then report them ready."""
     domain, token = _viewer()
-    video = delivery(pipeline).stem
-    _compute_clips(pipeline, run, video, pipeline.logs / "clips.log")
+    _compute_clips(pipeline, run, video, log)
     headers = {"Authorization": f"Bearer {token}", "User-Agent": USER_AGENT}
     answer = fetch(
         urllib.request.Request(f"https://{domain}/api/clips/{video}.json", headers=headers)
@@ -376,3 +392,30 @@ def clips(pipeline: Pipeline, run: Runner, *, fetch: Fetch = _fetch) -> dict[str
         )
     found = record(answer.get("record")).get("clips")
     return {"video": video, "clips": len(found) if isinstance(found, list) else 0}
+
+
+def refreshed(
+    pipeline: Pipeline, run: Runner, movie: Path, *, fetch: Fetch = _fetch
+) -> dict[str, object]:
+    """What the viewers read of a movie that replaced the delivery (``replay.speech_edit``), made
+    again on its clock: its excitement levels, summary, upload, HLS ladder and clip points."""
+    srt, logs = movie.with_suffix(".srt"), pipeline.logs
+    seconds = duration(movie, pipeline.text("ffprobe"))
+    run(
+        module(pipeline, "excitement", "build", "--transcript", str(srt),
+               "--duration", f"{seconds:.3f}", "--movie", str(movie)),
+        logs / "speech-edit-excitement.log",
+    )  # fmt: skip
+    library = movie.parents[4]
+    run([str(SUMMARY_CLI), "generate", "--library", str(library), "--transcript", str(srt)],
+        logs / "speech-edit-summary.log")  # fmt: skip
+    sync(run, logs / "speech-edit-upload.log", "--only", movie.stem)
+    require_uploaded(movie.stem, movie, root=pipeline.path_of("editRoot"))
+    encode_hls(run, movie, logs / "speech-edit-hls-encode.log")
+    run(
+        [_bun(), str(WEB_VIEWER / "src" / "bin" / "hls.ts"), movie.stem],
+        logs / "speech-edit-hls.log",
+    )
+    if video_config.value(pipeline.path_of("editRoot"), "clips", True) is False:
+        return {"clips": {"skipped": "video-config.json clips: false"}}
+    return {"clips": stored_clips(pipeline, run, movie.stem, logs / "speech-edit-clips.log", fetch)}

@@ -34,6 +34,7 @@ NO_BANDS = "No variable Japanese subtitle bands"
 # The reason the delivery gate accepts for an uncaptioned source.
 REASON = NO_CAPTION_BAND
 CROPPED = "source-captions-left-out-by-the-layout"
+KEPT = "source-captions-kept-by-choice"
 
 
 def pin(path: Path) -> dict[str, str]:
@@ -113,7 +114,6 @@ def left_out(edit_root: Path, root: Path) -> dict[str, str] | None:
 
 
 def layout_failure(recorded: Mapping[str, object]) -> str | None:
-    """Why a recorded layout no longer leaves the captions out, or ``None``."""
     try:
         loaded = video_config.load(Path(str(recorded.get("editRoot"))))
         current = record(loaded).get("orientation")
@@ -125,6 +125,34 @@ def layout_failure(recorded: Mapping[str, object]) -> str | None:
     return None
 
 
+def kept(edit_root: Path, root: Path) -> dict[str, str] | None:
+    """The pinned summary of a recording whose caption removal is switched off; None otherwise.
+
+    The intake lets a recording keep its source captions (``video-config.json``
+    ``cleanup.sourceCaptions: false``). Such a recording needs no survey and no mask: the cleanup
+    composes the source unchanged, and the delivery gate accepts the recorded choice only while
+    the configuration still makes it.
+    """
+    present, cleanup = video_config.setting(edit_root, "cleanup")
+    if not present or not isinstance(cleanup, dict) or cleanup.get("sourceCaptions") is not False:
+        return None
+    summary_path = root / "summary.json"
+    if not summary_path.exists():
+        root.mkdir(mode=0o700, exist_ok=True)
+        document = {"version": 1, "reason": KEPT, "editRoot": str(edit_root)}
+        summary_path.write_text(json.dumps(document, indent=1) + "\n", encoding="utf-8")
+    return pin(summary_path)
+
+
+def choice_failure(recorded: Mapping[str, object]) -> str | None:
+    """Why a recorded choice to keep the source captions no longer holds, or ``None``."""
+    edit_root = Path(str(recorded.get("editRoot")))
+    present, cleanup = video_config.setting(edit_root, "cleanup")
+    if not present or not isinstance(cleanup, dict) or cleanup.get("sourceCaptions") is not False:
+        return "the recording now removes its source captions"
+    return None
+
+
 def verify(pinned: Mapping[str, object]) -> str | None:
     """Why a pinned absence summary no longer holds, or ``None`` when the full check passes."""
     path = Path(str(pinned.get("path")))
@@ -133,6 +161,8 @@ def verify(pinned: Mapping[str, object]) -> str | None:
     recorded = record(json.loads(path.read_text(encoding="utf-8")))
     if recorded.get("reason") == CROPPED:
         return layout_failure(recorded)
+    if recorded.get("reason") == KEPT:
+        return choice_failure(recorded)
     request = Path(str(record(recorded.get("request")).get("path")))
     try:
         measured = summary(request, Path(str(recorded.get("survey"))), verified=band_free)

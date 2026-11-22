@@ -48,12 +48,13 @@ movie for titles with no voice under them. The old files are replaced with no ba
 import argparse
 import bisect
 import difflib
+import itertools
 import json
 import math
 import re
 import subprocess
 import sys
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import accumulate
 from pathlib import Path
@@ -84,6 +85,7 @@ WORD_SHARE = 0.8  # of a piece's sightings that follow the same piece
 DEPENDENT_PARTS = frozenset({"助詞", "助動詞"})
 GEMINATES = ("っ", "ッ")  # a sokuon belongs to the kana after it
 MAX_LINES = 2
+THREE_LINES = 3  # a run allowing this many lines may wrap a page twice (two-speaker rows)
 # Page cost weights, the transcribe app's (``captions.rs``): only their order matters much. A page
 # ends at a clause rather than a particle, at a particle rather than mid-phrase, and it breaks a
 # word only when nothing else fits.
@@ -105,6 +107,7 @@ FLASH_COST = 30.0
 FAST_PAGE_COST = 3.0
 FASTEST_PAGE_COST = 20.0
 OVERLONG_PAGE_COST = 100.0
+SPLIT_LINE_COST = 40.0  # above FLASH_COST: a short page reads better than a word split over lines
 FORCED_PAGE_COST = 1000.0
 LINE_EMS_PER_COST = 4.0  # full-width characters of imbalance a line break accepts per unit of cost
 STRAY_GRAPHEMES = 2
@@ -120,6 +123,10 @@ KEPT_BREAK_CREDIT = 2.0
 # A page should hold one sentence: this outweighs a page's own cost, not a flash or a stray page.
 SENTENCE_INSIDE_COST = 3.0
 SENTENCE_MARGIN = 3  # graphemes from a page's edge within which a sentence end is the page's end
+PREDICATE_PARTS = frozenset({"動詞", "形容詞"})
+INFLECTING = frozenset({"動詞", "形容詞", "助動詞"})
+OPEN_FORMS = ("未然", "連用", "仮定")  # forms an ending still follows
+LINE_TIERS = (0.0, 1.0, 2.0)  # a phrase end, one leaving a stray line, any break that fits
 OPENING_PARTS = frozenset({"連体詞", "接頭詞"})  # they read with what follows ("そんな|時間")
 VOICE_NOISE = "-50dB"  # what counts as no voice for ``audit --voice``, above any BGM-free room
 # Kana said twice around a slip ("たいんたい"), but not two beats said on ("ゆるりゆるり").
@@ -168,6 +175,7 @@ class SpeechRun:
     size: float
     width: float
     rate: int
+    lines: int = MAX_LINES  # the most lines a page may wrap into
 
 
 def revision(plan: dict[str, object]) -> int:
@@ -474,6 +482,135 @@ def onset_frames(title: dict[str, object]) -> list[int]:
     return [int(str(frame)) for frame in caption_plan.rows_of(title["graphemeFrames"])]
 
 
+def plan_on_onsets(plan: dict[str, object], onsets: Path) -> dict[str, object]:
+    """``plan`` with its graphemes on the measured onsets in ``onsets``."""
+    document = record(json.loads(onsets.read_text(encoding="utf-8")))
+    tokens = document.get("tokens")
+    if not isinstance(tokens, list) or not tokens:
+        raise ReplayError(f"{onsets} has no speech tokens")
+    rate = caption_plan.integer(plan["rate"], "rate")
+    frames = caption_plan.integer(plan["frames"], "frames")
+    titles = timed_to_onsets(
+        caption_plan.rows(plan["titles"], "titles"),
+        [record(token) for token in tokens],
+        rate=rate,
+        frames=frames,
+    )
+    return caption_plan.validate({**plan, "titles": titles})
+
+
+def timed_to_onsets(
+    titles: Sequence[dict[str, object]],
+    tokens: Sequence[Mapping[str, object]],
+    *,
+    rate: int,
+    frames: int,
+) -> list[dict[str, object]]:
+    """Each grapheme on the measured onset of the same character.
+
+    Paging keeps a token's start for every character in it, so a caption appears before or after
+    the voice. A character the onsets do not contain keeps its frame. A title never overlaps the
+    next, and no grapheme leaves its title.
+    """
+    shown = [dict(title) for title in titles]
+    placed = _onset_places(shown, tokens, rate, LONGEST_CUE_SHIFT_SECONDS)
+    for index, title in enumerate(shown):
+        own = onset_frames(title)
+        moved = [placed.get((index, slot), frame) for slot, frame in enumerate(own)]
+        title["graphemeFrames"] = _filled(graphemes(str(title["text"])), moved)
+    return _fitted(shown, frames)
+
+
+def _onset_places(
+    titles: Sequence[dict[str, object]],
+    tokens: Sequence[Mapping[str, object]],
+    rate: int,
+    reach: float,
+) -> dict[tuple[int, int], int]:
+    slots: list[tuple[int, int, str, int]] = []
+    for index, title in enumerate(titles):
+        frames = onset_frames(title)
+        for slot, mark in enumerate(graphemes(str(title["text"]))):
+            if mark != "\n":
+                slots.append((index, slot, mark, frames[slot]))
+    heard = [str(record(token)["text"]) for token in tokens]
+    times = [float(str(record(token)["start"])) for token in tokens]
+    places: dict[tuple[int, int], int] = {}
+    limit = round(reach * rate)
+    matcher = difflib.SequenceMatcher(
+        None, [mark for _, _, mark, _ in slots], heard, autojunk=False
+    )
+    for tag, left, right, low, _high in matcher.get_opcodes():
+        if tag != "equal":
+            continue
+        for step in range(right - left):
+            index, slot, _, frame = slots[left + step]
+            onset = round(times[low + step] * rate)
+            if abs(onset - frame) <= limit:
+                places[(index, slot)] = onset
+    return places
+
+
+def _filled(marks: Sequence[str], frames: list[int]) -> list[int]:
+    """A line break takes the next character's onset, else the previous one."""
+    filled = list(frames)
+    for slot, mark in enumerate(marks):
+        if mark != "\n":
+            continue
+        following = next((frame for frame in filled[slot + 1 :] if frame >= 0), None)
+        previous = next((frame for frame in reversed(filled[:slot]) if frame >= 0), None)
+        filled[slot] = following if following is not None else (previous or 0)
+    return filled
+
+
+def _fitted(titles: list[dict[str, object]], frames: int) -> list[dict[str, object]]:
+    """Titles in order, each grapheme inside its title, none overlapping the next."""
+    previous_end = 0
+    for title in titles:
+        own = onset_frames(title)
+        measured = min(own)
+        if measured < previous_end:
+            _close_previous(titles, title, measured)
+            previous_end = measured
+        start = min(max(measured, previous_end), frames - 2)
+        shifted = [max(frame, start) for frame in own]
+        monotonic: list[int] = []
+        for frame in shifted:
+            monotonic.append(frame if not monotonic else max(frame, monotonic[-1]))
+        end = min(max(int(str(title["endFrame"])), monotonic[-1] + 1, start + 1), frames)
+        title["graphemeFrames"] = [min(frame, end - 1) for frame in monotonic]
+        title["startFrame"] = start
+        title["endFrame"] = end
+        previous_end = end
+    for index in range(1, len(titles)):
+        previous, title = titles[index - 1], titles[index]
+        start = int(str(title["startFrame"]))
+        if start >= int(str(previous["endFrame"])):
+            continue
+        if start > int(str(previous["startFrame"])):
+            previous["endFrame"] = start
+            previous["graphemeFrames"] = [min(frame, start - 1) for frame in onset_frames(previous)]
+            continue
+        start = int(str(previous["endFrame"]))
+        end = max(int(str(title["endFrame"])), start + 1)
+        title["startFrame"] = start
+        title["endFrame"] = min(end, frames)
+        title["graphemeFrames"] = [
+            min(max(frame, start), int(str(title["endFrame"])) - 1) for frame in onset_frames(title)
+        ]
+    return titles
+
+
+def _close_previous(titles: Sequence[dict[str, object]], title: dict[str, object], at: int) -> None:
+    """End the title before ``title`` at ``at`` when that still leaves it a frame."""
+    index = titles.index(title)
+    if index == 0 or at <= int(str(titles[index - 1]["startFrame"])):
+        return
+    previous = titles[index - 1]
+    previous["endFrame"] = at
+    previous["graphemeFrames"] = [min(frame, at - 1) for frame in onset_frames(previous)]
+
+
 def voice_aligned(
     titles: Sequence[dict[str, object]], voice: VoiceMap, rate: int
 ) -> list[dict[str, object]]:
@@ -570,10 +707,23 @@ def morpheme_cost(
     if caption_linguistics.KATAKANA_PAIR.fullmatch(tail[0][-1] + item[0][0]):
         return KATAKANA_COST
     # A leaning word follows anything often ("ます|ようこそ"): only content words measure as one.
-    measured = not leans(tail[1]) and reads_as_one(tail[0], item[0], words)
+    # A predicate the dictionary knows starts its own phrase however often the same word comes
+    # before it ("いっぱい|食べ" said three times is no unknown word).
+    predicate = item[1][0] in PREDICATE_PARTS and feature_part(item[1], 1) == "自立"
+    measured = not leans(tail[1]) and not predicate and reads_as_one(tail[0], item[0], words)
     if measured or not (phrase or leans(item[1])):
         return WORD_COST
+    # An inflected word's ending is the same word ("くれ|てる", "ござい|ます", "お待た|せ").
+    if (
+        leans(item[1])
+        and tail[1][0] in INFLECTING
+        and feature_part(tail[1], 5).startswith(OPEN_FORMS)
+    ):
+        return WORD_COST
     if not phrase or leans(item[1]) or tail[0].endswith(GEMINATES):
+        return LEANING_COST
+    # A one-grapheme noun before a noun is the compound's head ("黒|胡椒", "生|ハム"), not a phrase.
+    if tail[1][0] == item[1][0] == "名詞" and len(graphemes(tail[0])) == 1:
         return LEANING_COST
     return phrase_cost(tail[1], item[1])
 
@@ -649,8 +799,9 @@ def speech_run(
     size: float,
     width: float,
     rate: int,
+    lines: int = MAX_LINES,
 ) -> SpeechRun:
-    """``titles`` as one sequence of graphemes, ready to page."""
+    """``titles`` as one sequence of graphemes, ready to page into at most ``lines`` lines."""
     onsets = [
         (mark, frame, at) for at, title in enumerate(titles) for mark, frame in page_onsets(title)
     ]
@@ -669,6 +820,7 @@ def speech_run(
         size=size,
         width=width,
         rate=rate,
+        lines=lines,
     )
 
 
@@ -690,24 +842,82 @@ def wrap_point(run: SpeechRun, start: int, end: int) -> int | None:
         return None
     best, chosen = (math.inf, math.inf), None
     for point in range(start + 1, end):
-        first, stop = inked(run, start, point)
-        second, last = inked(run, point, end)
-        left, right = run.widths[stop] - run.widths[first], run.widths[last] - run.widths[second]
-        score = (
-            line_tier(run, point, (stop - first, last - second)),
-            abs(left - right) / run.size + run.costs[point] * LINE_EMS_PER_COST,
-        )
-        if max(left, right) <= run.width and score < best:
+        score = two_line_score(run, start, point, end)
+        if score is not None and score < best:
             best, chosen = score, point
     return chosen
+
+
+def two_line_score(run: SpeechRun, start: int, point: int, end: int) -> tuple[float, float] | None:
+    """How a wrap before ``point`` reads (line tier, then imbalance and how badly the break reads),
+    or None when a line is too wide."""
+    first, stop = inked(run, start, point)
+    second, last = inked(run, point, end)
+    left, right = run.widths[stop] - run.widths[first], run.widths[last] - run.widths[second]
+    if max(left, right) > run.width:
+        return None
+    return (
+        line_tier(run, point, (stop - first, last - second)),
+        abs(left - right) / run.size + run.costs[point] * LINE_EMS_PER_COST,
+    )
+
+
+def wrap_points(run: SpeechRun, start: int, end: int) -> tuple[int, ...] | None:
+    """Where a page wraps: () when one line fits, two lines as ``wrap_point`` wraps them, else,
+    when the run allows three, the break pair weighing worst line tier, then imbalance and how
+    badly the breaks read; None when no allowed lines hold it. Two lines that must break inside a
+    word ("かしす/みるく") give way to three that read better."""
+    two = wrap_point(run, start, end)
+    if two == 0:
+        return ()
+    if run.lines < THREE_LINES or run.widths[end] - run.widths[start] > (
+        run.lines * run.width + run.size
+    ):
+        return None if two is None else (two,)
+    scored = None if two is None else two_line_score(run, start, two, end)
+    three = (
+        None if scored is not None and scored[0] < LINE_TIERS[-1] else three_lines(run, start, end)
+    )
+    if two is not None and (three is None or scored is None or three[0] >= scored):
+        return (two,)
+    return None if three is None else three[1]
+
+
+def three_lines(
+    run: SpeechRun, start: int, end: int
+) -> tuple[tuple[float, float], tuple[int, int]] | None:
+    """The best pair of breaks wrapping graphemes ``start`` to ``end`` into three lines, with how
+    it reads (worst line tier, then imbalance and how badly the breaks read)."""
+    best, chosen = (math.inf, math.inf), None
+    for first_break in range(start + 1, end - 1):
+        for second_break in range(first_break + 1, end):
+            spans = [
+                inked(run, *edge)
+                for edge in ((start, first_break), (first_break, second_break), (second_break, end))
+            ]
+            wide = [run.widths[stop] - run.widths[begin] for begin, stop in spans]
+            if max(wide) > run.width or min(stop - begin for begin, stop in spans) == 0:
+                continue
+            counts = [stop - begin for begin, stop in spans]
+            score = (
+                max(
+                    line_tier(run, first_break, (counts[0], counts[1])),
+                    line_tier(run, second_break, (counts[1], counts[2])),
+                ),
+                (max(wide) - min(wide)) / run.size
+                + (run.costs[first_break] + run.costs[second_break]) * LINE_EMS_PER_COST,
+            )
+            if score < best:
+                best, chosen = score, (first_break, second_break)
+    return None if chosen is None else (best, chosen)
 
 
 def line_tier(run: SpeechRun, point: int, counts: tuple[int, int]) -> float:
     """How far a line break is from the best kind, whatever the balance: a phrase end with no stray
     line, then a phrase end, then anything that fits ("長い/んだよ" only when nothing else does)."""
     if run.costs[point] >= LEANING_COST:
-        return 2.0
-    return 1.0 if min(counts) <= STRAY_GRAPHEMES else 0.0
+        return LINE_TIERS[2]
+    return LINE_TIERS[1] if min(counts) <= STRAY_GRAPHEMES else LINE_TIERS[0]
 
 
 def page_cost(run: SpeechRun, span: tuple[int, int]) -> float:
@@ -716,9 +926,9 @@ def page_cost(run: SpeechRun, span: tuple[int, int]) -> float:
     start, end = inked(run, *span)
     if start == end:
         return 0.0
-    point = wrap_point(run, start, end)
+    points = wrap_points(run, start, end)
     wide = run.widths[end] - run.widths[start]
-    if point is None:
+    if points is None:
         return FORCED_PAGE_COST + wide / run.size
     count = sum(1 for mark in run.marks[start:end] if mark.strip())
     seconds = (run.frames[end - 1] - run.frames[start]) / run.rate
@@ -735,8 +945,14 @@ def page_cost(run: SpeechRun, span: tuple[int, int]) -> float:
         + (FLASH_COST if (closes - run.frames[start]) / run.rate < SHORTEST_PAGE_SECONDS else 0.0)
         + min(max(speed / FAST_READING - 1.0, 0.0) * FAST_PAGE_COST, FASTEST_PAGE_COST)
         + (OVERLONG_PAGE_COST if seconds > LONGEST_PAGE_SECONDS else 0.0)
-        + (run.costs[point] if point and run.costs[point] >= LEANING_COST else 0.0)
-        + (TINY_PAGE_COST if point and stray_line(run, (start, end), point) else 0.0)
+        + sum(
+            max(run.costs[point], SPLIT_LINE_COST)
+            if run.costs[point] >= WORD_COST
+            else run.costs[point]
+            for point in points
+            if run.costs[point] >= LEANING_COST
+        )
+        + (TINY_PAGE_COST if stray_lines(run, (start, end), points) else 0.0)
         + SENTENCE_INSIDE_COST * sentence_ends_inside(run, start, end)
     )
 
@@ -755,10 +971,11 @@ def sentence_ends_inside(run: SpeechRun, start: int, end: int) -> int:
     )
 
 
-def stray_line(run: SpeechRun, span: tuple[int, int], point: int) -> bool:
-    first, stop = inked(run, span[0], point)
-    second, last = inked(run, point, span[1])
-    return min(stop - first, last - second) <= STRAY_GRAPHEMES
+def stray_lines(run: SpeechRun, span: tuple[int, int], points: Sequence[int]) -> bool:
+    """Whether a wrapped page has a line of a grapheme or two."""
+    edges = [span[0], *points, span[1]]
+    lines = [inked(run, begin, stop) for begin, stop in itertools.pairwise(edges)]
+    return bool(points) and min(stop - begin for begin, stop in lines) <= STRAY_GRAPHEMES
 
 
 def break_cost(run: SpeechRun, point: int) -> float:
@@ -786,7 +1003,7 @@ def page_spans(run: SpeechRun) -> list[tuple[int, int]]:
         if stop == math.inf:
             continue
         for start in range(end - 1, -1, -1):
-            too_wide = run.widths[end] - run.widths[start] > MAX_LINES * run.width + run.size
+            too_wide = run.widths[end] - run.widths[start] > run.lines * run.width + run.size
             if too_wide and best[end] < math.inf:
                 break
             if best[start] == math.inf:
@@ -802,16 +1019,22 @@ def page_spans(run: SpeechRun) -> list[tuple[int, int]]:
     return spans[::-1]
 
 
-def shown_page(run: SpeechRun, span: tuple[int, int], point: int) -> dict[str, object]:
-    """The page for ``span``, wrapped at ``point``, its last line where its last title's was."""
+def shown_page(run: SpeechRun, span: tuple[int, int], points: Sequence[int]) -> dict[str, object]:
+    """The page for ``span``, wrapped at ``points``, its last line where its last title's was."""
     start, end = inked(run, *span)
     last = run.titles[run.source[end - 1]]
     marks, frames = run.marks[start:end], run.frames[start:end]
-    if point:
-        first, stop = inked(run, start, point)
-        second, final = inked(run, point, end)
-        marks = [*run.marks[first:stop], "\n", *run.marks[second:final]]
-        frames = [*run.frames[first:stop], run.frames[second], *run.frames[second:final]]
+    if points:
+        lines = [
+            inked(run, begin, stop) for begin, stop in itertools.pairwise([start, *points, end])
+        ]
+        marks, frames = [], []
+        for begin, stop in lines:
+            if marks:
+                marks.append("\n")
+                frames.append(run.frames[begin])
+            marks += run.marks[begin:stop]
+            frames += run.frames[begin:stop]
     text = "".join(marks)
     begins = (
         run.titles[run.source[start]]["startFrame"] if start in run.starts else run.frames[start]
@@ -835,21 +1058,22 @@ def natural_pages(
     width: float,
     rate: int,
     terms: Sequence[str] = (),
+    lines: int = MAX_LINES,
 ) -> list[dict[str, object]]:
-    """The titles paged and wrapped anew, speech run by speech run, at natural breaks; a run with a
-    page that nothing can wrap stays as it was."""
+    """The titles paged and wrapped anew, speech run by speech run, at natural breaks into at most
+    ``lines`` lines; a run with a page that nothing can wrap stays as it was."""
     words = "".join(unspaced(str(title["text"])) for title in titles)
     result: list[dict[str, object]] = []
     for titles_run in speech_runs(titles, rate):
         size = float(str(record(titles_run[0].get("style", style))["fontSize"]))
-        run = speech_run(titles_run, words, terms, size=size, width=width, rate=rate)
+        run = speech_run(titles_run, words, terms, size=size, width=width, rate=rate, lines=lines)
         spans = [span for span in page_spans(run) if inked(run, *span)[0] < inked(run, *span)[1]]
-        points = [wrap_point(run, *inked(run, *span)) for span in spans]
-        if None in points:
+        wraps = [wrap_points(run, *inked(run, *span)) for span in spans]
+        if None in wraps:
             result += titles_run
             continue
         result += [
-            shown_page(run, span, point or 0) for span, point in zip(spans, points, strict=True)
+            shown_page(run, span, points or ()) for span, points in zip(spans, wraps, strict=True)
         ]
     return result
 
@@ -1121,9 +1345,14 @@ def cues_on_voice(
             continue
         frame = min(near, key=lambda f: abs(f / rate - begin))
         result[index] = (f"{srt_stamp(frame, rate)} --> {times.split(' --> ')[1]}", text)
-        if index and cue_seconds(result[index - 1][0].split(" --> ")[1]) > frame / rate:
-            opening = result[index - 1][0].split(" --> ")[0]
-            result[index - 1] = (f"{opening} --> {srt_stamp(frame, rate)}", result[index - 1][1])
+        if index == 0:
+            continue
+        opening, _, closing = result[index - 1][0].partition(" --> ")
+        # Pulling the previous end before its own start makes the SRT unreadable, so the
+        # whole movie drops out of the library.
+        if cue_seconds(closing) <= frame / rate or cue_seconds(opening) > frame / rate:
+            continue
+        result[index - 1] = (f"{opening} --> {srt_stamp(frame, rate)}", result[index - 1][1])
     return result
 
 
@@ -1299,7 +1528,7 @@ def page_title(
     point = wrap_point(run, 0, len(marks)) if line is None else line
     if point is None:
         raise ReplayError(f"No two lines hold {''.join(marks)!r}")
-    return shown_page(run, (0, len(marks)), point)
+    return shown_page(run, (0, len(marks)), (point,) if point else ())
 
 
 @dataclass(frozen=True)

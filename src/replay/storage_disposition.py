@@ -42,6 +42,7 @@ KEEP_NAMES = frozenset(
         "node_modules",
         "sounds",
         "bgm-library",
+        "jingle-library",
     }
 )
 PROXY_NAME = "source-proxy-native-clock.mp4"

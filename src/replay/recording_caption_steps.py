@@ -51,7 +51,7 @@ import json
 import shutil
 import sysconfig
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -66,6 +66,10 @@ from replay import (
     caption_revision,
     caption_safe_zone,
     r2_fetch,
+    speaker_caption_plan,
+    speaker_reconcile,
+    speech_edit,
+    speech_edit_evidence,
     video_config,
     voice_remux,
     youtube_channels,
@@ -82,7 +86,7 @@ from replay.caption_compose import (
     packet_count,
     voice,
 )
-from replay.core import ReplayError
+from replay.core import ReplayError, write_private_text
 from replay.delivery_audio import input_command
 from replay.edit_completion import load_config
 from replay.recording_steps import Graph, Pipeline, Runner, module, pin, sha256, workflow
@@ -142,6 +146,7 @@ UNCAPTIONED_PARTS = "uncaptioned-parts.json"  # compose's empty part list
 DEFAULT_OPTIONAL = OPTIONAL - {"palette", "layout", "deliveryAudio", "plainFill"}
 DELIVERY_AUDIO = "delivery-audio-v1"
 BGM_MARK = ".bgm.json"
+BGM_BED = ".bgm.m4a"
 MAXIMUM_RATE_CHANGE = "0.5"  # caption_native_continuation's, for the voice's tempo audio
 SECTIONS = (
     ("placement", PLACEMENT_KEYS),
@@ -149,6 +154,8 @@ SECTIONS = (
     ("compose", COMPOSE_KEYS),
 )
 RATE = 30
+DIARIZATION = "diarization-v1.json"  # the separated voice's speaker turns, source clock
+ASR_MONO = "asr-v1/prepared/mono.wav"  # the 16 kHz mono the turns are measured on
 # Every page paging can produce is placed, and a run whose person no observation bounds goes
 # to the region top instead of being dropped: a delivery shows every caption.
 MAX_PAGE_LINES = 2  # the top-anchored Motion template has two text layers
@@ -165,6 +172,7 @@ VOICE_DEESSER = "voice-deesser-v1"
 DEESSER_DEPTHS_DB = (8.0, 4.0, 2.0)  # the first is voice_deesser.MAX_REDUCTION_DB
 VOICE_REMUX = "voice-remux-v1"
 YOUTUBE_ENCODE = "youtube-encode-v1"
+SPEECH_EDIT = "speech-edit-v1"
 VOICE_RESTORE = "voice-restore-v1"
 VERIFY_MODULE = "replay.caption_reflow_verify"
 UNKNOWN_PERSON = "region-top"
@@ -380,7 +388,10 @@ def rebind_workflow(text: str, reference: dict[str, str], roles: dict[str, Path]
 def cut_plan(pipeline: Pipeline, run: Runner) -> dict[str, object]:
     captions, directory = load_captions(pipeline), pipeline.work / "cut-plan-v1"
     plan, log = directory / "workflow-v1.json", pipeline.logs / "cut-plan.log"
-    front.clear_partial(directory, plan)
+    # The step runs only without its receipt: an earlier attempt failed or stopped. Its workflow
+    # state pins the code it ran, so a retry after a code fix would be refused as changed; the
+    # plan takes minutes, so it is made again from the start.
+    front.remove(directory)
     if not directory.exists():
         roles = cut_roles(pipeline, directory)
         directory.mkdir(mode=0o700)
@@ -393,10 +404,33 @@ def cut_plan(pipeline: Pipeline, run: Runner) -> dict[str, object]:
         text = captions.reference("cutPlanWorkflow").read_text(encoding="utf-8")
         plan.write_text(rebind_workflow(text, reference, roles), encoding="utf-8")
     run(workflow(pipeline, plan, directory / "state-v1"), log)
+    wanted = record(video_config.value(pipeline.path_of("editRoot"), "cut", {"nonSpeech": True}))
+    if wanted.get("nonSpeech") is False:
+        keep_every_source_frame(directory / "supported-cuts.json")
     return {
         "cuts": pin(directory / "supported-cuts.json"),
         "nativeConfig": pin(directory / "native-config.json"),
     }
+
+
+def keep_every_source_frame(cuts: Path) -> None:
+    """``cut.nonSpeech`` false: the timeline keeps every source frame as one span, so the quiet
+    analysis is measured but never applied (user, 2026-11-21)."""
+    plan = read_json(cuts)
+    rows = plan.get("cuts")
+    if not isinstance(rows, list) or not rows:
+        raise ReplayError("The cut plan is empty")
+    end = int(str(record(rows[-1])["source_end_frame"]))
+    support = record(plan["audioSupport"])
+    support.update({"removedFrames": [], "silentLabelsRemoved": []})
+    plan.update(
+        {
+            "cuts": [{"source_start_frame": 0, "source_end_frame": end, "output_start_frame": 0}],
+            "audioSupport": support,
+            "nonSpeechRemovalVerified": False,
+        }
+    )
+    write_private_text(cuts, json.dumps(plan, indent=2, allow_nan=False) + "\n")
 
 
 def running_copy(name: str) -> str:
@@ -1081,7 +1115,35 @@ def publish(pipeline: Pipeline, _run: Runner) -> dict[str, object]:
     return {"delivery": str(delivery), "evidence": pin(index)}
 
 
-def caption_plan_step(pipeline: Pipeline, _run: Runner) -> dict[str, object]:
+def speaker_plan(pipeline: Pipeline, run: Runner, plan: dict[str, object]) -> dict[str, object]:
+    """``plan`` recoloured by speaker when the config names several, else as built.
+
+    The diarization runs on the separated voice on the source clock (the ASR's prepared mono,
+    which the cuts never touch); ``speakers.count`` 2 or more takes its per-speaker colours, and
+    a diarization that hears one voice keeps the single-speaker plan.
+    """
+    root = pipeline.path_of("editRoot")
+    count = record(video_config.value(root, "speakers", {"count": 1})).get("count", 1)
+    if type(count) is not int or count < caption_plan.SPEAKERS_VERSION:
+        return plan
+    diarization = pipeline.work / DIARIZATION
+    if not diarization.is_file():
+        run(
+            module(pipeline, "speaker_turns", str(pipeline.work / ASR_MONO), str(diarization)),
+            pipeline.logs / "diarization.log",
+        )
+    cuts = record(read_json(pipeline.work / "cut-plan-v1" / "supported-cuts.json"))
+    removed = tuple(
+        (int(str(row["source_start_frame"])), int(str(row["source_end_frame"])) - 1)
+        for row in map(record, caption_plan.rows_of(cuts["cuts"]))
+    )
+    recoloured = speaker_caption_plan.recoloured(
+        plan, speaker_reconcile.load_diarization(diarization), removed
+    )
+    return plan if recoloured is None else recoloured
+
+
+def caption_plan_step(pipeline: Pipeline, run: Runner) -> dict[str, object]:
     """The published delivery's caption plan and face track, written beside it once."""
     movie = Path(str(record(read_json(pipeline.steps / "publish.json")["outputs"])["delivery"]))
     built, icon = caption_plan.build(pipeline.work, movie)
@@ -1094,12 +1156,73 @@ def caption_plan_step(pipeline: Pipeline, _run: Runner) -> dict[str, object]:
     terms = caption_revision.glossary_terms(front.glossary_files(pipeline.data))
     voice = caption_revision.voice_map(pipeline.text("ffmpeg"), heard)
     plan, _ = caption_revision.upgraded(built, spoken, silences=silences, terms=terms, voice=voice)
-    written = caption_plan.write(plan, movie.parent, icon)
+    onsets = voice_onsets_path(pipeline)
+    if not onsets.is_file():
+        onsets = onsets_path(pipeline)
+    if onsets.is_file():
+        plan = caption_revision.plan_on_onsets(plan, onsets)
+    plan = speaker_plan(pipeline, run, plan)
+    if plan.get("version") == caption_plan.SPEAKERS_VERSION:
+        written = speaker_caption_plan.write(plan, movie, {})
+    else:
+        written = [caption_plan.write(plan, movie.parent, icon)]
     if kept:  # TranscriptViewer plays no default BGM over a movie with this mark beside it
         movie.with_name(f"{movie.stem}{BGM_MARK}").write_text('{"file": ""}\n', encoding="utf-8")
     faces = caption_faces.write(caption_faces.build(pipeline.work, movie), movie)
-    return {"plan": pin(written), "faces": pin(faces), "titles": len(record_list(plan["titles"])),
-            "burned": plan["burned"]}  # fmt: skip
+    bed = bed_sidecar(pipeline, run, movie)
+    return {"plan": pin(written[0]), "faces": pin(faces),
+            "bgm": None if bed is None else pin(bed),
+            "titles": len(record_list(plan["titles"])), "burned": plan["burned"]}  # fmt: skip
+
+
+def kept_spans(plan: Mapping[str, object]) -> list[tuple[int, int]]:
+    """The source frames a delivery keeps: everything its cut plan does not cut."""
+    total = int(str(plan["sourceFrames"]))
+    spans: list[tuple[int, int]] = []
+    at = 0
+    for row in map(record, caption_plan.rows_of(plan["cuts"])):
+        start, end = int(str(row["source_start_frame"])), int(str(row["source_end_frame"]))
+        if not at <= start <= end <= total:
+            raise ReplayError(f"The cut plan's {start}-{end} is outside the {total} source frames")
+        if start > at:
+            spans.append((at, start))
+        at = end
+    if at < total:
+        spans.append((at, total))
+    return spans
+
+
+def bed_sidecar(pipeline: Pipeline, run: Runner, movie: Path) -> Path | None:
+    """The separated music bed cut to the delivery, written beside it.
+
+    The delivered audio is the voice alone (``bgm_removal``), so this bed is what restores the
+    music: the Viewer plays it under the picture and the export includes it or leaves it out.
+    """
+    bed = pipeline.work / "separation-v1" / "bgm.m4a"
+    cuts = pipeline.work / "cut-plan-v1" / "supported-cuts.json"
+    if not bed.is_file() or not cuts.is_file():
+        return None
+    sidecar = movie.with_name(f"{movie.stem}{BGM_BED}")
+    if sidecar.exists():
+        return sidecar
+    plan = record(json.loads(cuts.read_text(encoding="utf-8")))
+    rate = float(str(plan["fps"]))
+    spans = kept_spans(plan)
+    if not spans:
+        return None
+    split = f"[0:a]asplit={len(spans)}" + "".join(f"[s{index}]" for index in range(len(spans)))
+    pieces = [
+        f"[s{index}]atrim={start / rate:.6f}:{end / rate:.6f},asetpts=PTS-STARTPTS[a{index}]"
+        for index, (start, end) in enumerate(spans)
+    ]
+    joined = "".join(f"[a{index}]" for index in range(len(spans)))
+    run(
+        [pipeline.text("ffmpeg"), "-nostdin", "-y", "-i", str(bed), "-filter_complex",
+         ";".join([split, *pieces]) + f";{joined}concat=n={len(spans)}:v=0:a=1[out]",
+         "-map", "[out]", "-c:a", "aac", "-b:a", "192k", str(sidecar)],
+        pipeline.logs / "bgm-sidecar.log",
+    )  # fmt: skip
+    return sidecar
 
 
 def youtube_encode_step(pipeline: Pipeline, run: Runner) -> dict[str, object]:
@@ -1139,6 +1262,51 @@ def youtube_master_step(pipeline: Pipeline, run: Runner) -> dict[str, object]:
     viewer.sync(run, log, "--only", published.stem)
     viewer.require_uploaded(published.stem, published, root=pipeline.path_of("editRoot"))
     return {"master": pin(published)}
+
+
+def speech_edit_step(pipeline: Pipeline, run: Runner) -> dict[str, object]:
+    """The delivery without the acknowledgments ``video-config.json`` ``speechEdit`` names
+    (``replay.speech_edit``), then what the viewers read of it made again on its clock. Without
+    the setting nothing happens; a movie that keeps its music is refused (the voice alone shows
+    its pauses)."""
+    root = pipeline.path_of("editRoot")
+    wanted = speech_edit_evidence.intent(video_config.value(root, "speechEdit", None))
+    if wanted is None:
+        return {"skipped": "video-config.json has no speechEdit"}
+    if "deliveryAudio" in load_captions(pipeline).data:
+        raise ReplayError("speechEdit needs a delivery that holds the voice alone")
+    base = viewer.delivery(pipeline)
+    published = speech_edit.published_before(base)
+    if published is None:
+        r2_fetch.restore_if_offloaded(base, root=root)
+        cuts = Path(
+            str(
+                record(record(read_json(pipeline.steps / "cut-plan.json")["outputs"])["cuts"])[
+                    "path"
+                ]
+            )
+        )
+        rows = [record(row) for row in record_list(read_json(cuts)["cuts"])]
+        published = speech_edit.made(
+            root, base, wanted, gate=master_gate(pipeline, base), rows=rows,
+            work=load_captions(pipeline).media(pipeline) / SPEECH_EDIT,
+            ffmpeg=pipeline.text("ffmpeg"), ffprobe=pipeline.text("ffprobe"),
+        )  # fmt: skip
+    viewers = viewer.refreshed(pipeline, run, published)
+    evidence = published.parents[1] / "metadata" / speech_edit_evidence.EVIDENCE
+    return {"delivery": str(published), "evidence": pin(evidence), **viewers}
+
+
+def master_gate(pipeline: Pipeline, base: Path) -> dict[str, object]:
+    """The proof that ``base`` passed its completion gate and is unchanged since: the master step
+    republished it only once it passed (``youtube_master.republished``) and pinned its bytes."""
+    receipt = pipeline.steps / "youtube-master.json"
+    if not receipt.is_file():
+        raise ReplayError("speechEdit edits the verified master: youtube-master has not passed")
+    master = record(record(read_json(receipt)["outputs"])["master"])
+    if Path(str(master["path"])) != base or sha256(base) != master["sha256"]:
+        raise ReplayError(f"{base.name} is not the master youtube-master verified")
+    return {"passed": True, "step": "youtube-master", "receipt": pin(receipt), "master": master}
 
 
 def retire_selection(storage: Path) -> Path | None:
@@ -1257,6 +1425,7 @@ DEPENDENCIES: dict[str, tuple[str, ...]] = {
     "clips-answers": ("upload", "summary"),
     "clips": ("upload", "summary"),
     "retire-renders": ("summary",),
+    "speech-edit": ("web-hls", "clips"),
 }
 STEPS: dict[str, front.StepFunction] = {
     "upload-original": viewer.upload_original,
@@ -1283,6 +1452,7 @@ STEPS: dict[str, front.StepFunction] = {
     "clips-answers": viewer.clips_answers,
     "clips": viewer.clips,
     "retire-renders": retire_renders,
+    "speech-edit": speech_edit_step,
 }
 
 
@@ -1324,6 +1494,7 @@ def step_outputs(pipeline: Pipeline, step: str) -> tuple[Path, ...]:
         "clips-answers": (),
         "clips": (),
         "retire-renders": (),
+        "speech-edit": (media / SPEECH_EDIT,),  # its revision is published, never removed
     }
     return owned[step]
 

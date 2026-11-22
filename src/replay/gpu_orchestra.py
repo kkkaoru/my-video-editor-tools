@@ -51,6 +51,7 @@ CLASSES = {
     "yolo-track": 2,
     "separation": 2,
     "asr": 2,
+    "face-columns": 2,
     "bench": 3,
 }
 # GPU units per job. The STTN chunk is measured (2 streams saturate the GPU); the others are
@@ -62,6 +63,7 @@ DEFAULT_WEIGHTS = {
     "yolo-track": 0.5,
     "separation": 0.5,
     "asr": 0.5,
+    "face-columns": 0.5,
     "bench": 0.5,
 }
 MILLI = 1000

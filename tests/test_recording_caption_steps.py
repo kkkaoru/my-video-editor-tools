@@ -15,6 +15,9 @@ from replay import (
     caption_revision,
     pipeline_completion,
     r2_fetch,
+    speaker_caption_plan,
+    speech_edit,
+    speech_edit_evidence,
     voice_remux,
     youtube_master,
 )
@@ -235,6 +238,16 @@ def test_the_cut_plan_rebinds_every_reference_role_and_runs_the_workflow(tmp_pat
         [str(path), str(tmp_path / "captions.json"),
          str(tmp_path / "steps/clocks.json"), str(tmp_path / "steps/asr.json")]
     )  # fmt: skip
+
+
+def test_a_cut_plan_retried_after_a_failure_starts_from_a_fresh_workflow(tmp_path: Path) -> None:
+    path = configure(tmp_path)
+    stale = tmp_path / "replay-123/cut-plan-v1/state-v1/prepare-lineage.json"
+    stale.parent.mkdir(parents=True)
+    stale.write_text('{"status": "complete", "fingerprint": "old"}', encoding="utf-8")
+    steps.execute("cut-plan", path, run=Producers(tmp_path), graph=captions.BACK)
+    assert not stale.exists()
+    assert (tmp_path / "replay-123/cut-plan-v1/workflow-v1.json").is_file()
 
 
 def test_a_reference_path_the_workflow_lacks_is_refused() -> None:
@@ -482,6 +495,33 @@ def test_an_empty_cut_plan_has_no_duration(tmp_path: Path) -> None:
     (tmp_path / "cuts.json").write_text('{"cuts": []}', encoding="utf-8")
     with pytest.raises(ReplayError, match="empty"):
         captions.output_seconds(tmp_path / "cuts.json")
+
+
+def test_cut_off_keeps_every_source_frame_in_one_span(tmp_path: Path) -> None:
+    cuts = tmp_path / "supported-cuts.json"
+    cuts.write_text(
+        json.dumps(
+            {
+                "cuts": [
+                    {"source_start_frame": 0, "source_end_frame": 90, "output_start_frame": 0},
+                    {"source_start_frame": 120, "source_end_frame": 300, "output_start_frame": 90},
+                ],
+                "audioSupport": {"removedFrames": [[90, 120]], "silentLabelsRemoved": [1]},
+                "nonSpeechRemovalVerified": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    captions.keep_every_source_frame(cuts)
+    plan = json.loads(cuts.read_text(encoding="utf-8"))
+    assert plan["cuts"] == [
+        {"source_start_frame": 0, "source_end_frame": 300, "output_start_frame": 0}
+    ]
+    assert plan["audioSupport"] == {"removedFrames": [], "silentLabelsRemoved": []}
+    assert plan["nonSpeechRemovalVerified"] is False
+    (tmp_path / "empty.json").write_text('{"cuts": []}', encoding="utf-8")
+    with pytest.raises(ReplayError, match="empty"):
+        captions.keep_every_source_frame(tmp_path / "empty.json")
 
 
 def test_a_missing_closure_file_is_refused(tmp_path: Path) -> None:
@@ -1672,9 +1712,39 @@ def test_the_caption_plan_step_writes_the_plan_and_faces_beside_the_delivery(
     assert receipt == {
         "plan": steps.pin(delivery.with_name("d-review.captions.json")),
         "faces": steps.pin(delivery.with_name("d-review.faces.json")),
+        "bgm": None,
         "titles": 2, "burned": False,
     }  # fmt: skip
     assert captions.step_outputs(pipeline, "caption-plan") == ()
+
+
+def test_the_separated_bed_is_cut_to_the_delivery_beside_it(tmp_path: Path) -> None:
+    pipeline = steps.load(configure(tmp_path))
+    movie = tmp_path / "storage/delivery/d-review.mp4"
+    movie.parent.mkdir(parents=True)
+    (pipeline.work / "separation-v1").mkdir(parents=True, exist_ok=True)
+    (pipeline.work / "separation-v1/bgm.m4a").write_bytes(b"bed")
+    (pipeline.work / "cut-plan-v1").mkdir(exist_ok=True)
+    cuts = pipeline.work / "cut-plan-v1/supported-cuts.json"
+    cuts.write_text(
+        json.dumps(
+            {"fps": 30, "sourceFrames": 300,
+             "cuts": [{"source_start_frame": 30, "source_end_frame": 60}]}
+        ),
+        encoding="utf-8",
+    )  # fmt: skip
+    commands: list[Sequence[str]] = []
+
+    def run(command: Sequence[str], _log: Path) -> None:
+        commands.append(command)
+        Path(command[-1]).write_bytes(b"cut")
+
+    assert captions.kept_spans(json.loads(cuts.read_text(encoding="utf-8"))) == [(0, 30), (60, 300)]
+    assert captions.bed_sidecar(pipeline, run, movie) == movie.with_name("d-review.bgm.m4a")
+    assert commands[0][commands[0].index("-filter_complex") + 1] == (
+        "[0:a]asplit=2[s0][s1];[s0]atrim=0.000000:1.000000,asetpts=PTS-STARTPTS[a0];"
+        "[s1]atrim=2.000000:10.000000,asetpts=PTS-STARTPTS[a1];[a0][a1]concat=n=2:v=0:a=1[out]"
+    )
 
 
 def test_a_delivery_that_keeps_its_music_times_the_plan_by_the_speaker_s_voice(
@@ -1767,3 +1837,162 @@ def test_onsets_with_voice_onset_settings_move_the_finished_onsets_once(tmp_path
     assert "replay.caption_voice_onset" in ran[0]
     captions.onsets(pipeline, writes)
     assert len(ran) == 1
+
+
+def speech_edit_ready(tmp_path: Path) -> tuple[steps.Pipeline, Path]:
+    """A recording whose master passed and whose video-config asks for a speech edit."""
+    pipeline = steps.load(configure(tmp_path))
+    edit = tmp_path / "edit"
+    edit.mkdir(exist_ok=True)
+    (edit / "video-config.json").write_text(
+        json.dumps({"version": 1, "speechEdit": {"cut": ["フォロー"]}}), encoding="utf-8"
+    )
+    master = tmp_path / "storage/r/revisions/youtube-1/delivery/S_JST_r-review.mp4"
+    master.parent.mkdir(parents=True)
+    master.write_bytes(b"master")
+    (tmp_path / "steps/youtube-master.json").write_text(
+        json.dumps({"outputs": {"master": steps.pin(master)}}), encoding="utf-8"
+    )
+    (tmp_path / "steps/cut-plan.json").write_text(
+        json.dumps({"outputs": {"cuts": {"path": str(tmp_path / "cuts.json")}}}), encoding="utf-8"
+    )
+    (tmp_path / "cuts.json").write_text(
+        json.dumps({"cuts": [{"source_start_frame": 0, "source_end_frame": 9,
+                              "output_start_frame": 0}]}),
+        encoding="utf-8",
+    )  # fmt: skip
+    return pipeline, master
+
+
+def test_the_speech_edit_step_does_nothing_without_its_setting(tmp_path: Path) -> None:
+    pipeline = steps.load(configure(tmp_path))
+    assert captions.speech_edit_step(pipeline, lambda _c, _l: None) == {
+        "skipped": "video-config.json has no speechEdit"
+    }
+
+
+def test_the_speech_edit_step_edits_the_verified_master_then_refreshes_the_viewers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pipeline, master = speech_edit_ready(tmp_path)
+    edited = tmp_path / "storage/r/revisions/speech-1/delivery/S_JST_r-review.mp4"
+    (edited.parents[1] / "metadata").mkdir(parents=True)
+    (edited.parents[1] / "metadata" / speech_edit_evidence.EVIDENCE).write_text(
+        "{}", encoding="utf-8"
+    )
+    restored: list[Path] = []
+    calls: list[dict[str, object]] = []
+
+    def made(root: Path, base: Path, wanted: object, **options: object) -> Path:
+        calls.append({"base": base, **options})
+        return edited
+
+    monkeypatch.setattr(speech_edit, "made", made)
+    monkeypatch.setattr(r2_fetch, "restore_if_offloaded", lambda path, root: restored.append(path))
+    monkeypatch.setattr(viewer, "refreshed", lambda _p, _r, movie: {"clips": {"of": str(movie)}})
+    outputs = captions.speech_edit_step(pipeline, lambda _c, _l: None)
+    assert outputs["delivery"] == str(edited) and outputs["clips"] == {"of": str(edited)}
+    assert restored == [master] and calls[0]["base"] == master
+    gate = calls[0]["gate"]
+    assert isinstance(gate, dict) and gate["passed"] is True and gate["step"] == "youtube-master"
+    assert calls[0]["rows"] == [
+        {"source_start_frame": 0, "source_end_frame": 9, "output_start_frame": 0}
+    ]
+    # A rerun after the publication finds the edit and only refreshes the viewers.
+    monkeypatch.setattr(speech_edit, "published_before", lambda _base: edited)
+    monkeypatch.setattr(speech_edit, "made", lambda *_a, **_k: pytest.fail("edited twice"))
+    assert captions.speech_edit_step(pipeline, lambda _c, _l: None)["delivery"] == str(edited)
+
+
+def test_the_speech_edit_step_needs_the_voice_alone_and_the_verified_master(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pipeline, master = speech_edit_ready(tmp_path)
+    settings = json.loads((tmp_path / "captions.json").read_text(encoding="utf-8"))
+    (tmp_path / "captions.json").write_text(
+        json.dumps(
+            {**settings, "deliveryAudio": {"version": 1, "source": "original-mix", "intent": "x"}}
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ReplayError, match="holds the voice alone"):
+        captions.speech_edit_step(pipeline, lambda _c, _l: None)
+    (tmp_path / "captions.json").write_text(json.dumps(settings), encoding="utf-8")
+    master.write_bytes(b"changed")
+    with pytest.raises(ReplayError, match="is not the master youtube-master verified"):
+        captions.master_gate(pipeline, master)
+    (tmp_path / "steps/youtube-master.json").unlink()
+    with pytest.raises(ReplayError, match="youtube-master has not passed"):
+        captions.master_gate(pipeline, master)
+
+
+def test_a_multi_speaker_config_diarizes_once_and_takes_the_speakers_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pipeline = steps.load(configure(tmp_path))
+    edit = tmp_path / "edit"
+    edit.mkdir()
+    (edit / "video-config.json").write_text(
+        json.dumps({"version": 1, "speakers": {"count": 2}}), encoding="utf-8"
+    )
+    mono = pipeline.work / captions.ASR_MONO
+    mono.parent.mkdir(parents=True, exist_ok=True)
+    mono.write_bytes(b"mono")
+    (pipeline.work / "cut-plan-v1").mkdir(parents=True, exist_ok=True)
+    (pipeline.work / "cut-plan-v1/supported-cuts.json").write_text(
+        json.dumps({"fps": 30, "sourceFrames": 300,
+                    "cuts": [{"source_start_frame": 30, "source_end_frame": 60}]}),
+        encoding="utf-8",
+    )  # fmt: skip
+    commands: list[Sequence[str]] = []
+
+    def run(command: Sequence[str], _log: Path) -> None:
+        commands.append(command)
+        Path(str(command[command.index(str(mono)) + 1])).write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "segments": [
+                        {"start": 0.0, "end": 2.0, "speaker": 0},
+                        {"start": 2.0, "end": 10.0, "speaker": 1},
+                    ],
+                }
+            ),  # fmt: skip
+            encoding="utf-8",
+        )
+
+    seen: list[tuple[dict[str, object], tuple[tuple[int, int], ...]]] = []
+
+    def recoloured(
+        plan: dict[str, object],
+        segments: Sequence[object],
+        cuts: tuple[tuple[int, int], ...],
+    ) -> dict[str, object]:
+        seen.append((plan, cuts))
+        return {
+            "version": 2, "titles": [], "speakers": [{"id": "left"}, {"id": "middle"}],
+            "burned": False,
+        }  # fmt: skip
+
+    monkeypatch.setattr(speaker_caption_plan, "recoloured", recoloured)
+    plan = {"version": 1, "titles": [], "burned": False}
+    assert captions.speaker_plan(pipeline, run, plan)["version"] == 2
+    assert captions.speaker_plan(pipeline, run, plan)["version"] == 2
+    # One diarization for both calls, on the prepared mono, and the cuts as inclusive frames.
+    assert len(commands) == 1
+    assert commands[0][3] == "replay.speaker_turns"
+    assert str(mono) in commands[0]
+    assert [cuts for _, cuts in seen] == [((30, 59),), ((30, 59),)]
+
+
+def test_one_speaker_keeps_the_single_speaker_plan_without_diarizing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pipeline = steps.load(configure(tmp_path))
+
+    def recoloured(*_a: object) -> dict[str, object] | None:
+        raise AssertionError("one speaker must not diarize")
+
+    monkeypatch.setattr(speaker_caption_plan, "recoloured", recoloured)
+    plan = {"version": 1, "titles": [], "burned": False}
+    assert captions.speaker_plan(pipeline, lambda _c, _l: None, plan) == plan

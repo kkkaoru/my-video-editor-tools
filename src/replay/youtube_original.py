@@ -40,6 +40,9 @@ REPLACED = ".provisional.replaced"
 # prefers VP9 by codec: format 247 at 1.18 Mbps smeared on motion where format 136 at 1.88 Mbps did
 # not (4I9Uv3UJiaM, 2026-11-06). The largest picture at the highest bitrate is chosen instead.
 PROVISIONAL_SORT = "res,vbr"
+# An AAC packet lasts about 23 ms: a longer one is a gap the join left (TD1muDoK2Tg, 2026-11-09: one
+# packet of 391 s where fragments 716-1104 had been left out of the joined audio).
+HOLE_SECONDS = 0.5
 
 
 def expected_duration(metadata: object) -> tuple[str, float]:
@@ -105,6 +108,20 @@ def stream_durations(ffprobe: Path, media: Path) -> dict[str, float]:
     return durations
 
 
+def audio_holes(ffprobe: Path, media: Path) -> list[float]:
+    """The audio packets lasting over ``HOLE_SECONDS``: gaps where a join left fragments out."""
+    result = subprocess.run(
+        [str(ffprobe), "-v", "error", "-select_streams", "a", "-show_entries",
+         "packet=duration_time", "-of", "csv=p=0", str(media)],
+        capture_output=True, text=True, check=True, timeout=600,
+    )  # fmt: skip
+    return [
+        float(value)
+        for value in result.stdout.split()
+        if value.replace(".", "", 1).isdigit() and float(value) > HOLE_SECONDS
+    ]
+
+
 def check_durations(durations: dict[str, float], duration: float, *, provisional: bool) -> None:
     """A processed archive matches the metadata; a provisional one may only fall short."""
     for kind, seconds in durations.items():
@@ -132,6 +149,7 @@ def fetch(
     fmt: str,
     *,
     sort: str | None = None,
+    keep_fragments: bool = False,
 ) -> None:
     subprocess.run(
         [
@@ -142,6 +160,7 @@ def fetch(
             "--abort-on-unavailable-fragments",
             "--concurrent-fragments",
             str(FRAGMENT_WORKERS),
+            *(("--keep-fragments",) if keep_fragments else ()),
             "--match-filter",
             "!is_live",
             *(() if sort is None else ("--format-sort", sort)),
@@ -165,17 +184,21 @@ def fetch_provisional(
     """Use the best audio format the processing archive serves whole; return its ID.
 
     The archive refuses (HTTP 401) a growing run of fragments per attempt, so a format is resumed
-    while each attempt adds bytes, and abandoned only when an attempt makes no progress.
+    while each attempt adds fragments, and abandoned only when an attempt adds none. Every attempt
+    keeps its complete fragments and joins them all again in order (``restart``): yt-dlp's own
+    resume state can run ahead of what it joined.
     """
     staging = Path(target).parent
     device = staging.stat().st_dev
     for format_id in audio:
         while True:
+            restart(staging)
             before = partial_bytes(staging, format_id)
             try:
                 fetch(
-                    common, ffmpeg_directory, target, url, f"bv*+{format_id}", sort=PROVISIONAL_SORT
-                )
+                    common, ffmpeg_directory, target, url, f"bv*+{format_id}",
+                    sort=PROVISIONAL_SORT, keep_fragments=True,
+                )  # fmt: skip
             except subprocess.CalledProcessError as error:
                 if not staging.is_dir() or staging.stat().st_dev != device:
                     # A detached volume is not a refused format: keep its fragments for a rerun.
@@ -183,6 +206,8 @@ def fetch_provisional(
                 if partial_bytes(staging, format_id) > before:
                     continue
                 break
+            for fragment in staging.glob("*-Frag*"):  # joined into the original now
+                fragment.unlink()
             return format_id
         # This format's leftovers must not reach the original.
         for leftover in staging.glob(f"*.f{format_id}.*"):
@@ -191,7 +216,17 @@ def fetch_provisional(
 
 
 def partial_bytes(staging: Path, format_id: str) -> int:
-    return sum(path.stat().st_size for path in staging.glob(f"*.f{format_id}.*"))
+    """The bytes of this format's fragments: what an attempt adds that the next one keeps."""
+    return sum(path.stat().st_size for path in staging.glob(f"*.f{format_id}.*-Frag*"))
+
+
+def restart(staging: Path) -> None:
+    """Drop each stream's joined part and resume state, keeping its fragments: the next attempt
+    joins them again from the first (TD1muDoK2Tg, 2026-11-09: resumed after refusals, yt-dlp left
+    fragments 716-1104 out of the joined audio and stranded them beside it)."""
+    for path in staging.iterdir():
+        if path.suffix == ".ytdl" or (path.suffix == ".part" and "-Frag" not in path.name):
+            path.unlink()
 
 
 def write_evidence(staging: Path, evidence: dict[str, object]) -> None:
@@ -272,6 +307,12 @@ def download_verified(
             raise ReplayError(f"Unexpected files beside the download in {staging}")
         durations = stream_durations(ffmpeg_directory / "ffprobe", media)
         check_durations(durations, duration, provisional=provisional)
+        holes = audio_holes(ffmpeg_directory / "ffprobe", media)
+        if holes:
+            media.unlink()  # the next attempt downloads and joins it again
+            raise ReplayError(
+                f"The downloaded audio has {len(holes)} gaps ({sum(holes):.0f} s); fetched again"
+            )
         data = record(metadata)
         write_evidence(
             staging,

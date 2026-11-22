@@ -115,14 +115,42 @@ def add(path: Path, replay_id: str) -> bool:
         recordings = load_queue(path)[2]
         if replay_id in recordings:
             return False
-        data = record(json.loads(path.read_text(encoding="utf-8")))
-        staged = path.with_name(f".{path.name}.{os.getpid()}")
-        staged.write_text(
-            json.dumps({**data, "recordings": [*recordings, replay_id]}, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        os.replace(staged, path)
+        _rewrite(path, {"recordings": [*recordings, replay_id]})
     return True
+
+
+def remove(path: Path, replay_id: str) -> bool:
+    """Drop a recording from the queue (atomically, under the same lock); False when absent.
+
+    A running pipeline is not stopped by this: ``drain`` it first, or it keeps its slot until it
+    ends. Nothing of the recording is deleted, so a re-added ID resumes from its own receipts.
+    """
+    recording_name(replay_id)
+    with path.with_name(f"{path.name}.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        recordings = load_queue(path)[2]
+        if replay_id not in recordings:
+            return False
+        _rewrite(path, {"recordings": [item for item in recordings if item != replay_id]})
+    return True
+
+
+def set_paused(path: Path, paused: bool) -> bool:
+    """Stop or allow new launches for the whole queue; False when it already is so."""
+    with path.with_name(f"{path.name}.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if load_queue(path)[1] == paused:
+            return False
+        _rewrite(path, {"paused": paused})
+    return True
+
+
+def _rewrite(path: Path, changes: dict[str, object]) -> None:
+    """Replace the queue's given keys, leaving the rest as the runner last wrote it."""
+    data = record(json.loads(path.read_text(encoding="utf-8")))
+    staged = path.with_name(f".{path.name}.{os.getpid()}")
+    staged.write_text(json.dumps({**data, **changes}, indent=2) + "\n", encoding="utf-8")
+    os.replace(staged, path)
 
 
 def code_changed(checkout: Path) -> float:
@@ -229,11 +257,30 @@ def done(layout: pipelines.Layout) -> bool:
     )
 
 
+def missing_source(edit_root: Path) -> bool:
+    """Whether the bound original is gone from this machine (it is kept in R2).
+
+    A removed original used to read as ``unbound`` (an unfinished download), so the runner idled
+    on the recording forever without naming what was gone (2026-11-22: ``youtube-n9aJ72etN0Q``
+    stopped at analysis after disk relief removed its original and its decodable copy).
+    """
+    config = edit_root / "edit-config.json"
+    if not config.is_file():
+        return False
+    try:
+        source = record(json.loads(config.read_text(encoding="utf-8"))).get("source")
+    except (OSError, ValueError):
+        return False
+    return isinstance(source, str) and not Path(source).is_file()
+
+
 def state(
     replay_id: str, defaults: dict[str, object], *, checkout: Path, since: float
 ) -> tuple[str, int]:
     """The recording's state and its broadcast time (ns; 0 while unbound)."""
     edit_root = checkout / "edits" / recording_name(replay_id)
+    if missing_source(edit_root):
+        return "missing", 0
     try:
         pipelines.bind(replay_id, str(defaults["python"]), checkout)
         broadcast = cached_broadcast(edit_root, checkout)
@@ -658,6 +705,12 @@ def main(argv: Sequence[str] | None = None, *, sleep: Callable[[float], None] = 
         help="with --from cleanup: only these cleanup chunks, e.g. 12,145",
     )
     redoing.add_argument("--defaults", type=Path, default=DEFAULT_DEFAULTS)
+    removing = commands.add_parser("remove")
+    removing.add_argument("queue", type=Path)
+    removing.add_argument("replay_id")
+    for name in ("pause-all", "resume-all"):
+        queuewide = commands.add_parser(name)
+        queuewide.add_argument("--queue", type=Path, default=DEFAULT_QUEUE)
     for name in PRIORITY_COMMANDS:
         command = commands.add_parser(name)
         command.add_argument("--queue", type=Path, default=DEFAULT_QUEUE)
@@ -674,6 +727,15 @@ def main(argv: Sequence[str] | None = None, *, sleep: Callable[[float], None] = 
     try:
         if args.command == "add":
             print("added" if add(args.queue, args.replay_id) else "already queued")
+            return 0
+        if args.command == "remove":
+            print("removed" if remove(args.queue, args.replay_id) else "not queued")
+            return 0
+        if args.command in ("pause-all", "resume-all"):
+            paused = args.command == "pause-all"
+            changed = set_paused(args.queue, paused)
+            state = "paused" if paused else "running"
+            print(state if changed else f"already {state}")
             return 0
         if args.command == "redo":
             print(request_redo(args.queue, args.replay_id,

@@ -24,6 +24,7 @@ from replay.subtitle_colour_support import pink
 from replay.subtitle_inpaint import Image
 
 GATE = 40  # unchanged caption-colour pixels per audited frame that trigger re-repair
+MIN_RUN = 2  # consecutive audited frames a caption leaves colour on; one frame is a moving object
 SAME = 16  # maximum per-channel difference that still counts as unchanged
 SHADE = 32  # per-channel distance from a solid object's median colour that is still its colour
 SCENE_HUES = (140, 10)  # loose pink/salmon OpenCV hue range (wraps through red)
@@ -157,8 +158,32 @@ def restored_scene(cleaned: Image, candidates: Image) -> Image:
     return found
 
 
-def flagged(counts: Sequence[int], *, gate: int = GATE) -> tuple[int, ...]:
-    """Positions whose residual count reaches the gate."""
+def flagged(
+    counts: Sequence[int], *, gate: int | None = GATE, runs: int = MIN_RUN
+) -> tuple[int, ...]:
+    """Positions whose residual count reaches the gate on consecutive audited frames.
+
+    A caption the repair missed keeps its colour for longer than one audit sample; a single
+    flagged sample is a coloured object passing through the band (the character's hair or
+    clothes), so it is not a residual.
+
+    ``gate`` None means caption colour cannot judge this recording (its captions are not
+    pink-outlined, so pink is scene colour): the counts stay evidence, nothing is flagged.
+    """
+    if gate is None:
+        return ()
     if gate < 1:
         raise ValueError("The residual gate must be positive")
-    return tuple(index for index, count in enumerate(counts) if count >= gate)
+    if runs < 1:
+        raise ValueError("The residual run must be positive")
+    over = [index for index, count in enumerate(counts) if count >= gate]
+    kept: list[int] = []
+    start = 0
+    while start < len(over):
+        end = start + 1
+        while end < len(over) and over[end] == over[end - 1] + 1:
+            end += 1
+        if end - start >= runs:
+            kept.extend(over[start:end])
+        start = end
+    return tuple(kept)

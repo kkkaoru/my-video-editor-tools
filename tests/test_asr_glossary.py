@@ -97,6 +97,12 @@ def test_parse_keeps_replacements_variants_and_protected_terms() -> None:
         },
         {"version": 1, "protected": ["星"]},
         {"version": 1, "protected": [1]},
+        {"version": 1, "spellings": {}},
+        {"version": 1, "spellings": [{"from": "カシスミルク"}]},
+        {"version": 1, "spellings": [{"from": "カシスミルク", "to": "かしす", "x": 1}]},
+        {"version": 1, "spellings": [{"from": "か", "to": "かしす"}]},
+        {"version": 1, "spellings": [{"from": "カシスミルク", "to": "カシスミルク"}]},
+        {"version": 1, "spellings": [{"from": "カシスミルク", "to": "かしす みるく"}]},
         [],
     ],
 )
@@ -261,6 +267,66 @@ def test_trie_first_entry_of_a_key_wins_and_walks_stop_on_a_miss() -> None:
 def test_guarded_spans_cover_every_occurrence() -> None:
     matcher = glossary.Matcher(glossary.Glossary(protected=("星野", "星野同")))
     assert matcher.guarded("星野同説と星野") == [(0, 2), (0, 3), (5, 7)]
+
+
+SPELLED = glossary.parse(
+    {
+        "version": 1,
+        "spellings": [{"from": "カシスミルク", "to": "かしすみるく"}],
+        "protected": ["カシスミルク"],
+    }
+)
+
+
+def test_spelling_rewrites_a_katakana_name_the_protected_list_would_keep() -> None:
+    assert SPELLED.guarded() == ("カシスミルク", "かしすみるく")
+    assert glossary.find("c", "カシスミルクです", SPELLED) == [
+        glossary.Edit("c", 0, 6, "カシスミルク", "かしすみるく", "spelling")
+    ]
+
+
+def test_spelling_is_exact_so_a_partial_name_is_left_alone() -> None:
+    assert glossary.find("c", "カシスです", SPELLED) == []
+
+
+def test_spelling_takes_precedence_over_a_reading_match_of_the_same_text() -> None:
+    both = glossary.parse(
+        {
+            "version": 1,
+            "replacements": [{"reading": "そうしちょう", "word": "総視聴"}],
+            "spellings": [{"from": "総市長", "to": "そうしちょう"}],
+        }
+    )
+    assert glossary.find("c", "総市長が増えた", both) == [
+        glossary.Edit("c", 0, 3, "総市長", "そうしちょう", "spelling")
+    ]
+
+
+def test_a_spelling_of_the_same_length_keeps_every_label_timing() -> None:
+    rows = [
+        label("カシス", 1.0, 1.2, "c:0"),
+        label("ミルクです", 1.2, 1.6, "c:1"),
+        label("た", 1.6, 2.0, "c:2"),
+    ]
+    assert glossary.apply(rows, glossary.plan(rows, SPELLED)) == [
+        label("かしす", 1.0, 1.2, "c:0"),
+        label("みるくです", 1.2, 1.6, "c:1"),
+        label("た", 1.6, 2.0, "c:2"),
+    ]
+
+
+def test_files_merge_later_spelling_wins(tmp_path: Path) -> None:
+    shared = tmp_path / "common.json"
+    channel = tmp_path / "channel.json"
+    shared.write_text(
+        json.dumps({"version": 1, "spellings": [{"from": "フィアージュ", "to": "ふぃあーじゅ"}]}),
+        encoding="utf-8",
+    )
+    channel.write_text(
+        json.dumps({"version": 1, "spellings": [{"from": "フィアージュ", "to": "ふぃあーじゅ！"}]}),
+        encoding="utf-8",
+    )
+    assert glossary.load([shared, channel]).spellings == (("フィアージュ", "ふぃあーじゅ！"),)
 
 
 def test_compiled_matcher_is_reused_until_a_file_changes(tmp_path: Path) -> None:

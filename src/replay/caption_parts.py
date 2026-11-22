@@ -247,6 +247,8 @@ def prepare(
         template = left_template(template, output)
 
     def window_parts(window: Window) -> list[dict[str, object]]:
+        if not window.cues:  # a silence longer than a window between two boundaries: no parts
+            return []
         path = output / "windows" / f"candidate-w{window.index:03d}.json"
         write_once(path, json.dumps(shifted(document, window), ensure_ascii=False))
         plans = output / f"plans-w{window.index:03d}"

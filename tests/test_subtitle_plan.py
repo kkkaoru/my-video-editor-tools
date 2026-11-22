@@ -233,6 +233,39 @@ def test_coalesces_half_open_masks() -> None:
     ) == (SubtitleSpan(0, 4, 8, 8, 16, 16),)
 
 
+def test_sliver_mask_is_widened_not_fatal() -> None:
+    """A sub-minimum detected region is widened to the repairable minimum, never an error."""
+    assert repair_spans(
+        [
+            {
+                "startSeconds": 0,
+                "endSeconds": 2 / 30,
+                "region": {"x": 10, "y": 10, "width": 3, "height": 20},
+            }
+        ],
+        frames=4,
+        width=64,
+        height=64,
+    ) == (SubtitleSpan(0, 2, 10, 10, 8, 20),)
+    assert repair_spans(
+        [
+            {
+                "startSeconds": 0,
+                "endSeconds": 2 / 30,
+                "region": {"x": 8, "y": 8, "width": 3, "height": 16},
+            },
+            {
+                "startSeconds": 0,
+                "endSeconds": 2 / 30,
+                "region": {"x": 8, "y": 8, "width": 16, "height": 16},
+            },
+        ],
+        frames=4,
+        width=64,
+        height=64,
+    ) == (SubtitleSpan(0, 2, 8, 8, 16, 16),)
+
+
 def test_overlaps_union_and_gap_preserved() -> None:
     assert repair_spans(
         [

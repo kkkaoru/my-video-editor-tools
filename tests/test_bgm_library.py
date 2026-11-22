@@ -345,3 +345,51 @@ def test_the_loudness_command_fills_only_missing_levels(
     }
     assert sorted(path.name for path in (root / "aaaaaaaaaaa").iterdir()) == ["track.json"]
     assert bgm_library.measure_library(root, force=True)[1] == "measured bbbbbbbbbbb -12.0"
+
+
+def test_a_variant_is_published_beside_the_original_with_its_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run, calls = fake_loop_run()
+    monkeypatch.setattr(subprocess, "run", run)
+    audio = loop_wav(tmp_path / "instrumental.wav")
+    arguments = ["add-variant", URL, str(audio), "--label", "off-vocal"]
+
+    code = bgm_library.main([*arguments, "--root", str(tmp_path / "bgm"), "--ffmpeg", "ffmpeg"])
+
+    folder = tmp_path / "bgm/CYzeUrG3p9o-off-vocal"
+    record = json.loads((folder / "track.json").read_text(encoding="utf-8"))
+    assert code == 0
+    assert json.loads(capsys.readouterr().out)["id"] == "CYzeUrG3p9o-off-vocal"
+    assert record["id"] == "CYzeUrG3p9o-off-vocal"
+    assert record["source"] == "CYzeUrG3p9o"
+    assert record["url"] == URL
+    assert record["title"] == "Free BGM / one (off vocal)"
+    assert record["duration"] == 1797.0
+    assert record["loop"] is False
+    assert record["loudness"] == -12.0
+    assert "--skip-download" in calls[0]
+    assert "title=Free BGM / one (off vocal)" in calls[1]
+
+
+def test_a_timed_variant_is_marked_to_play_on_the_videos_clock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run, _ = fake_loop_run()
+    monkeypatch.setattr(subprocess, "run", run)
+    audio = loop_wav(tmp_path / "bgm.wav")
+    arguments = ["add-variant", URL, str(audio), "--label", "midi", "--timed"]
+
+    code = bgm_library.main([*arguments, "--root", str(tmp_path / "bgm"), "--ffmpeg", "ffmpeg"])
+
+    record = json.loads((tmp_path / "bgm/CYzeUrG3p9o-midi/track.json").read_text(encoding="utf-8"))
+    assert code == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "added"
+    assert record["timed"] is True
+    assert record["title"] == "Free BGM / one (midi)"
+
+
+@pytest.mark.parametrize("label", ["Off", "off vocal", "-off", "../x", ""])
+def test_a_variant_label_must_be_a_plain_slug(tmp_path: Path, label: str) -> None:
+    with pytest.raises(ReplayError, match="Variant label"):
+        bgm_library.add_variant(URL, tmp_path / "a.wav", label, root=tmp_path, ffmpeg="ffmpeg")

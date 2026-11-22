@@ -954,6 +954,28 @@ def test_a_vertical_crop_of_a_decodable_copy_traces_back_to_the_original(
     assert manifest["source"] == str(crop)
 
 
+def test_an_overlay_clean_copy_of_a_decodable_copy_traces_back_to_the_original(
+    fixture: Fixture,
+) -> None:
+    decodable, clean = fixture.root / "decodable", fixture.root / "overlay-clean"
+    decodable.mkdir()
+    clean.mkdir()
+    copy, cleaned = decodable / fixture.source.name, clean / fixture.source.name
+    copy.write_bytes(b"decodable copy")
+    cleaned.write_bytes(b"clean copy")
+    _json(
+        decodable / "decodable.json",
+        {"source": str(fixture.source), "output": str(copy), "outputSHA256": _sha(copy)},
+    )
+    _json(
+        clean / "overlay-clean.json",
+        {"source": str(copy), "output": str(cleaned), "outputSHA256": _sha(cleaned)},
+    )
+    planner.prepare(fixture.edit, fixture.settings, fixture.work, source=cleaned)
+    manifest = json.loads((fixture.work / "preparation.json").read_bytes())
+    assert manifest["source"] == str(cleaned)
+
+
 def test_a_source_without_its_derivation_record_is_refused(fixture: Fixture) -> None:
     store = fixture.root / "store"
     store.mkdir()

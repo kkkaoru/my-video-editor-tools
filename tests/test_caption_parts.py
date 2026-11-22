@@ -130,6 +130,25 @@ def test_prepare_writes_parts_and_jobs_and_reuses_them(tmp_path: Path) -> None:
     assert again.modules == []
 
 
+def test_a_window_inside_a_long_silence_makes_no_parts(tmp_path: Path) -> None:
+    path = tmp_path / "candidate.json"
+    path.write_text(json.dumps({"version": 1, "candidates": [cue(1, 2), cue(300, 301)]}), "utf-8")
+    run = Producers()
+    result = parts.prepare(
+        path, tmp_path / "out", tmp_path / "render", template=Path("/t.moti"), finish=[],
+        preset=Path("/p"), run=run,
+    )  # fmt: skip
+    listed = json.loads(result.read_text(encoding="utf-8"))
+    assert [(part["name"], part["window"]) for part in listed] == [
+        ("w000-part-0000", 0),
+        ("w002-part-0000", 2),
+    ]
+    assert sorted(item.name for item in (tmp_path / "out/windows").iterdir()) == [
+        "candidate-w000.json",
+        "candidate-w002.json",
+    ]
+
+
 def test_speech_tokens_time_each_parts_reveal_from_its_first_frame(tmp_path: Path) -> None:
     commands: list[list[str]] = []
 

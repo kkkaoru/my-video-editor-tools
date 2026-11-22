@@ -206,6 +206,9 @@ def carry(original: Path, delivery: Path) -> None:
     summaries = original.with_suffix(SUMMARIES)
     if summaries.is_dir() and not delivery.with_suffix(SUMMARIES).exists():
         shutil.copytree(summaries, delivery.with_suffix(SUMMARIES))
+        # copytree keeps the source's modes: a directory without its execute bit hides every
+        # descendant and aborts the viewer sync's scan (found 2026-11-11).
+        delivery.with_suffix(SUMMARIES).chmod(0o700)
 
 
 def gate(index: Path, *, ffmpeg: str, ffprobe: str) -> dict[str, str]:

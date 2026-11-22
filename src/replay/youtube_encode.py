@@ -47,7 +47,9 @@ def frame(movie: Path, ffprobe: str) -> tuple[int, int]:
          "-of", "csv=p=0", str(movie)],
         capture_output=True, text=True, check=True,
     ).stdout.strip()  # fmt: skip
-    width, _, height = found.partition(",")
+    # ffprobe 9 prints a stream group's copy of the stream too (Compressor's movies with a
+    # timecode track): "1080,1920\n\n1080,1920". The first line is the stream itself.
+    width, _, height = found.splitlines()[0].partition(",") if found else ("", "", "")
     return int(width), int(height)
 
 

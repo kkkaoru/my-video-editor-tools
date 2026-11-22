@@ -34,6 +34,9 @@ Steps and producers:
   then ``separation_window_pipeline`` in the separation provider environment;
 - ``asr``: ``metal_asr_config``, ``vocal_metal_asr_pipeline prepare``, its workflow, and
   ``asr_silence_exclude``;
+- ``analysis``: ``media_analysis`` gathers the caption density the cleanup measured (masked
+  frames, band, survey) and the audio the ASR, separation and onsets measured into
+  ``analysis.json``, so the numbers a recording was processed with stay beside its pipeline;
 - ``retire-intermediates``: after ASR and cleanup assembly passed, deletes their bulky
   intermediates (separation chunks and model input, cleanup chunk media) and records each path.
 """
@@ -54,7 +57,7 @@ from pathlib import Path
 from types import FrameType
 
 from replay import caption_absence as absence
-from replay import packet_clock, video_config
+from replay import media_analysis, packet_clock, video_config
 from replay import replay_cleanup_plan as cleanup_plan
 from replay import source_comment_clean as comments
 from replay import source_stack as stacked
@@ -226,6 +229,12 @@ class Producer:
 
     def __call__(self, command: Sequence[str], log: Path) -> None:
         """Run with output appended to the step log; a failure stops the step."""
+        program = Path(command[0])
+        if program.is_absolute() and not program.is_file():
+            raise ReplayError(
+                f"Missing executable {program}; build it before this step "
+                f"(TranscriptViewer: swift build -c release)"
+            )
         log.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with log.open("ab") as stream:
             stream.write(f"$ {' '.join(command)}\n".encode())
@@ -465,6 +474,9 @@ def cleanup_bootstrap(pipeline: Pipeline, run: Runner) -> dict[str, object]:
     cropped = absence.left_out(pipeline.path_of("editRoot"), work / CAPTION_ABSENCE)
     if cropped is not None:
         return {"captionFree": cropped}
+    kept = absence.kept(pipeline.path_of("editRoot"), work / CAPTION_ABSENCE)
+    if kept is not None:
+        return {"captionFree": kept}
     request_root, bootstrap = work / "cleanup-preparation-v1", work / "cleanup-bootstrap-v1"
     request = request_root / "BOOTSTRAP-REQUEST-v1.json"
     clear_partial(request_root, request)
@@ -796,8 +808,29 @@ def separation(pipeline: Pipeline, run: Runner) -> dict[str, object]:
         for target in (namespace / "pipeline" / "chunks", namespace / "model-input.wav")
     )
     gate = speaker_gate(pipeline, run, vocals)
-    return {"plan": pin(plan), "vocals": pin(separated_voice(work)), **gate,
-            "retiredSeparationBytes": retired}  # fmt: skip
+    bed = bgm_stem(pipeline, run, vocals)
+    return {"plan": pin(plan), "vocals": pin(separated_voice(work)), "bgm": pin(bed),
+            **gate, "retiredSeparationBytes": retired}  # fmt: skip
+
+
+def bgm_stem(pipeline: Pipeline, run: Runner, vocals: Path) -> Path:
+    """The separated music bed: the source minus its voice, kept beside the voice stem.
+
+    The same subtraction the separator measures against (``bgm_separation``), written once as AAC
+    so the Viewer can play it under the picture and the export can include or leave it out.
+    """
+    stem = pipeline.work / "separation-v1" / "bgm.m4a"
+    if stem.exists():
+        return stem
+    run(
+        [pipeline.text("ffmpeg"), "-nostdin", "-y", "-i", pipeline.text("source"),
+         "-i", str(vocals), "-filter_complex",
+         "[0:a]aformat=channel_layouts=stereo[src];[1:a]volume=-1,aformat=channel_layouts=stereo[inv];"
+         "[src][inv]amix=inputs=2:normalize=0:duration=first[bed]",
+         "-map", "[bed]", "-c:a", "aac", "-b:a", "192k", str(stem)],
+        pipeline.logs / "separation-bgm.log",
+    )  # fmt: skip
+    return stem
 
 
 def separated_voice(work: Path) -> Path:
@@ -948,6 +981,24 @@ def recognized(pipeline: Pipeline, run: Runner, config: Path, prepared: Path, lo
     run(module(pipeline, "asr_context_streams", "publish", *arguments), log)
 
 
+def analysis(pipeline: Pipeline, _run: Runner) -> dict[str, object]:
+    """Write the recording's caption density and audio analysis beside ``pipeline.json``."""
+    # The cleanup description is removed once its assembly is done; without it the chunk state
+    # is unknown, which the analysis reports as a gap instead of failing the step.
+    clean_work = pipeline.work
+    if pipeline.description.is_file():
+        clean_work = cleanup_layout(pipeline.description)[0]
+    recording = pipeline.text("recording")
+    path, produced = media_analysis.written(recording, pipeline.work, clean_work)
+    missing = produced.get("missing")
+    return {
+        "analysis": str(path),
+        "caption": record(produced.get("caption")),
+        "audio": record(produced.get("audio")),
+        "missing": missing if isinstance(missing, list) else [],
+    }
+
+
 def retire_intermediates(pipeline: Pipeline, _run: Runner) -> dict[str, object]:
     """Delete intermediates whose consumers passed; the receipts of those consumers are inputs."""
     cleaned = record(read_receipt(pipeline, "cleanup").get("outputs"))
@@ -977,6 +1028,7 @@ DEPENDENCIES: dict[str, tuple[str, ...]] = {
     "asr": ("separation",),
     "yolo-track": ("clocks",),
     "retire-intermediates": ("asr", "cleanup"),
+    "analysis": ("cleanup", "asr"),
 }
 # The bindings receipts written before ``audio-clock`` existed (2026-10-24) carry, and paging's
 # before ``voice-repair`` (2026-10-28); still accepted.
@@ -998,6 +1050,9 @@ ADDED_UPSTREAM: dict[str, frozenset[str]] = {
     "publish": frozenset({"voice-remux"}),
     "web-hls": frozenset({"web-hls-encode"}),
     "voice-remux": frozenset({"voice-audio"}),
+    # A recording published before web-hls (2026-11-06) has no ladder: the speech edit makes
+    # the edited master's own.
+    "speech-edit": frozenset({"web-hls"}),
 }
 # A step that is not applicable to a published recording (``recording_pipeline``: it was added
 # after the delivery, whose later receipts were computed without it) is marked here instead of
@@ -1012,6 +1067,7 @@ STEPS: dict[str, StepFunction] = {
     "separation": separation,
     "asr": asr,
     "retire-intermediates": retire_intermediates,
+    "analysis": analysis,
 }
 
 
@@ -1058,6 +1114,7 @@ def step_outputs(pipeline: Pipeline, step: str) -> tuple[Path, ...]:
         ),
         "asr": asr_outputs(work),
         "retire-intermediates": (),
+        "analysis": (work / "analysis.json",),
     }
     return owned[step]
 

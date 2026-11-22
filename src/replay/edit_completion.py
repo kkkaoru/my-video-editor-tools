@@ -19,6 +19,7 @@ from pathlib import Path
 
 from replay import delivery_offload, edit_config
 from replay.core import ReplayError
+from replay.core import unchanged as unchanged
 from replay.edit_config import CONFIG_KEYS as CONFIG_KEYS
 from replay.edit_config import CONFIG_NAME as CONFIG_NAME
 from replay.edit_config import MAX_JSON_BYTES as MAX_JSON_BYTES
@@ -37,6 +38,8 @@ from replay.recordings import record
 BGM_STATUSES = frozenset({"verified", "listening-approved"})
 # Coarse OCR completed and found no repeatable caption band: nothing to hide.
 NO_CAPTION_BAND = "no-repeatable-caption-band-observed"
+# Mirrors ``caption_absence.KEPT``; that module imports this one, so the check imports it locally.
+KEPT = "source-captions-kept-by-choice"
 RENDER_EVIDENCE = (
     "summary.json",
     "cuts.json",
@@ -247,6 +250,12 @@ def _mask_failure(root: Path, masks: object, planned: int, audit: dict[str, obje
     )
     if reason == NO_CAPTION_BAND or no_text:
         return None
+    if reason == KEPT:
+        # A recording the intake told to keep its source captions: the gate re-reads that choice
+        # from its configuration, so switching the removal back on fails the delivery.
+        from replay import caption_absence  # noqa: PLC0415 - caption_absence imports this module
+
+        return caption_absence.choice_failure(summary)
     return f"source captions left visible ({reason})"
 
 
@@ -319,6 +328,12 @@ def native_stage_failures(details: dict[str, object]) -> dict[str, str]:
 
 def assess_delivery(delivery: Path, *, root: Path) -> dict[str, str]:
     """Return failed stages for one dated delivery; an empty mapping means complete."""
+    speech = delivery.parent.parent / "metadata" / "speech-edit-evidence.json"
+    if speech.is_file():
+        # A delivery cut from a gated one (replay.speech_edit); its check imports this module.
+        from replay import speech_edit_evidence
+
+        return speech_edit_evidence.assess(speech, delivery=delivery, root=root)
     pipeline_index = delivery.parent.parent / "metadata" / "pipeline-evidence.json"
     if pipeline_index.is_file():
         # Recording-pipeline deliveries carry their own step evidence (replay.pipeline_completion).
@@ -529,10 +544,10 @@ def current_candidate_delivery(root: Path, storage: Path) -> Path | None:
     ):
         raise ReplayError("Current candidate publisher evidence differs")
     if (
-        selection.stat() != before
+        not unchanged(before, selection.stat())
         or selection.read_bytes() != content
-        or target.stat() != media_before
-        or transcript.stat() != transcript_before
+        or not unchanged(media_before, target.stat())
+        or not unchanged(transcript_before, transcript.stat())
     ):
         raise ReplayError("Current candidate changed during discovery")
     return named

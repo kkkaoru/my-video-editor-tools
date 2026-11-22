@@ -877,6 +877,10 @@ def test_the_compute_pin_names_every_choice_that_changes_the_fill(
     assert (
         sttn.compute() == f"v1-float16-n7-skip{sttn.EDGE}-rowsm4-reuse0.02-any{sttn.REUSE_SLACK}-o6"
     )
+    assert (
+        sttn.compute("torch-rocm-fp32-ab")
+        == "v1-torch-rocm-fp32-ab-n7-skip4-rowsall-reuse0.02-any3-o6"
+    )
 
 
 def test_decoded_rows_are_whole_feature_rows_with_the_margin(

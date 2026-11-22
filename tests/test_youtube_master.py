@@ -14,6 +14,7 @@ from replay.core import ReplayError
 
 FFMPEG = "ffmpeg"
 FFPROBE = "ffprobe"
+GROUPS = '{"version": 1, "groups": [{"name": "1", "ranges": [{"start": 1, "end": 2}]}]}\n'
 
 
 def movie(path: Path, *, size: str = "720x1280", seconds: float = 2.0, codec: str = "libx264",
@@ -32,6 +33,7 @@ def excerpt(tmp_path: Path) -> tuple[Path, Path]:
     delivery = movie(tmp_path / "lib/clip/delivery/S_JST_clip-review.mp4")
     delivery.with_suffix(".srt").write_text("1\n00:00:00,000 --> 00:00:01,000\na\n", "utf-8")
     delivery.with_suffix(".srt.excitement.json").write_text("{}", encoding="utf-8")
+    delivery.with_suffix(".export-groups.json").write_text(GROUPS, encoding="utf-8")
     summaries = delivery.with_suffix(".srt.summaries")
     summaries.mkdir(mode=0o700)
     (summaries / "current.json").write_text("{}", encoding="utf-8")
@@ -59,10 +61,14 @@ def test_an_excerpt_moves_to_its_verified_master_and_the_rest_is_deleted(
         "1\n00:00:00,000 --> 00:00:01,000\na\n"
     )
     assert printed.with_suffix(".srt.excitement.json").is_file()
+    # The viewer's clip groups move with the movie: the user worked on them on the delivery the
+    # master replaced (2026-11-19).
+    assert printed.with_suffix(".export-groups.json").read_text(encoding="utf-8") == GROUPS
     assert (printed.with_suffix(".srt.summaries") / "current.json").is_file()
     assert printed.with_suffix(".srt.summaries").stat().st_mode & 0o777 == 0o700
     assert not delivery.exists()
     assert not delivery.with_suffix(".srt").exists()
+    assert not delivery.with_suffix(".export-groups.json").exists()
     assert not encode.exists()
     assert not encode.with_name(delivery.name).exists()
     proof = json.loads((printed.parents[1] / "metadata" / master.RECORD).read_text("utf-8"))
@@ -70,7 +76,7 @@ def test_an_excerpt_moves_to_its_verified_master_and_the_rest_is_deleted(
     assert proof["size"] == [720, 1280]
     assert proof["psnrMeanDb"] >= 35
     logged = (tmp_path / master.DELETIONS).read_text(encoding="utf-8")
-    assert logged.count("replaced by its verified YouTube encode") == 6
+    assert logged.count("replaced by its verified YouTube encode") == 7
     assert not delivery.with_suffix(".srt.summaries").exists()
 
 
@@ -229,6 +235,20 @@ def test_a_verified_excerpt_is_still_decoded_whole(
     monkeypatch.setattr(movie_decode, "decodes", lambda *_a, **_k: False)
     with pytest.raises(ReplayError, match="decodes"):
         master.verified(delivery, encode, ffmpeg=FFMPEG, ffprobe=FFPROBE)
+
+
+def test_the_separated_bed_moves_beside_the_master(tmp_path: Path) -> None:
+    delivery = tmp_path / "lib/clip/delivery/S_JST_clip-review.mp4"
+    master_movie = tmp_path / "lib/clip/revisions/youtube-x/delivery/S_JST_clip-review.mp4"
+    master_movie.parent.mkdir(parents=True)
+    master_movie.write_bytes(b"m")
+    bed = delivery.with_suffix(".bgm.m4a")
+    bed.parent.mkdir(parents=True)
+    bed.write_bytes(b"bed")
+    master.carry(delivery, master_movie)
+    # The Viewer's 分離BGM checkbox and the export read the bed beside the current delivery, so
+    # the master keeps it (user, 2026-11-21).
+    assert master_movie.with_suffix(".bgm.m4a").read_bytes() == b"bed"
 
 
 def test_the_staged_remux_is_made_once_for_the_hls_encode_and_the_master(

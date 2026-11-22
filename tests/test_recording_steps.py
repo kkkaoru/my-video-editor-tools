@@ -72,6 +72,10 @@ class Producers:
     def __call__(self, command: Sequence[str], log: Path) -> None:
         self.commands.append(list(command))
         work = self.work()
+        if "-m" not in command:
+            # A tool call, not a module: ffmpeg writes the file it was given last.
+            Path(command[-1]).write_text("", encoding="utf-8")
+            return
         name = command[command.index("-m") + 1]
         if name == "replay.replay_preparation_plan":
             work.mkdir()
@@ -134,7 +138,7 @@ def upstream(tmp_path: Path, *names: str) -> None:
 
 
 def modules(producers: Producers) -> list[str]:
-    return [command[command.index("-m") + 1] for command in producers.commands]
+    return [command[command.index("-m") + 1] for command in producers.commands if "-m" in command]
 
 
 def clocked(path: Path, tmp_path: Path) -> None:
@@ -697,6 +701,9 @@ class GateProducers(Producers):
 
     def __call__(self, command: Sequence[str], log: Path) -> None:
         self.commands.append(list(command))
+        if "replay.voice_speaker_gate" not in command:
+            Path(command[-1]).write_text("", encoding="utf-8")  # the music bed
+            return
         directory = Path(command[command.index("replay.voice_speaker_gate") + 2])
         directory.mkdir(parents=True)
         (directory / "vocals.wav").write_bytes(b"gated")
@@ -750,7 +757,7 @@ def test_a_finished_gate_is_not_redone_and_nothing_is_separated_again(tmp_path: 
     (namespace / "speaker-gate-v1/receipt.json").write_text("{}", encoding="utf-8")
     producers = Producers(tmp_path)
     receipt = steps.execute("separation", path, run=producers)
-    assert producers.commands == []
+    assert modules(producers) == []
     outputs = json.loads(receipt.read_text("utf-8"))["outputs"]
     assert outputs["vocals"]["path"] == str(namespace / "speaker-gate-v1/vocals.wav")
 
@@ -794,7 +801,7 @@ def test_a_stacked_cleanup_composes_the_layout_asked_for_now(
                 "orientation": {
                     "stack": [
                         {"crop": [0, 8, 4, 4], "height": 960},
-                        {"crop": [2, 8, 2, 4], "height": 960},
+                        {"crop": [2, 8, 2, 4], "height": 960, "width": 812},
                     ],
                     "leftOut": [[0, 0, 4, 8]],
                 },
@@ -823,7 +830,7 @@ def test_a_stacked_cleanup_composes_the_layout_asked_for_now(
     assert calls == [
         (
             source_stack.Stack(
-                panels=(((0, 8, 4, 4), 960), ((2, 8, 2, 4), 960)),
+                panels=(((0, 8, 4, 4), 960, 1080), ((2, 8, 2, 4), 960, 812)),
                 left_out=((0, 0, 4, 8),),
             ),
             tmp_path / "source.mp4",
@@ -1572,3 +1579,11 @@ def test_asr_with_timing_moves_the_finished_labels_once(tmp_path: Path) -> None:
 def test_a_forced_asr_removes_the_timed_labels_and_their_recognition(tmp_path: Path) -> None:
     names = {path.name for path in steps.asr_outputs(tmp_path)}
     assert {"labels-dtw-v1.json", "dtw-timing"} <= names
+
+
+def test_a_missing_stage_executable_is_reported_not_raised_as_oserror(tmp_path: Path) -> None:
+    producer = steps.Producer()
+    missing = tmp_path / "transcript-summary"
+    with pytest.raises(ReplayError, match="Missing executable"):
+        producer([str(missing), "generate"], tmp_path / "step.log")
+    assert not (tmp_path / "step.log").exists()

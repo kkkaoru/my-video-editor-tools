@@ -88,16 +88,27 @@ def test_the_config_reaches_captions_json_and_keeps_the_voice_by_default(tmp_pat
 
 def test_a_stack_gives_its_panels_and_what_it_leaves_out() -> None:
     assert video_config.stack({
-        "stack": [{"crop": [0, 8, 4, 4], "height": 1000}, {"crop": [4, 8, 2, 4], "height": 920}],
+        "stack": [{"crop": [0, 8, 4, 4], "height": 1000},
+                  {"crop": [4, 8, 2, 4], "height": 920, "width": 812}],
         "leftOut": [[0, 0, 6, 8]],
-    }) == ([((0, 8, 4, 4), 1000), ((4, 8, 2, 4), 920)], [(0, 0, 6, 8)])  # fmt: skip
+    }) == ([((0, 8, 4, 4), 1000, 1080), ((4, 8, 2, 4), 920, 812)], [(0, 0, 6, 8)])  # fmt: skip
 
 
-def test_a_stack_panel_holds_a_crop_and_a_height_only() -> None:
+def test_a_stack_panel_s_width_leaves_even_sides() -> None:
+    with pytest.raises(ReplayError, match="leaves even sides"):
+        video_config.stack({
+            "stack": [{"crop": [0, 8, 4, 4], "height": 960},
+                      {"crop": [4, 8, 2, 4], "height": 960, "width": 814}],
+        })  # fmt: skip
+    with pytest.raises(ReplayError, match="leaves even sides"):
+        video_config.stack({
+            "stack": [{"crop": [0, 8, 4, 4], "height": 960},
+                      {"crop": [4, 8, 2, 4], "height": 960, "width": 1084}],
+        })  # fmt: skip
     with pytest.raises(ReplayError, match="each a crop and a height"):
         video_config.stack({
             "stack": [{"crop": [0, 8, 4, 4], "height": 960},
-                      {"crop": [4, 8, 2, 4], "height": 960, "width": 812}],
+                      {"crop": [4, 8, 2, 4], "height": 960, "blur": 8}],
         })  # fmt: skip
 
 
@@ -178,7 +189,7 @@ def test_a_setting_held_by_both_the_config_and_its_side_file_is_refused(tmp_path
         ),
         ({"version": 1, "captions": {"fill": "white"}}, "captions.fill"),
         ({"version": 1, "cut": {"speakerOnly": "yes"}}, "cut.speakerOnly must be true or false"),
-        ({"version": 1, "speakers": {"count": 3}}, "multi-speaker"),
+        ({"version": 1, "speakers": {"count": 9}}, "speakers.count is 1 to 8"),
         ({"version": 1, "speakers": {"icon": "/i"}}, "icon needs the speaker's name"),
         ({"version": 1, "speakers": {"bad": 1}}, "speakers takes only"),
         ({"version": 1, "captions": {"layout": {"nameplate": {}}}}, "nameplate needs"),
@@ -189,9 +200,11 @@ def test_a_setting_held_by_both_the_config_and_its_side_file_is_refused(tmp_path
         ({"version": 1, "audio": {"judge": 1}}, "audio.judge must be true or false"),
         ({"version": 1, "audio": {"repair": "on"}}, "audio.repair must be true or false"),
         ({"version": 1, "audio": {"restore": True}}, "audio takes only"),
-        ({"version": 1, "cut": {"nonSpeech": False}}, "cannot turn it off"),
-        ({"version": 1, "cleanup": {"sourceCaptions": False}}, "cannot turn it off"),
+        ({"version": 1, "cut": {"nonSpeech": "yes"}}, "cut.nonSpeech must be true or false"),
+        ({"version": 1, "cleanup": {"sourceCaptions": 1}}, "true or false"),
         ({"version": 1, "cleanup": {"commentBoxes": "yes"}}, "true or false"),
+        ({"version": 1, "cleanup": {"overlays": []}}, "cleanup.overlays is a non-empty list"),
+        ({"version": 1, "cleanup": {"overlays": [[1, 2, 4, 4]]}}, "even source pixels"),
         ({"version": 1, "clips": 0}, "clips must be true or false"),
         ({"version": 1, "channelLabel": " "}, "channelLabel is a non-empty string"),
         ({"version": 1, "asrGlossary": ["relative.json"]}, "absolute paths"),
@@ -271,8 +284,46 @@ def test_the_deesser_reaches_captions_json_only_when_enabled(tmp_path: Path) -> 
     assert caption_layout.captions_settings({"version": 1}, off) == {"version": 1}
 
 
+def test_cleanup_overlays_give_their_boxes() -> None:
+    config = {"version": 1, "cleanup": {"sourceCaptions": True, "overlays": [[24, 268, 696, 64]]}}
+    assert video_config.validated(config) == config
+    assert video_config.overlays([[24, 268, 696, 64], [0, 0, 2, 2]]) == [
+        (24, 268, 696, 64), (0, 0, 2, 2),
+    ]  # fmt: skip
+
+
 def test_verticals_give_the_inset_and_float_ranges() -> None:
     assert video_config.verticals({"inset": [1356, 680, 312, 324], "ranges": [[238, 840.5]]}) == (
         (1356, 680, 312, 324),
         [(238.0, 840.5)],
     )
+
+
+def test_a_speech_edit_names_words_respellings_and_spans_to_silence() -> None:
+    wanted = {"cut": ["フォロー"], "omit": ["シェアハピ"], "replace": [["コシアン", "こしあん"]],
+              "mute": [{"source": [1146.38, 1147.43], "text": "フォローありがとう"}]}  # fmt: skip
+    assert video_config.validated({"version": 1, "speechEdit": wanted})["speechEdit"] == wanted
+    assert video_config.speech_edit({"cut": ["ハートミー"]}) == {"cut": ["ハートミー"]}
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        ({}, "speechEdit takes"),
+        ([], "speechEdit takes"),
+        ({"cuts": ["a"]}, "speechEdit takes"),
+        ({"cut": "フォロー"}, "speechEdit.cut is a list of words"),
+        ({"omit": [" "]}, "speechEdit.omit is a list of words"),
+        ({"cut": ["a\nb"]}, "speechEdit.cut is a list of words"),
+        ({"replace": [["コシアン"]]}, r"speechEdit.replace is a list of \[word, respelling\]"),
+        ({"replace": "x"}, r"speechEdit.replace is a list of \[word, respelling\]"),
+        ({"mute": [{"source": [2.0, 1.0], "text": "a"}]}, "speechEdit.mute is a list"),
+        ({"mute": [{"source": [1, 2]}]}, "speechEdit.mute is a list"),
+        ({"mute": [{"source": [True, 2], "text": "a"}]}, "speechEdit.mute is a list"),
+        ({"mute": [{"source": [1, 2], "text": " "}]}, "speechEdit.mute is a list"),
+        ({"mute": {"source": [1, 2], "text": "a"}}, "speechEdit.mute is a list"),
+    ],
+)
+def test_a_malformed_speech_edit_is_refused(value: object, message: str) -> None:
+    with pytest.raises(ReplayError, match=message):
+        video_config.validated({"version": 1, "speechEdit": value})

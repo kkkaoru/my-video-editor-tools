@@ -16,7 +16,12 @@ from replay.jobs import already_complete, prepared_download_once
 from replay.recordings import Notice, UnavailableReplay, numeric_id, recording_filename
 from replay.tiktok_api import APINetworkError, TikTokAPI
 
-DEFAULT_MEDIA_HOSTS = ("v16m.tiktokcdn.com", "sf16-videoarch-live-tos-sign.tiktokcdn.com")
+# Exact hosts the authorized replay API has advertised; v16m-ttgl first on 2026-11-11.
+DEFAULT_MEDIA_HOSTS = (
+    "v16m.tiktokcdn.com",
+    "v16m-ttgl.tiktokcdn.com",
+    "sf16-videoarch-live-tos-sign.tiktokcdn.com",
+)
 DOWNLOAD_RETRIES: Final[int] = 3
 RETRY_WAIT_SECONDS: Final[float] = 30.0
 # Nothing answered, or the media host refused a URL the next attempt resolves afresh. What the

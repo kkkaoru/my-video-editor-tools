@@ -56,6 +56,9 @@ def test_vp9_and_opus_are_reencoded_keeping_every_pts_and_the_audio(tmp_path: Pa
     assert receipt["outputSHA256"] == sha256(output)
     again = decodable.prepared(source, store, ffmpeg="/missing", ffprobe="ffprobe")
     assert again == output
+    output.unlink()
+    rebuilt = decodable.prepared(source, store, ffmpeg="ffmpeg", ffprobe="ffprobe")
+    assert rebuilt == output and output.is_file()
     output.write_bytes(b"changed")
     with pytest.raises(ReplayError, match="no longer matches"):
         decodable.prepared(source, store, ffmpeg="ffmpeg", ffprobe="ffprobe")

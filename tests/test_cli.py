@@ -146,6 +146,7 @@ def test_download_all_command(
     assert acquire.call_args.kwargs["options"].workers == 3
     assert acquire.call_args.kwargs["options"].hosts == (
         "v16m.tiktokcdn.com",
+        "v16m-ttgl.tiktokcdn.com",
         "sf16-videoarch-live-tos-sign.tiktokcdn.com",
         "extra.test",
     )

@@ -48,12 +48,14 @@ def _sample_regions(
 
 
 def _line_boxes(
-    sampled: Mapping[int, FrameObservation], index: int, zone: Region, radius: int
+    sampled: Mapping[int, FrameObservation], index: int, zone: Region, radius: int, floor_px: int
 ) -> list[list[int]]:
     """Recognised line boxes of sampled frames within ``radius`` that touch the caption zone.
 
     Only horizontal boxes count: caption lines are wider than tall, while rotated or vertical
     interface text read inside the zone would stretch the region over unrelated screen content.
+    A box thinner than ``floor_px`` is a rule line or a pink streak read as text, not a caption
+    line: its own colour would otherwise be counted as an unrepaired caption remnant.
     Captions fade in and out, so a frame's own recognition can miss lines that its neighbours
     read clearly; the union over the temporal neighbourhood keeps those lines in the colour key.
     """
@@ -67,12 +69,39 @@ def _line_boxes(
             horizontal = right - left >= bottom - top
             if (
                 line.text.strip()
+                and bottom - top >= floor_px
                 and touches
                 and horizontal
                 and [left, top, right, bottom] not in found
             ):
                 found.append([left, top, right, bottom])
     return found
+
+
+def _line_floor(sampled: Mapping[int, FrameObservation], zone: Region) -> int:
+    """Shortest box a caption line can have in this chunk.
+
+    A rule line or a pink decorative streak read as text has a box a few pixels tall, while a
+    caption line's box is as tall as its glyphs. The reference is the median of the chunk's
+    taller half of reads: thin misreads are the many small ones and cannot drag it down, and a
+    caption line cannot be a quarter of it. The band bound keeps one region misread as a single
+    huge line from lifting the floor over the real lines, since the band holds only a few lines.
+    """
+    heights = sorted(
+        ceil(line.rectangle.height)
+        for observation in sampled.values()
+        for line in observation.detections
+        if line.text.strip()
+        and floor(line.rectangle.x) < zone[2]
+        and ceil(line.rectangle.x + line.rectangle.width) > zone[0]
+        and floor(line.rectangle.y) < zone[3]
+        and ceil(line.rectangle.y + line.rectangle.height) > zone[1]
+        and line.rectangle.width >= line.rectangle.height
+    )
+    if not heights:
+        return 0
+    upper = heights[len(heights) // 2 :]
+    return max(4, min(upper[len(upper) // 2] // 4, (zone[3] - zone[1]) // 8))
 
 
 def _line_reach(lines: Sequence[Sequence[int]]) -> list[Region]:
@@ -165,6 +194,7 @@ def admission(
     terminal = clock.pts[-1] + clock.last_duration
     envelope = profile.measured_envelope
     zone: Region = (envelope[0], envelope[1], envelope[0] + envelope[2], envelope[1] + envelope[3])
+    floor_px = _line_floor(sampled, zone)
     masks: list[dict[str, object]] = []
     entries: list[dict[str, object]] = []
     unknown: list[int] = []
@@ -174,7 +204,7 @@ def admission(
             entry["classification"] = "unknown"
             unknown.append(pts)
         else:
-            lines = _line_boxes(sampled, index, zone, radius)
+            lines = _line_boxes(sampled, index, zone, radius, floor_px)
             padded = [
                 (a - LINE_PAD, b - LINE_PAD, c + LINE_PAD, d + LINE_PAD) for a, b, c, d in lines
             ]

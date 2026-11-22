@@ -9,7 +9,7 @@ from replay.caption_io import FrameObservation
 from replay.caption_masks import MaskPolicy, TextDetection, TextRectangle, subtitle_rectangles
 from replay.subtitle_clock import VideoFrameClock
 from replay.subtitle_profile import SubtitleBands, profiled_detections
-from replay.subtitle_stream import SubtitleSpan
+from replay.subtitle_stream import MIN_REGION_PIXELS, SubtitleSpan
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +61,12 @@ def repair_spans(
         x, y, w, h = (int(value) for value in values)
         if start < 0 or end <= start or x + w > width or y + h > height:
             raise ValueError("Mask exceeds part bounds")
+        if min(w, h) < MIN_REGION_PIXELS:
+            # A detected sliver still marks real pixels: widen it to the repairable minimum
+            # instead of dropping the mask and leaving the caption behind.
+            grow = MIN_REGION_PIXELS - min(w, h)
+            w, h = (w + grow, h) if w < h else (w, h + grow)
+            x, y = min(x, width - w), min(y, height - h)
         SubtitleSpan(0, 1, x, y, w, h)
         parsed.append((start, end, (x, y, w, h)))
     spans: list[SubtitleSpan] = []

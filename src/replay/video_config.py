@@ -10,7 +10,8 @@ files, never both for the same setting. Schema (version 1)::
       "version": 1,
       "orientation": "source" | {"aspect": [9, 16], "follow": "character"}
                      | {"stack": [{"crop": [480, 228, 960, 852], "height": 960},
-                                  {"crop": [1582, 670, 338, 300], "height": 960}],
+                                  {"crop": [1582, 680, 338, 400], "height": 960,
+                                   "width": 812}],
                         "leftOut": [[0, 32, 1920, 196]]},
       "speakers": {"count": 1, "name": "streamer", "icon": "/abs/icon.png",
                    "iconSha256": "<sha256>"},
@@ -28,32 +29,41 @@ files, never both for the same setting. Schema (version 1)::
                 "deesser": true,
                 "judge": true},
       "cut": {"nonSpeech": true, "speakerOnly": true},
-      "cleanup": {"sourceCaptions": true, "commentBoxes": false},
+      "cleanup": {"sourceCaptions": true, "commentBoxes": false, "overlays": [[24, 268, 696, 64]]},
       "clips": true,
       "channelLabel": "かしすみるく",
       "asrGlossary": ["/abs/glossary.json"],
-      "verticals": {"inset": [1356, 680, 312, 324], "ranges": [[238, 840]]}
+      "verticals": {"inset": [1356, 680, 312, 324], "ranges": [[238, 840]]},
+      "speechEdit": {"cut": ["ハートミー", "フォロー"], "omit": ["シェアハピ"],
+                     "replace": [["コシアン", "こしあん"]],
+                     "mute": [{"source": [1146.38, 1147.43], "text": "フォローありがとう"}]}
     }
 
 A ``nameplate`` needs ``speakers`` (its name and icon). ``cut.nonSpeech`` and
 ``cleanup.sourceCaptions`` accept only ``true``: the recording pipeline always cuts non-speech and
 always cleans (or verifies the absence of) source captions, so turning either off is refused rather
-than silently ignored. ``audio.repair``, ``audio.deesser`` and ``audio.judge`` (computation-only
-corrections; the repair's WavLM only verifies) default to ``true`` in a video-config.json;
-``false`` turns them off. ``speakers.count`` is 1: several speakers use the multi-speaker flow.
+than silently ignored. ``cleanup.overlays`` lists boxes (x, y, width, height in even source
+pixels) around overlays fixed on the stream, such as a goal banner, that the edit removes
+(``replay.source_overlay_clean``). ``audio.repair``, ``audio.deesser`` and ``audio.judge``
+(computation-only corrections; the repair's WavLM only verifies) default to ``true`` in a
+video-config.json; ``false`` turns them off. ``speakers.count`` is 1: several speakers use the
+multi-speaker flow.
 ``verticals`` asks ``replay.vertical_excerpt`` for 9:16 excerpts of the finished delivery: the
 source's centre with its ``inset`` (x, y, width, height in source pixels: the character's own
 window) placed at the bottom, for each ``[start, end]`` range of delivery seconds.
 
 An ``orientation`` with ``stack`` recomposes the source (``replay.source_stack``): its panels, top
 to bottom, each a ``crop`` of the source (x, y, width, height in even source pixels) scaled to the
-canvas's width and its own ``height``, with nothing around it. ``leftOut`` names what they must
-not show, the source's burned-in captions: that
+canvas's width and its own ``height``; a smaller ``width`` centres it, its sides continuing its
+outermost columns, blurred. ``leftOut`` names what they must not show, the source's burned-in
+captions: that
 replaces the caption survey, whose band could only be the text the picture keeps. Changing the
 panels later redoes only the picture (``source_stack.relaid``). ``captions.fill`` makes the caption
 face that one colour instead of style 20's gradient, keeping its edges and shadow; only the caption
 plan reads it. ``cut.speakerOnly`` keeps only the recording's own speaker in its separated voice
-(``replay.voice_speaker_gate``).
+(``replay.voice_speaker_gate``). ``speechEdit`` cuts the acknowledgments of its ``cut`` words from
+the finished delivery, keeps its ``omit`` words out of the captions, respells ``replace`` pairs and
+silences each ``mute`` span (seconds of the original recording) in place (``replay.speech_edit``).
 """
 
 import json
@@ -67,21 +77,28 @@ from replay.recordings import record
 NAME = "video-config.json"
 KEYS = frozenset(
     {"version", "orientation", "speakers", "captions", "audio", "cut", "cleanup", "clips",
-     "channelLabel", "asrGlossary", "verticals"}
+     "channelLabel", "asrGlossary", "verticals", "speechEdit"}
 )  # fmt: skip
 SPEAKER_KEYS = frozenset({"count", "name", "icon", "iconSha256"})
 CAPTION_KEYS = frozenset({"palette", "layout", "fill"})
 AUDIO_KEYS = frozenset({"delivery", "intent", "loudness", "repair", "deesser", "judge"})
 LOUDNESS_KEYS = frozenset({"targetLufs", "truePeakDbtp"})
 NAMEPLATE_KEYS = frozenset({"font", "fontSha256", "iconX", "iconY", "iconSize", "nameSize"})
+# The portrait framing choices the intake offers: a fixed crop of the source, or one that follows
+# the character's face (with an optional upscale of the crop).
 REFRAME = {"aspect": [9, 16], "follow": "character"}
+FIXED = {"aspect": [9, 16], "follow": "fixed"}
+REFRAME_KEYS = frozenset({"aspect", "follow", "upscale"})
 STACK_KEYS = frozenset({"stack", "leftOut"})
-PANEL_KEYS = frozenset({"crop", "height"})
+PANEL_KEYS = frozenset({"crop", "height", "width"})
+PANEL_REQUIRED = frozenset({"crop", "height"})
 STACK_CANVAS = (1080, 1920)
 COLOUR = re.compile(r"#[0-9A-F]{6}")
 Box = tuple[int, int, int, int]
 DELIVERIES = frozenset({"vocals", "original-mix"})
 VERTICAL_KEYS = frozenset({"inset", "ranges"})
+SPEECH_EDIT_KEYS = frozenset({"cut", "omit", "replace", "mute"})
+MUTE_KEYS = frozenset({"source", "text"})
 # Side files the config replaces, by the setting they hold.
 SIDE_FILES = {
     "orientation": "reframe.json",
@@ -114,11 +131,18 @@ def validated(value: object) -> dict[str, object]:
     if unknown:
         raise ReplayError(f"{NAME}: unknown keys {', '.join(sorted(unknown))}")
     data: dict[str, object] = value
-    if data.get("orientation", "source") not in ("source", REFRAME):
-        stack(data["orientation"])
+    orientation = data.get("orientation", "source")
+    if orientation not in ("source", REFRAME, FIXED):
+        if isinstance(orientation, dict) and "stack" in orientation:
+            stack(orientation)
+        else:
+            reframe(orientation)
     speakers = section(data, "speakers", SPEAKER_KEYS)
-    if speakers and (speakers.get("count", 1) != 1 or type(speakers.get("count", 1)) is not int):
-        raise ReplayError(f"{NAME}: speakers.count is 1 (several speakers: multi-speaker flow)")
+    count = speakers.get("count", 1)
+    if speakers and (type(count) is not int or not 1 <= count <= 8):
+        raise ReplayError(
+            f"{NAME}: speakers.count is 1 to 8 (several speakers: multi-speaker flow)"
+        )
     if ("icon" in speakers or "iconSha256" in speakers) and "name" not in speakers:
         raise ReplayError(f"{NAME}: a speaker icon needs the speaker's name")
     captions = section(data, "captions", CAPTION_KEYS)
@@ -144,14 +168,16 @@ def validated(value: object) -> dict[str, object]:
             flag(audio[key], f"audio.{key}")
     cut = section(data, "cut", frozenset({"nonSpeech", "speakerOnly"}))
     if "nonSpeech" in cut:
-        flag(cut["nonSpeech"], "cut.nonSpeech", fixed=True)
+        flag(cut["nonSpeech"], "cut.nonSpeech")
     if "speakerOnly" in cut:
         flag(cut["speakerOnly"], "cut.speakerOnly")
-    cleanup = section(data, "cleanup", frozenset({"sourceCaptions", "commentBoxes"}))
+    cleanup = section(data, "cleanup", frozenset({"sourceCaptions", "commentBoxes", "overlays"}))
     if "sourceCaptions" in cleanup:
-        flag(cleanup["sourceCaptions"], "cleanup.sourceCaptions", fixed=True)
+        flag(cleanup["sourceCaptions"], "cleanup.sourceCaptions")
     if "commentBoxes" in cleanup:
         flag(cleanup["commentBoxes"], "cleanup.commentBoxes")
+    if "overlays" in cleanup:
+        overlays(cleanup["overlays"])
     if "clips" in data:
         flag(data["clips"], "clips")
     if "channelLabel" in data and (
@@ -165,7 +191,52 @@ def validated(value: object) -> dict[str, object]:
         raise ReplayError(f"{NAME}: asrGlossary is a list of absolute paths")
     if "verticals" in data:
         verticals(data["verticals"])
+    if "speechEdit" in data:
+        speech_edit(data["speechEdit"])
     return data
+
+
+def speech_edit(value: object) -> dict[str, object]:
+    """``speechEdit``, refused unless well formed: word lists, [word, respelling] pairs and spans
+    of the original recording's seconds with what is said there."""
+    if not isinstance(value, dict) or not value or not set(value) <= SPEECH_EDIT_KEYS:
+        raise ReplayError(f"{NAME}: speechEdit takes {', '.join(sorted(SPEECH_EDIT_KEYS))}")
+    data: dict[str, object] = value
+    for key in ("cut", "omit"):
+        if not words(data.get(key, [])):
+            raise ReplayError(f"{NAME}: speechEdit.{key} is a list of words")
+    pairs = data.get("replace", [])
+    if not isinstance(pairs, list) or not all(
+        isinstance(pair, list) and len(pair) == 2 and words(pair) for pair in pairs
+    ):
+        raise ReplayError(f"{NAME}: speechEdit.replace is a list of [word, respelling] pairs")
+    mutes = data.get("mute", [])
+    if not isinstance(mutes, list) or not all(muted(item) for item in mutes):
+        raise ReplayError(f"{NAME}: speechEdit.mute is a list of {{source: [start, end], text}}")
+    return data
+
+
+def words(value: object) -> bool:
+    return isinstance(value, list) and all(
+        isinstance(word, str) and word.strip() and "\n" not in word for word in value
+    )
+
+
+def muted(item: object) -> bool:
+    """A span to silence: source seconds [start, end) after zero, and what is said there."""
+    if not isinstance(item, dict) or set(item) != MUTE_KEYS:
+        return False
+    source, text = item["source"], item["text"]
+    return (
+        isinstance(source, list)
+        and len(source) == 2
+        and all(
+            isinstance(second, (int, float)) and not isinstance(second, bool) for second in source
+        )
+        and 0 <= source[0] < source[1]
+        and isinstance(text, str)
+        and bool(text.strip())
+    )
 
 
 def box(value: object, name: str) -> Box:
@@ -180,6 +251,13 @@ def box(value: object, name: str) -> Box:
     return value[0], value[1], value[2], value[3]
 
 
+def overlays(value: object) -> list[Box]:
+    """``cleanup.overlays``: boxes around the fixed overlays the edit removes."""
+    if not isinstance(value, list) or not value:
+        raise ReplayError(f"{NAME}: cleanup.overlays is a non-empty list of boxes")
+    return [box(item, "a cleanup.overlays box") for item in value]
+
+
 def overlapping(first: Box, second: Box) -> bool:
     return (
         first[0] < second[0] + second[2]
@@ -189,13 +267,31 @@ def overlapping(first: Box, second: Box) -> bool:
     )
 
 
-def stack(value: object) -> tuple[list[tuple[Box, int]], list[Box]]:
-    """A stack's panels, top to bottom (crop, height on the canvas), and what they leave out."""
+def reframe(value: object) -> dict[str, object]:
+    """A portrait framing intent: the 9:16 aspect, whether the crop follows the character's face or
+    stays fixed, and whether the crop is upscaled to the canvas."""
+    if (
+        not isinstance(value, dict)
+        or not {"aspect", "follow"} <= set(value) <= REFRAME_KEYS
+        or value.get("aspect") != [9, 16]
+        or value.get("follow") not in ("character", "fixed")
+    ):
+        raise ReplayError(
+            f'{NAME}: orientation is "source", a 9:16 intent (follow character or fixed) or a stack'
+        )
+    if "upscale" in value:
+        flag(value["upscale"], "orientation.upscale")
+    return value
+
+
+def stack(value: object) -> tuple[list[tuple[Box, int, int]], list[Box]]:
+    """A stack's panels, top to bottom (crop, height and width on the canvas), and what they leave
+    out."""
     panels = value.get("stack") if isinstance(value, dict) else None
     if not isinstance(value, dict) or not set(value) <= STACK_KEYS or not isinstance(panels, list):
         raise ReplayError(f'{NAME}: orientation is "source", {json.dumps(REFRAME)} or a stack')
     rows = [record(panel) for panel in panels]
-    if len(rows) < 2 or not all(set(row) == PANEL_KEYS for row in rows):
+    if len(rows) < 2 or not all(PANEL_REQUIRED <= set(row) <= PANEL_KEYS for row in rows):
         raise ReplayError(f"{NAME}: a stack has at least two panels, each a crop and a height")
     heights = [row["height"] for row in rows]
     if (
@@ -203,6 +299,13 @@ def stack(value: object) -> tuple[list[tuple[Box, int]], list[Box]]:
         or sum(int(str(item)) for item in heights) != STACK_CANVAS[1]
     ):
         raise ReplayError(f"{NAME}: a stack's even heights add up to {STACK_CANVAS[1]}")
+    widths = [row.get("width", STACK_CANVAS[0]) for row in rows]
+    # Each side of a narrower panel is as wide, and even for 4:2:0.
+    if not all(
+        type(item) is int and 0 < item <= STACK_CANVAS[0] and (STACK_CANVAS[0] - item) % 4 == 0
+        for item in widths
+    ):
+        raise ReplayError(f"{NAME}: a stack panel's width leaves even sides of {STACK_CANVAS[0]}")
     crops = [box(row["crop"], "a stack panel's crop") for row in rows]
     left = value.get("leftOut", [])
     if not isinstance(left, list):
@@ -210,7 +313,11 @@ def stack(value: object) -> tuple[list[tuple[Box, int]], list[Box]]:
     out = [box(item, "a leftOut box") for item in left]
     if any(overlapping(crop, item) for crop in crops for item in out):
         raise ReplayError(f"{NAME}: a stack panel shows what leftOut leaves out")
-    return [(crop, int(str(row["height"]))) for crop, row in zip(crops, rows, strict=True)], out
+    panels = [
+        (crop, int(str(row["height"])), int(str(width)))
+        for crop, row, width in zip(crops, rows, widths, strict=True)
+    ]
+    return panels, out
 
 
 def verticals(value: object) -> tuple[tuple[int, int, int, int], list[tuple[float, float]]]:

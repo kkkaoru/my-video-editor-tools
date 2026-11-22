@@ -22,6 +22,7 @@ rerun the whole command.
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import threading
@@ -30,7 +31,7 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from replay import edit_completion, recording_queue, video_config, youtube_original
+from replay import edit_completion, recording_queue, youtube_original
 from replay.core import ReplayError
 from replay.recordings import record
 
@@ -39,6 +40,12 @@ RETRY_SECONDS = 900.0
 # 15 minutes apart: a 1.6 h archive took about 16 h to leave post_live (2026-11-04).
 ATTEMPTS = 96
 FAILURES = (ReplayError, OSError, ValueError, subprocess.SubprocessError)
+# A link to one video as it is pasted: a watch URL with other parameters, a live path (a stream
+# just ended, 2026-11-09) or youtu.be; YouTube IDs are 11 characters.
+LINK = re.compile(
+    r"https://(?:(?:www\.|m\.)?youtube\.com/(?:watch\?(?:[^#]*&)?v=|live/)|youtu\.be/)"
+    r"([A-Za-z0-9_-]{11})(?:[?&#].*)?"
+)
 LAYOUT = {
     "canvas": [1080, 1920],
     "align": "centre",
@@ -47,6 +54,20 @@ LAYOUT = {
     "regionBottom": 1800,
     "regionRight": 1080,
 }
+# What the intake asks before a video is queued: the source's own aspect (auto detects it), how a
+# wide source is shown on the portrait canvas, and the three edits every recording must decide.
+ASPECTS = ("auto", "landscape", "portrait")
+DISPLAYS = ("fixed", "character")
+SWITCHES = ("on", "off")
+
+
+def canonical_url(url: str) -> str:
+    """The watch URL of a link to one YouTube video, the only form the download takes; any other
+    link is refused at once instead of failing every retry for a day."""
+    found = LINK.fullmatch(url)
+    if found is None:
+        raise ReplayError(f"Not a link to one YouTube video: {url}")
+    return f"https://www.youtube.com/watch?v={found.group(1)}"
 
 
 def video_id_of(url: str) -> str:
@@ -95,8 +116,29 @@ def wait_for_original(
     return found
 
 
-def measured_config(original: Path, *, ffprobe: str = "ffprobe") -> dict[str, object]:
-    """The default per-video settings for this original's frame and channel."""
+def measured_config(
+    original: Path,
+    *,
+    ffprobe: str = "ffprobe",
+    aspect: str = "auto",
+    display: str | None = None,
+    speakers: int = 1,
+    caption_removal: bool = True,
+    silence_cut: bool = True,
+    speech_correction: bool = True,
+) -> dict[str, object]:
+    """The per-video settings for this original's frame and the intake's choices.
+
+    A portrait source keeps its own frame and the display choice does not apply; a wide one is
+    cropped to 9:16 either at a fixed framing or around the tracked character, and the tracked
+    crop is upscaled to the canvas. The output canvas is portrait in every case.
+    """
+    if aspect not in ASPECTS:
+        raise ReplayError(f"aspect is one of {', '.join(ASPECTS)}")
+    if display is not None and display not in DISPLAYS:
+        raise ReplayError(f"display is one of {', '.join(DISPLAYS)}")
+    if not 1 <= speakers <= 8:
+        raise ReplayError("speakers is 1 to 8")
     probe = subprocess.run(
         [ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
          "-of", "json", str(original)],
@@ -104,13 +146,27 @@ def measured_config(original: Path, *, ffprobe: str = "ffprobe") -> dict[str, ob
     )  # fmt: skip
     stream = record(json.loads(probe.stdout)["streams"][0])
     portrait = int(str(stream["height"])) > int(str(stream["width"]))
+    if aspect == "portrait" and display is not None:
+        raise ReplayError("a portrait source keeps its frame: the display choice does not apply")
+    resolved = "portrait" if portrait and aspect == "auto" else aspect
+    if resolved == "auto":
+        resolved = "portrait" if portrait else "landscape"
+    if resolved == "landscape" and display is None:
+        raise ReplayError("a wide source needs a display choice: fixed or character")
+    orientation: object = "source"
+    if resolved == "landscape":
+        orientation = {"aspect": [9, 16], "follow": display}
+        if display == "character":
+            orientation = {**orientation, "upscale": True}
     channel = json.loads((original.parent / "channel.json").read_text(encoding="utf-8"))
     return {
         "version": 1,
-        "orientation": "source" if portrait else video_config.REFRAME,
+        "orientation": orientation,
+        "speakers": {"count": speakers},
         "captions": {"layout": LAYOUT},
-        "cut": {"nonSpeech": True},
-        "cleanup": {"sourceCaptions": True, "commentBoxes": False},
+        "cut": {"nonSpeech": silence_cut},
+        "cleanup": {"sourceCaptions": caption_removal, "commentBoxes": False},
+        "audio": {"repair": speech_correction},
         "channelLabel": str(record(channel)["channel"]),
     }
 
@@ -124,6 +180,12 @@ def intake(
     checkout: Path,
     accept_provisional: bool = False,
     cookies_from_browser: str | None = None,
+    aspect: str = "auto",
+    display: str | None = None,
+    speakers: int = 1,
+    caption_removal: bool = True,
+    silence_cut: bool = True,
+    speech_correction: bool = True,
     sleep: Callable[[float], None] = time.sleep,
 ) -> str:
     """One video: its original, its settings and edit configuration, its place in the queue."""
@@ -140,7 +202,16 @@ def intake(
     edit_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     settings = edit_root / "video-config.json"
     if not settings.exists():
-        text = json.dumps(measured_config(original), ensure_ascii=False, indent=1)
+        config = measured_config(
+            original,
+            aspect=aspect,
+            display=display,
+            speakers=speakers,
+            caption_removal=caption_removal,
+            silence_cut=silence_cut,
+            speech_correction=speech_correction,
+        )
+        text = json.dumps(config, ensure_ascii=False, indent=1)
         settings.write_text(text + "\n", encoding="utf-8")
     if not (edit_root / "edit-config.json").exists():
         edit_completion.create_youtube_config(
@@ -162,10 +233,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--ffmpeg-directory", type=Path, required=True)
     parser.add_argument("--accept-provisional", action="store_true")
     parser.add_argument("--cookies-from-browser")
+    parser.add_argument("--aspect", choices=ASPECTS, default="auto")
+    parser.add_argument("--display", choices=DISPLAYS)
+    parser.add_argument("--speakers", type=int, default=1)
+    parser.add_argument("--caption-removal", choices=SWITCHES, default="on")
+    parser.add_argument("--silence-cut", choices=SWITCHES, default="on")
+    parser.add_argument("--speech-correction", choices=SWITCHES, default="on")
     parser.add_argument("urls", nargs="+")
     args = parser.parse_args(argv)
+    try:
+        urls = [canonical_url(url) for url in args.urls]
+    except ReplayError as refused:
+        parser.error(str(refused))
     checkout = Path.cwd().resolve()
-    with ThreadPoolExecutor(max_workers=len(args.urls)) as pool:
+    with ThreadPoolExecutor(max_workers=len(urls)) as pool:
         jobs = {
             url: pool.submit(
                 intake,
@@ -176,8 +257,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 checkout=checkout,
                 accept_provisional=args.accept_provisional,
                 cookies_from_browser=args.cookies_from_browser,
+                aspect=args.aspect,
+                display=args.display,
+                speakers=args.speakers,
+                caption_removal=args.caption_removal == "on",
+                silence_cut=args.silence_cut == "on",
+                speech_correction=args.speech_correction == "on",
             )
-            for url in args.urls
+            for url in urls
         }
     failed = {url: job.exception() for url, job in jobs.items() if job.exception() is not None}
     for url, error in failed.items():

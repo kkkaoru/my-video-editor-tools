@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from replay.core import ReplayError
+from replay.core import unchanged as unchanged
 from replay.delivery_output_names import delivery_stem
 from replay.edit_completion import EditConfig, load_config
 from replay.fcp_caption_srt import srt_text
@@ -154,7 +155,7 @@ def _publish_locked(
     delivery.mkdir(mode=0o700)
     published_movie = delivery / f"{stem}{movie.suffix.lower()}"
     transcript = delivery / f"{stem}.srt"
-    if movie.stat() != media_stat:
+    if not unchanged(media_stat, movie.stat()):
         raise ReplayError("Candidate media changed before publication")
     _write_new(transcript, subtitles)
     published_movie.symlink_to(os.path.relpath(movie, delivery))
@@ -181,7 +182,7 @@ def _publish_locked(
     if not probe.exists():
         _write_new(probe, _json({"format": {"filename": str(source)}}))
     if (
-        movie.stat() != media_stat
+        not unchanged(media_stat, movie.stat())
         or file_digest(options.fcpxml) != fcpxml_sha256
         or file_digest(options.edit_root / "edit-config.json") != config_sha256
     ):

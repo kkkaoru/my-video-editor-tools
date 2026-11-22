@@ -41,6 +41,7 @@ def _fake(
     progress: int = 1,
     recovers: bool = False,
     extra: str | None = None,
+    packets: str = "0.023220\n0.023220\n",
 ) -> list[list[str]]:
     calls: list[list[str]] = []
 
@@ -49,17 +50,18 @@ def _fake(
         if "--dump-single-json" in args:
             return subprocess.CompletedProcess(args, 0, _metadata(status))
         if args[0] == "/ffmpeg/ffprobe":
-            return subprocess.CompletedProcess(args, 0, probe)
+            return subprocess.CompletedProcess(
+                args, 0, packets if "-select_streams" in args else probe
+            )
         target = Path(args[-2].replace("%(ext)s", "mp4"))
-        part = target.parent / f"{STEM}.f{refused}.m4a.part"
         if refused and args[args.index("-f") + 1] == f"bv*+{refused}":
-            # Each refused attempt resumes; it adds bytes until the stated number of attempts.
-            if len(part.read_bytes() if part.exists() else b"") < progress:
-                part.write_bytes(part.read_bytes() + b"p" if part.exists() else b"p")
+            # Each refused attempt keeps one more fragment, until the stated number of attempts.
+            kept = len(list(target.parent.glob(f"{STEM}.f{refused}.m4a.part-Frag*")))
+            if kept < progress:
+                (target.parent / f"{STEM}.f{refused}.m4a.part-Frag{kept + 1}").write_bytes(b"f")
                 raise subprocess.CalledProcessError(1, args)
             if not recovers:
                 raise subprocess.CalledProcessError(1, args)
-            part.unlink()
         target.write_bytes(b"media")
         if extra is not None:
             (target.parent / extra).write_bytes(b"part")
@@ -106,6 +108,7 @@ def test_post_live_is_kept_provisionally_with_the_audio_that_downloads(
     assert calls[2][calls[2].index("-f") + 1] == "bv*+140"
     assert calls[3][calls[3].index("-f") + 1] == "bv*+139"
     assert "--abort-on-unavailable-fragments" in calls[3]
+    assert "--keep-fragments" in calls[3]
     assert calls[3][calls[3].index("--concurrent-fragments") + 1] == "8"
     assert calls[3][calls[3].index("--format-sort") + 1] == "res,vbr"
     assert calls[3][-2] == str(tmp_path / f".{STEM}.post_live.partial" / f"{STEM}.%(ext)s")
@@ -142,6 +145,59 @@ def test_a_format_is_resumed_while_attempts_make_progress(
         ]
         == "140"
     )
+    # The joined fragments do not stay beside the original.
+    assert sorted(p.name for p in (tmp_path / STEM).iterdir()) == [
+        "2024-01-01_09-00-00_JST_youtube-abcdefghijk.mp4",
+        "channel.json",
+        "publication.json",
+    ]
+
+
+def test_each_attempt_joins_its_kept_fragments_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    staged: list[list[str]] = []
+
+    def run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "--dump-single-json" in args:
+            return subprocess.CompletedProcess(args, 0, _metadata("post_live"))
+        if args[0] == "/ffmpeg/ffprobe":
+            output = "0.023220\n" if "-select_streams" in args else _probe("5525.1", "5525.0")
+            return subprocess.CompletedProcess(args, 0, output)
+        staging = Path(args[-2]).parent
+        staged.append(sorted(p.name for p in staging.iterdir()))
+        audio = f"{STEM}.f140.m4a"
+        if len(staged) == 1:
+            # Refused after one fragment, its resume state ahead of what it joined.
+            (staging / f"{audio}.part-Frag1").write_bytes(b"1")
+            (staging / f"{audio}.part").write_bytes(b"joined")
+            (staging / f"{audio}.ytdl").write_text("{}", encoding="utf-8")
+            raise subprocess.CalledProcessError(1, args)
+        (staging / f"{audio}.part-Frag2").write_bytes(b"2")
+        (staging / f"{STEM}.mp4").write_bytes(b"media")
+        return subprocess.CompletedProcess(args, 0, "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    directory = download_verified(url=URL, root=tmp_path, ffmpeg_directory=Path("/ffmpeg"))
+    # The second attempt found the fragment, but neither the joined part nor the resume state.
+    assert staged == [[], ["2024-01-01_09-00-00_JST_youtube-abcdefghijk.f140.m4a.part-Frag1"]]
+    assert sorted(p.name for p in directory.iterdir()) == [
+        "2024-01-01_09-00-00_JST_youtube-abcdefghijk.mp4",
+        "channel.json",
+        "publication.json",
+    ]
+
+
+def test_a_download_with_gaps_in_its_audio_is_dropped_and_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake(
+        monkeypatch, status="was_live", probe=_probe("5553.0", "5553.0"),
+        packets="0.023220\n391.024036\n1.021678\nN/A\n",
+    )  # fmt: skip
+    with pytest.raises(ReplayError, match=r"The downloaded audio has 2 gaps \(392 s\); fetched"):
+        download_verified(url=URL, root=tmp_path, ffmpeg_directory=Path("/ffmpeg"))
+    assert list((tmp_path / f".{STEM}.was_live.partial").iterdir()) == []
 
 
 def test_the_processed_archive_replaces_the_provisional_original(
@@ -453,7 +509,7 @@ def test_a_verified_provisional_staging_keeps_its_recorded_audio_format(
     assert download_verified(url=URL, root=tmp_path, ffmpeg_directory=Path("/ffmpeg")) == (
         tmp_path / STEM
     )
-    assert [call[0] for call in calls[1:]] == ["/ffmpeg/ffprobe"]
+    assert [call[0] for call in calls[1:]] == ["/ffmpeg/ffprobe", "/ffmpeg/ffprobe"]
     assert json.loads((tmp_path / STEM / "publication.json").read_text(encoding="utf-8")) == {
         "id": "abcdefghijk",
         "release_timestamp": 1704067200,

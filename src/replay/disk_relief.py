@@ -242,6 +242,12 @@ def offload_rows(rows: list[dict[str, object]]) -> Iterator[tuple[str, str, Path
             yield found[0], "original", Path(path), f"media-original/{data.get('movie')}"
 
 
+def changed_lately(path: Path, keep: Keep) -> bool:
+    """A movie written, restored or linked into a new revision within the keep window (its folder
+    changed then): a new edit of an old broadcast is the one being worked on, so it stays."""
+    return max(path.stat().st_mtime, path.parent.stat().st_mtime) >= keep.cutoff
+
+
 def offload_oldest(
     rows: list[dict[str, object]], *, volume: Path, target: int, keep: Keep, log: Path
 ) -> int:
@@ -251,7 +257,7 @@ def offload_oldest(
         for recording, role, path, key in offload_rows(rows):
             if disk_budget.measure(volume).free >= target:
                 break
-            if recording in keep.recordings:
+            if recording in keep.recordings or changed_lately(path, keep):
                 continue
             size = path.stat().st_size
             try:

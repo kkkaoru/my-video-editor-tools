@@ -150,6 +150,7 @@ def test_only_videos_beyond_the_newest_are_offloaded_and_only_when_proven(
         video(tmp_path, 3),
     ]
     rows[1]["localPath"] = str(tmp_path / "already-offloaded.mp4")
+    os.utime(tmp_path, (OLD, OLD))
     assert [(row[0], row[1], row[3]) for row in relief.offload_rows(rows)] == [
         ("replay-0", "original", "media-original/o0.mp4"),
         ("replay-1", "delivery", "media/m1.mp4"),
@@ -271,3 +272,37 @@ def test_running_recordings_come_from_the_process_list(monkeypatch: pytest.Monke
     )
     monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: type("R", (), {"stdout": listed})())
     assert relief.running_recordings() == {"replay-123", "youtube-abcdefghijk"}
+
+
+def test_a_movie_of_a_revision_made_lately_stays_local_whatever_its_broadcast_date(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old = media(tmp_path / "old/m.mp4")
+    os.utime(tmp_path / "old", (OLD, OLD))
+    linked = media(tmp_path / "new/m.mp4")  # an old file hard-linked into a new revision folder
+    os.utime(tmp_path / "new", (NOW, NOW))
+    assert relief.changed_lately(old, keep()) is False
+    assert relief.changed_lately(linked, keep()) is True
+
+    class Session:
+        def __enter__(self) -> str:
+            return "store"
+
+        def __exit__(self, *_arguments: object) -> None:
+            return None
+
+    calls: list[Path] = []
+    monkeypatch.setattr(r2_worker, "session", lambda _bucket: Session())
+    monkeypatch.setattr(
+        delivery_offload, "offload", lambda _root, *, path, **_kw: calls.append(path)
+    )
+    monkeypatch.setattr(delivery_offload, "uploaded", lambda _key: None)
+    monkeypatch.setattr(delivery_offload, "edit_root", lambda name: tmp_path / name)
+    monkeypatch.setattr(disk_budget, "measure", lambda _volume: Room(0))
+    monkeypatch.setattr(relief, "KEEP_VIDEOS", 0)
+    rows: list[dict[str, object]] = [
+        {"id": "2026-08-26_JST_replay-1-review", "movie": "m.mp4", "localPath": str(linked)},
+        {"id": "2026-08-27_JST_replay-2-review", "movie": "m.mp4", "localPath": str(old)},
+    ]
+    relief.offload_oldest(rows, volume=tmp_path, target=50, keep=keep(), log=tmp_path / "log.jsonl")
+    assert calls == [old]

@@ -2,11 +2,13 @@
 
 Applied when the recording's ``video-config.json`` orientation holds a ``stack``
 (``video_config.stack``): each panel, top to bottom, is a crop of the source scaled to the canvas's
-width and the panel's height, nothing added around it: a character at the frame's edge is centred
-by a crop as wide on each side of it as the frame allows, which enlarges it (the user rejected a
-blurred fill beside a narrower panel, 2026-11-08). A stream's game picture over its character's
-corner is the case it was made for: the regions are fixed, so no tracking runs, and what the panels
-leave out (a band of burned-in captions) is never seen again by the rest of the pipeline.
+width and the panel's height. A narrower panel is centred, and its sides continue its own outermost
+columns, blurred: a character at the frame's edge has nothing beyond it to centre it with, a
+blurred enlargement of the whole panel showed the character's ears beside it, and a crop narrow
+enough to fill the width made a face close-up where the user wants a bust-up (n9aJ72etN0Q,
+2026-11-08). A stream's game picture over its character's corner is the case it was made for: the
+regions are fixed, so no tracking runs, and what the panels leave out (a band of burned-in
+captions) is never seen again by the rest of the pipeline.
 
 Audio, clocks and captions stay bound to the prepared copy, so panels changed later only change the
 picture: ``relaid`` makes another copy with the same frames for the composition to read.
@@ -37,14 +39,16 @@ from replay.yolo_track import probe_video
 
 CODE_VERSION = "stack-v1"
 IDENTITY = ("source", "sourceSize", "sourceSHA256", "codeVersion", "output")
+EDGE_COLUMNS = 2  # of the scaled panel, stretched across each side
+SIDE_SIGMA = 32  # the sides' blur: rows of edge colour, softened into one another
 
 
 @dataclass(frozen=True, slots=True)
 class Stack:
-    """The panels, top to bottom (crop in source pixels, height on the canvas), and what they
-    leave out of the picture."""
+    """The panels, top to bottom (crop in source pixels, height and width on the canvas), and
+    what they leave out of the picture."""
 
-    panels: tuple[tuple[video_config.Box, int], ...]
+    panels: tuple[tuple[video_config.Box, int, int], ...]
     left_out: tuple[video_config.Box, ...]
 
 
@@ -57,16 +61,29 @@ def intent(edit_root: Path) -> Stack | None:
     return Stack(tuple(panels), tuple(left_out))
 
 
+def panel_graph(name: str, crop: video_config.Box, height: int, width: int) -> str:
+    """One panel's filters, from the split's ``[name]`` to ``[names]``."""
+    x, y, crop_width, crop_height = crop
+    # setsar: a panel's shape a pixel off would make the movie 1081 wide for AVFoundation.
+    panel = f"[{name}]crop={crop_width}:{crop_height}:{x}:{y},scale={width}:{height}"
+    panel += ":flags=lanczos,setsar=1"
+    side = (video_config.STACK_CANVAS[0] - width) // 2
+    if side == 0:
+        return f"{panel}[{name}s]"
+    blur = f"scale={side}:{height},gblur=sigma={SIDE_SIGMA}:sigmaV={SIDE_SIGMA},setsar=1"
+    return (
+        f"{panel},split=3[{name}c][{name}l][{name}r];"
+        f"[{name}l]crop={EDGE_COLUMNS}:{height}:0:0,{blur}[{name}a];"
+        f"[{name}r]crop={EDGE_COLUMNS}:{height}:{width - EDGE_COLUMNS}:0,{blur}[{name}b];"
+        f"[{name}a][{name}c][{name}b]hstack=inputs=3[{name}s]"
+    )
+
+
 def graph(stack: Stack) -> str:
     """The filter graph: the source split, each part cropped and scaled, the parts stacked."""
-    width = video_config.STACK_CANVAS[0]
     names = [f"p{index}" for index in range(len(stack.panels))]
     split = "".join(f"[{name}]" for name in names)
-    parts = [
-        # setsar: a panel's shape a pixel off would make the movie 1081 wide for AVFoundation.
-        f"[{name}]crop={w}:{h}:{x}:{y},scale={width}:{height}:flags=lanczos,setsar=1[{name}s]"
-        for name, ((x, y, w, h), height) in zip(names, stack.panels, strict=True)
-    ]
+    parts = [panel_graph(name, *panel) for name, panel in zip(names, stack.panels, strict=True)]
     stacked = "".join(f"[{name}s]" for name in names)
     return ";".join(
         [f"[0:v]split={len(names)}{split}", *parts, f"{stacked}vstack=inputs={len(names)}[v]"]
@@ -103,7 +120,7 @@ def render_command(
 
 
 def panels_of(stack: Stack) -> list[object]:
-    return [[list(crop), height] for crop, height in stack.panels]
+    return [[list(crop), height, width] for crop, height, width in stack.panels]
 
 
 def prepared(source: Path, directory: Path, stack: Stack, *, ffmpeg: str, ffprobe: str) -> Path:
@@ -111,7 +128,7 @@ def prepared(source: Path, directory: Path, stack: Stack, *, ffmpeg: str, ffprob
     if directory.resolve() == source.resolve().parent:
         raise ReplayError("The stacked copy needs a directory apart from its source")
     width, height, _ = probe_video(source, ffprobe)
-    for (x, y, crop_width, crop_height), _ in stack.panels:
+    for (x, y, crop_width, crop_height), _, _ in stack.panels:
         if x + crop_width > width or y + crop_height > height:
             raise ReplayError("A stack panel lies outside the source frame")
     output, receipt = directory / source.name, directory / RECORD
@@ -158,6 +175,8 @@ def relaid(stack: Stack, source: Path, directory: Path, *, ffmpeg: str, ffprobe:
         return source
     if source.parent != directory:
         raise ReplayError("A lead-in copy's frames are not the new panels': prepare it again")
+    # shortcut: the copy is named by its panels, not its filters; after changing panel_graph,
+    # remove the layout directories made with the old filters, or they are reused.
     digest = hashlib.sha256(json.dumps(panels).encode()).hexdigest()[:12]
     return prepared(
         Path(str(original["source"])),

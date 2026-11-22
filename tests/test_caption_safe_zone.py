@@ -1,6 +1,6 @@
 import pytest
 
-from replay.caption_safe_zone import safe_width, safe_zone
+from replay.caption_safe_zone import safe_vertical, safe_width, safe_zone
 from replay.core import ReplayError
 
 
@@ -22,6 +22,14 @@ def test_the_portrait_width_is_the_calibrated_line_width() -> None:
     assert safe_width(1080, 1920) == 972
 
 
+def test_the_top_and_bottom_margin_is_a_tenth_of_the_height() -> None:
+    assert safe_vertical(1920) == (192, 192)
+    assert safe_vertical(1080) == (108, 108)
+    assert safe_vertical(1285) == (128, 128)
+
+
 def test_a_frame_without_a_size_is_refused() -> None:
     with pytest.raises(ReplayError):
         safe_zone(0, 1920)
+    with pytest.raises(ReplayError):
+        safe_vertical(0)

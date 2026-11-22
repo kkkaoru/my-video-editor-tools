@@ -236,6 +236,37 @@ def test_frame_without_sampled_neighbour_text_has_no_line_boxes() -> None:
     assert frames[0]["lineBoxes"] == []
 
 
+def test_line_boxes_drop_a_streak_read_as_a_line_but_keep_the_caption_line() -> None:
+    streak = TextDetection("ー", 1.0, TextRectangle(200, 1340, 80, 6))
+    result = admission.admission(
+        sampled={0: _frame(0, (LINE, streak)), 9: _frame(9, (LINE,))},
+        clock=CLOCK,
+        profile=PROFILE,
+        policy=MaskPolicy(),
+        stride=9,
+        triggers=(),
+        detected=[None] * 10,
+        radius=9,
+    )
+    frames = result["frames"]
+    assert isinstance(frames, list)
+    assert frames[4]["lineBoxes"] == [[200, 1330, 800, 1378]]
+
+
+def test_line_boxes_keep_thin_reads_when_every_read_is_thin() -> None:
+    thin = TextDetection("ー", 1.0, TextRectangle(200, 1340, 80, 6))
+    zone = (0, 1283, 1077, 1450)
+    sampled = {0: _frame(0, (thin,))}
+    assert admission._line_boxes(sampled, 0, zone, 9, 4) == [[200, 1340, 280, 1346]]
+
+
+def test_line_floor_is_a_quarter_of_the_chunk_median_read_height() -> None:
+    streak = TextDetection("ー", 1.0, TextRectangle(200, 1340, 80, 6))
+    zone = (0, 1283, 1077, 1450)
+    assert admission._line_floor({0: _frame(0, (LINE, streak))}, zone) == 12
+    assert admission._line_floor({0: _frame(0, ())}, zone) == 0
+
+
 def test_region_also_covers_recognised_lines_that_the_selection_ignored() -> None:
     faint = TextDetection("ありがとう", 0.3, TextRectangle(100, 1400, 50, 20))
     detected: list[Region | None] = [None] * 10

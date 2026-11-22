@@ -14,7 +14,8 @@ def _protected(
 ) -> list[tuple[int, int]]:
     intervals: list[tuple[int, int]] = []
     for label in labels:
-        if label.end > frames / fps:
+        # As for quiet below: speech may end in audio that outlasts the last frame by under one.
+        if label.end > (frames + 1) / fps:
             raise ValueError("Recognition exceeds the planned clock")
         left = max(0, min(frames - 1, floor((label.start - guard) * fps)))
         right = min(frames, max(left + 1, ceil((label.end + guard) * fps)))

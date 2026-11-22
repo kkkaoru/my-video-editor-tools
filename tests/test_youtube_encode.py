@@ -47,6 +47,14 @@ def test_orientation_follows_the_delivery_size(tmp_path: Path) -> None:
     assert youtube.allowed((640, 360)) is False
 
 
+def test_a_stream_group_copy_of_the_frame_is_read_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    def probed(command: list[str], **_options: object) -> object:
+        return subprocess.CompletedProcess(command, 0, "1080,1920\n\n1080,1920\n", "")
+
+    monkeypatch.setattr(subprocess, "run", probed)
+    assert youtube.frame(Path("m.mov"), FFPROBE) == (1080, 1920)
+
+
 def test_the_output_sits_beside_the_delivery_folder() -> None:
     delivery = Path("/l/rec/revisions/p/delivery/S_JST_rec-review.mp4")
     assert youtube.output_of(delivery) == Path(

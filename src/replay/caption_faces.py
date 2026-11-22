@@ -17,6 +17,7 @@ fits and centres the source (``resizeMode: fit``); no sample is thinned, moved o
 """
 
 import json
+from collections.abc import Sequence
 from fractions import Fraction
 from pathlib import Path
 
@@ -165,6 +166,27 @@ def build(work: Path, movie: Path) -> dict[str, object]:
                    "file": track_path.name, "sha256": sha256(track_path)},
         "samples": samples,
     })  # fmt: skip
+
+
+def joined(faces: dict[str, object], spans: Sequence[tuple[int, int]]) -> dict[str, object]:
+    """The track on a clip that joins the source frame spans ``[start, end)`` in order.
+
+    Samples outside every span are dropped; a kept sample lands on clip frame
+    ``offset + frame - start``, where ``offset`` is the frames of the spans before it. Spans may
+    overlap (the same footage then appears twice) as long as they are given in display order.
+    """
+    track = validate(faces)
+    samples: list[dict[str, object]] = []
+    offset = 0
+    for start, stop in spans:
+        if stop <= start:
+            raise ReplayError("A joined face span needs START before END")
+        for sample in rows(track["samples"], "samples"):
+            frame = integer(sample["frame"], "frame")
+            if start <= frame < stop:
+                samples.append({**sample, "frame": offset + frame - start})
+        offset += stop - start
+    return validate({**track, "samples": samples})
 
 
 def scaled(face: object, scale: float, origin: tuple[float, float]) -> dict[str, object]:

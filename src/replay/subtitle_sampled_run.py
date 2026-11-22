@@ -44,6 +44,8 @@ from replay.subtitle_repair_audit import (
 
 FULL_STRIDE = 1
 AUDIT_STRIDE = 5
+# How much two reads of one label must overlap to be the same place (a still label drifts <1 px).
+SAME_PLACE_IOU = 0.5
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +74,11 @@ class Collaborators:
     # The audit's OCR of the given frames in the source, before anything renders (the attempt's
     # directory holds its evidence).
     source_read: Callable[[Path, Sequence[int]], Mapping[int, FrameObservation]] | None = None
+    # Unchanged caption-colour pixels per audited frame that fail an attempt: GATE where the
+    # captions are pink-outlined, None where the probe finds none (pink is scene colour there, so
+    # it cannot judge; ``subtitle_sampled_job.residual_gate``). Last, so the positional arguments
+    # keep their order.
+    colour_gate: int | None = GATE
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,6 +162,22 @@ def _judged(
         )
         interface = [item for item, flag in zip(residuals, moving, strict=True) if flag]
         residuals = tuple(item for item, flag in zip(residuals, moving, strict=True) if not flag)
+    if interface and residuals:
+        # The same text at the same place cannot be interface at one frame and a caption at
+        # another (2026-11-22: the quiz word passed the caption-colour rule on the one frame where
+        # the animated answer's pink crossed its box, and failed its chunk on every attempt). A
+        # still label drifts under a pixel between reads, so the place is a tolerance rather than
+        # equality (2026-11-22: the stream's own "Hinoki" label was interface at frame 765 and a
+        # caption residual at 760, and failed its chunk on all five attempts).
+        places = [(item.text, item.box) for item in interface]
+        same = {
+            id(item)
+            for item in residuals
+            if any(item.text == text and _same_place(item.box, box) for text, box in places)
+        }
+        if same:
+            interface += [item for item in residuals if id(item) in same]
+            residuals = tuple(item for item in residuals if id(item) not in same)
     if tools.caption_coloured is not None and residuals:
         rule_coloured = tools.caption_coloured
         kept_lines = residuals
@@ -233,7 +256,7 @@ def _attempt(
         () if gate is None else _timed(checks, "colourGate", lambda: gate(plan, video, indices))
     )
     marks.append(time.monotonic())
-    over = flagged(counts, gate=GATE)
+    over = flagged(counts, gate=tools.colour_gate)
     row: dict[str, object] = {
         "stride": stride,
         "directory": directory.name,
@@ -256,7 +279,7 @@ def _attempt(
         "colourResidual": None
         if tools.colour is None
         else {
-            "gate": GATE,
+            "gate": tools.colour_gate,
             "flaggedFrames": [indices[i] for i in over],
             "maximum": max(counts, default=0),
         },
@@ -286,6 +309,24 @@ def _moving(
     )  # fmt: skip
 
 
+def _same_place(
+    left: tuple[float, float, float, float] | None,
+    right: tuple[float, float, float, float] | None,
+) -> bool:
+    """Two reads of one place: boxes that mostly overlap (a still label drifts under a pixel)."""
+    if left is None or right is None:
+        return left is right
+    lx, ly, lw, lh = left
+    rx, ry, rw, rh = right
+    overlap_w = min(lx + lw, rx + rw) - max(lx, rx)
+    overlap_h = min(ly + lh, ry + rh) - max(ly, ry)
+    if overlap_w <= 0 or overlap_h <= 0:
+        return False
+    overlap = overlap_w * overlap_h
+    union = lw * lh + rw * rh - overlap
+    return bool(union > 0 and overlap / union >= SAME_PLACE_IOU)
+
+
 def _residual(item: Residual) -> dict[str, object]:
     return {
         "frame": item.frame,
@@ -308,6 +349,29 @@ def _left(last: Attempt, tools: Collaborators) -> list[Residual]:
         # Kept in the receipt: the learning store holds them as candidates (cleanup_learning).
         last.row["colourRegions"] = [_residual(item) for item in left]
     return left
+
+
+def _blocking(tried: Sequence[Attempt]) -> list[Residual]:
+    """The lines every attempt left as a caption residual: why the chunk cannot pass.
+
+    A repair that cannot remove a line leaves it in every attempt's residuals, so the chunk
+    reports what blocks it instead of only failing (2026-11-22: a still label the rules judged
+    interface on one frame only failed five attempts with nothing to say about it).
+    """
+    if len(tried) < 2:
+        return _residuals(tried[0].row)
+    first = _residuals(tried[0].row)
+    return [
+        item
+        for item in first
+        if all(
+            any(
+                other.text == item.text and _same_place(other.box, item.box)
+                for other in _residuals(attempt.row)
+            )
+            for attempt in tried[1:]
+        )
+    ]
 
 
 def _heal(tried: list[Attempt], directory: Path, tools: Collaborators, audit_stride: int) -> None:
@@ -358,7 +422,13 @@ def run(
     _heal(tried, output / "attempt-sampled-residual", tools, audit_stride)
     if not tried[-1].row["passed"]:
         tried.append(_attempt(FULL_STRIDE, output / "attempt-full", tools, audit_stride))
+        before = len(tried)
         _heal(tried, output / "attempt-residual", tools, audit_stride)
+        if len(tried) > before and not tried[-1].row["passed"]:
+            # The last attempt's own colour finding had no box before it ran, so heal it once more
+            # (2026-11-22: a chunk kept 45 pink pixels and failed as if nothing were left to
+            # repair).
+            _heal(tried, output / "attempt-residual-colour", tools, audit_stride)
     attempts = [item.row for item in tried]
     accepted = next((item for item in reversed(attempts) if item["passed"]), None)
     receipt: dict[str, object] = {
@@ -374,6 +444,9 @@ def run(
         **({} if tools.notes is None else dict(tools.notes())),
     }
     destination = output / "chunk-receipt.json"
+    if accepted is None:
+        # Why this chunk cannot pass, in the receipt rather than only in the failure message.
+        receipt["blockingLines"] = [_residual(item) for item in _blocking(tried)]
     descriptor = os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
         json.dump(receipt, stream, indent=2, sort_keys=True)

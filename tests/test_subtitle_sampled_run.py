@@ -111,12 +111,28 @@ def test_colour_residual_below_the_gate_is_recorded_and_accepted(tmp_path: Path)
 
 
 def test_colour_residual_at_the_gate_escalates(tmp_path: Path) -> None:
-    tools = _with_colour(_tools(6, []), {0: [0, 40], 1: [0, 5]})
+    # Two consecutive audited samples at the gate: one sample is a coloured object passing through
+    # the band (``subtitle_colour_residual.MIN_RUN``).
+    tools = _with_colour(_tools(6, []), {0: [40, 40], 1: [0, 5]})
     receipt = runner.run(tmp_path / "chunk", tools)
     attempts = receipt["attempts"]
     assert isinstance(attempts, list)
-    assert attempts[0]["colourResidual"] == {"gate": 40, "flaggedFrames": [2], "maximum": 40}
+    assert attempts[0]["colourResidual"] == {"gate": 40, "flaggedFrames": [0, 2], "maximum": 40}
     assert (receipt["accepted"], receipt["escalated"]) == ("attempt-full", True)
+
+
+def test_a_gate_that_cannot_judge_records_the_pink_and_fails_nothing(tmp_path: Path) -> None:
+    # A recording whose captions are not pink-outlined: pink is scene colour, so no count of it is
+    # evidence of a caption left behind. 218 px of background pink failed chunks on 2026-11-22.
+    tools = _with_colour(_tools(6, []), {0: [218, 218], 1: [0, 0]})
+    blind = runner.Collaborators(
+        tools.plan, tools.render, tools.audit, tools.colour, colour_gate=None
+    )
+    receipt = runner.run(tmp_path / "chunk", blind)
+    attempts = receipt["attempts"]
+    assert isinstance(attempts, list)
+    assert attempts[0]["colourResidual"] == {"gate": None, "flaggedFrames": [], "maximum": 218}
+    assert receipt["accepted"] == "attempt-sampled"
 
 
 def _coloured_tools(flags: list[bool], strides: list[int]) -> runner.Collaborators:
@@ -227,7 +243,7 @@ def _colour_failing_tools(
     base = _tools(6, strides)
 
     def colour(_plan: dict[str, object], video: Path, indices: Sequence[int]) -> Sequence[int]:
-        return [0, 0 if taken else 838][: len(indices)]
+        return [0 if taken else 838] * len(indices)
 
     def regions(plan: dict[str, object], video: Path, frames: Sequence[int]) -> Sequence[Residual]:
         assert plan == PLAN
@@ -250,12 +266,13 @@ def test_a_colour_only_failure_repairs_just_its_flagged_frames(tmp_path: Path) -
     tools = _colour_failing_tools(strides, found, seen, taken)
     receipt = runner.run(tmp_path / "chunk", tools)
     assert strides == [6]
-    assert seen == [("attempt-sampled", [2])]
+    assert seen == [("attempt-sampled", [0, 2])]
+    # The regions the audit names are the test's own fixed finding, so only frame 2 is boxed.
     assert taken == [2]
     assert receipt["accepted"] == "attempt-sampled-residual"
     attempts = receipt["attempts"]
     assert isinstance(attempts, list)
-    assert attempts[0]["colourResidual"] == {"gate": 40, "flaggedFrames": [2], "maximum": 838}
+    assert attempts[0]["colourResidual"] == {"gate": 40, "flaggedFrames": [0, 2], "maximum": 838}
     assert attempts[0]["colourRegions"] == [
         {"frame": 2, "text": "caption colour", "confidence": 0.0, "box": [100.0, 150.0, 12.0, 6.0]}
     ]
@@ -272,8 +289,50 @@ def test_a_colour_only_failure_without_components_escalates_and_still_fails(
     seen: list[tuple[str, list[int]]] = []
     with pytest.raises(ValueError, match="nothing accepted"):
         runner.run(tmp_path / "chunk", _colour_failing_tools(strides, [], seen, []))
-    assert seen == [("attempt-sampled", [2]), ("attempt-full", [2])]
+    # A heal that finds nothing to box adds no attempt, so the ladder ends at the full attempt.
+    assert seen == [("attempt-sampled", [0, 2]), ("attempt-full", [0, 2])]
     assert strides == [6, 1]
+
+
+def test_a_colour_finding_the_last_attempt_leaves_gets_its_own_healing_attempt(
+    tmp_path: Path,
+) -> None:
+    """The ladder heals the attempt before each, so the last one's own colour finding had no box.
+
+    2026-11-22: chunk-00003 kept 45 pink pixels against a gate of 40 and failed as if nothing
+    were left to repair.
+    """
+    strides: list[int] = []
+    base = _tools(6, strides)
+    taken: list[int] = []
+
+    def colour(_plan: dict[str, object], video: Path, indices: Sequence[int]) -> Sequence[int]:
+        return [0 if video.parent.name == "attempt-residual-colour" else 838 for _ in indices]
+
+    def regions(
+        _plan: dict[str, object], _video: Path, frames: Sequence[int]
+    ) -> Sequence[Residual]:
+        return [
+            Residual(frame, "caption colour", 0.0, (100.0, 150.0, 12.0, 6.0)) for frame in frames
+        ]
+
+    def residual(lines: Sequence[Residual], _audit_stride: int) -> None:
+        taken.extend(line.frame for line in lines)
+
+    tools = runner.Collaborators(
+        base.plan, base.render, base.audit, colour, residual=residual, colour_regions=regions
+    )
+    receipt = runner.run(tmp_path / "chunk", tools)
+    attempts = receipt["attempts"]
+    assert isinstance(attempts, list)
+    assert [item["directory"] for item in attempts] == [
+        "attempt-sampled",
+        "attempt-sampled-residual",
+        "attempt-full",
+        "attempt-residual",
+        "attempt-residual-colour",
+    ]
+    assert receipt["accepted"] == "attempt-residual-colour"
 
 
 def test_a_chunk_that_passes_never_asks_for_colour_regions(tmp_path: Path) -> None:
@@ -322,6 +381,26 @@ def test_a_residual_the_rule_does_not_name_stays_a_residual(tmp_path: Path) -> N
     )
     with pytest.raises(ValueError, match="nothing accepted"):
         runner.run(tmp_path / "chunk", tools)
+
+
+def test_a_line_judged_interface_elsewhere_is_interface_too(tmp_path: Path) -> None:
+    """The same text at the same place cannot be interface at one frame and a caption at another.
+
+    2026-11-22: the quiz word `骨拠` passed the caption-colour rule at one frame of thirty (the
+    pink of the animated `正解！` above it crossed its box) and failed its chunk every attempt.
+    """
+    strides: list[int] = []
+    base = _tools(0, strides)
+    tools = runner.Collaborators(
+        base.plan, base.render, base.audit,
+        moving_interface=lambda _observed, frame, index: frame == 2 and index == 0,
+    )  # fmt: skip
+    receipt = runner.run(tmp_path / "chunk", tools)
+    assert receipt["accepted"] == "attempt-sampled"
+    attempts = receipt["attempts"]
+    assert isinstance(attempts, list)
+    assert attempts[0]["residualLines"] == []
+    assert [item["frame"] for item in attempts[0]["interfaceText"]] == [2, 0]
 
 
 def test_measured_decisions_are_recorded_in_the_receipt(tmp_path: Path) -> None:
@@ -425,6 +504,23 @@ def _reading(
     return runner.Collaborators(plan, render, audit, residual=residual, source_read=read)
 
 
+def test_a_still_label_drifting_under_a_pixel_is_the_same_place() -> None:
+    # 2026-11-22: the stream's own "Hinoki" label was interface at frame 765 and a caption
+    # residual at 760 (boxes 0.45 px apart), and failed its chunk on all five attempts.
+    assert runner._same_place((281.6, 1200.0, 116.9, 37.1), (282.1, 1201.3, 115.5, 27.5))
+    assert not runner._same_place((100.0, 100.0, 50.0, 20.0), (400.0, 100.0, 50.0, 20.0))
+    assert not runner._same_place(None, (0.0, 0.0, 1.0, 1.0))
+
+
+def test_a_chunk_that_cannot_pass_reports_the_lines_that_block_it(tmp_path: Path) -> None:
+    calls: list[str] = []
+    frames: list[object] = [{"classification": "unknown", "region": BOX}]
+    with pytest.raises(ValueError, match="nothing accepted"):
+        runner.run(tmp_path / "chunk", _reading(calls, frames, audited=(CAPTION,)), audit_stride=1)
+    receipt = json.loads((tmp_path / "chunk" / "chunk-receipt.json").read_text(encoding="utf-8"))
+    assert [line["text"] for line in receipt["blockingLines"]] == [CAPTION.text]
+
+
 def test_a_plan_with_an_unknown_frame_reads_the_source_before_its_first_render(
     tmp_path: Path,
 ) -> None:
@@ -493,6 +589,8 @@ def test_only_the_first_plan_reads_ahead(tmp_path: Path) -> None:
         "render attempt-full",
         "residual [0] 1",
         "render attempt-residual",
+        "residual [0] 1",
+        "render attempt-residual-colour",
     ]
 
 

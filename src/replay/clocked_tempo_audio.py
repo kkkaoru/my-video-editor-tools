@@ -217,9 +217,8 @@ def pieces(slot: CutSlot, low: int, high: int, width: int) -> Iterator[CutSlot]:
         )
 
 
-def _placeholder_header(reader: PcmSource) -> bytes:
+def placeholder_header(channels: int, width: int, rate: int) -> bytes:
     """FFmpeg-style 4 GiB placeholder header; readers resolve the size through pcm_extent."""
-    channels, width, rate = reader.getnchannels(), reader.getsampwidth(), reader.getframerate()
     block = channels * width
     return struct.pack(
         "<4sL4s4sLHHLLHH4sL",
@@ -307,7 +306,11 @@ def render(
         write: Callable[[bytes], object]
         with ExitStack() as stack:
             if expected >= 4 * 1024**3 - 64:
-                handle.write(_placeholder_header(reader))
+                handle.write(
+                    placeholder_header(
+                        reader.getnchannels(), reader.getsampwidth(), reader.getframerate()
+                    )
+                )
                 write = handle.write
             else:
                 writer = stack.enter_context(wave.open(handle, "wb"))

@@ -782,6 +782,22 @@ def test_a_cue_starts_with_the_voice_of_the_page_saying_it() -> None:
     ]
 
 
+def test_a_later_cue_does_not_pull_the_previous_end_before_its_start() -> None:
+    cues = [
+        ("00:00:10,000 --> 00:00:11,000", "あ"),
+        ("00:00:10,200 --> 00:00:11,000", "い"),
+    ]
+    titles = [
+        title("あ", 315, 360, [315]),
+        title("い", 300, 330, [300]),
+    ]
+    timed = caption_revision.cues_on_voice(cues, titles, 30)
+    for times, _ in timed:
+        start, end = (caption_revision.cue_seconds(part) for part in times.split(" --> "))
+        assert end >= start
+    assert timed[0][0].startswith("00:00:10,500")
+
+
 def test_the_same_words_said_long_after_are_another_saying() -> None:
     cues = [("00:00:01,000 --> 00:00:02,000", "同じ")]
     titles = [title("同じ", 150, 180, [150, 160])]
@@ -830,3 +846,95 @@ def test_a_movie_keeping_its_bgm_is_not_measured_for_voice(tmp_path: Path) -> No
     movie = tmp_path / "m.mp4"
     (tmp_path / "m.bgm.json").write_text("{}", encoding="utf-8")
     assert caption_revision.voice_map("no-such-ffmpeg", movie) == caption_revision.VoiceMap()
+
+
+def test_a_run_allowing_three_lines_wraps_a_page_twice_only_when_two_cannot_hold_it() -> None:
+    said = [spoken("お風呂は好きなんですけど今日はもう眠いので入らないよ", 0)]
+    two = NATURAL_PAGES(said, STYLE, width=520.0, rate=30)
+    assert [page["text"] for page in two] == [
+        "お風呂は\n好きなんです",
+        "けど今日は\nもう眠いので",
+        "入らないよ",
+    ]
+    three = NATURAL_PAGES(said, STYLE, width=520.0, rate=30, lines=3)
+    assert [page["text"] for page in three] == [
+        "お風呂は好き\nなんですけど",
+        "今日は\nもう眠いので\n入らないよ",
+    ]
+    # Each new line shows with its first grapheme.
+    assert three[1]["graphemeFrames"] == [
+        36,
+        39,
+        42,
+        45,
+        45,
+        48,
+        51,
+        54,
+        57,
+        60,
+        63,
+        63,
+        66,
+        69,
+        72,
+        75,
+    ]
+    run = caption_revision.speech_run(said, "", (), size=83.0, width=520.0, rate=30, lines=3)
+    assert caption_revision.wrap_points(run, 0, len(run.marks)) is None  # four lines' worth
+    assert caption_revision.wrap_points(run, 0, 4) == ()
+
+
+def test_a_one_grapheme_nouns_compound_is_not_broken() -> None:
+    assert caption_revision.break_costs(list("黒胡椒が"), "") == [40.0, 6.0, 40.0, 6.0, 40.0]
+
+
+def test_a_known_predicate_starts_a_phrase_however_often_it_follows() -> None:
+    words = "いっぱい食べないいっぱい食べれるいっぱい食べれるぞ"
+    assert caption_revision.break_costs(list("いっぱい食べ"), words)[4] == 2.0
+
+
+def test_three_lines_wrap_a_page_rather_than_break_a_word() -> None:
+    title = {"text": "かしすみるくのチャーハンおいしい", "startFrame": 0, "endFrame": 90,
+             "graphemeFrames": list(range(16))}  # fmt: skip
+    two = caption_revision.speech_run([title], "", (), size=100.0, width=800.0, rate=30, lines=2)
+    assert caption_revision.wrap_points(two, 0, 16) == (8,)  # "かしすみるくのチ/ャーハン"
+    three = caption_revision.speech_run([title], "", (), size=100.0, width=800.0, rate=30, lines=3)
+    assert caption_revision.wrap_points(three, 0, 16) == (7, 12)
+    named = {"text": "みらいちゃがかしすみるく", "startFrame": 0, "endFrame": 90,
+             "graphemeFrames": list(range(12))}  # fmt: skip
+    fits = caption_revision.speech_run(
+        [named], "", ("かしすみるく",), size=100.0, width=800.0, rate=30, lines=3
+    )
+    assert caption_revision.wrap_points(fits, 0, 12) == (6,)
+
+
+def test_an_inflected_words_ending_is_never_a_line_of_its_own() -> None:
+    marks = caption_revision.graphemes("ありがとうございます好きなんです")
+    costs = caption_revision.break_costs(marks, "")
+    assert costs[8] == caption_revision.WORD_COST  # ござい|ます: one word
+    assert costs[12] == caption_revision.LEANING_COST  # 好き|なんです: a phrase leaning on it
+    said = [spoken("そんな思ってくれてるなんてってなるよね", 0)]
+    pages = NATURAL_PAGES(said, STYLE, width=520.0, rate=30, lines=3)
+    # two pages rather than "そんな思ってくれ/てるなんてって/なるよね"
+    assert [page["text"] for page in pages] == ["そんな思って\nくれてる", "なんてって\nなるよね"]
+
+
+def test_graphemes_move_onto_the_measured_onset_and_keep_their_order() -> None:
+    early = title("ただいま", 0, 40, [0, 1, 2, 3])
+    late = title("帰り", 40, 80, [70, 75])
+    tokens = [
+        {"text": "た", "start": 1.0},
+        {"text": "だ", "start": 1.1},
+        {"text": "い", "start": 1.2},
+        {"text": "ま", "start": 1.4},
+        {"text": "帰", "start": 1.6},
+        {"text": "り", "start": 1.8},
+    ]
+    moved = caption_revision.timed_to_onsets([early, late], tokens, rate=30, frames=300)
+    assert moved[0]["graphemeFrames"] == [30, 33, 36, 42]
+    assert moved[0]["startFrame"] == 30
+    assert moved[1]["graphemeFrames"] == [48, 54]
+    assert moved[1]["startFrame"] == 48
+    assert int(str(moved[0]["endFrame"])) <= int(str(moved[1]["startFrame"]))
+    caption_plan.validate(plan(*moved, frames=300))

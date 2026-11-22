@@ -294,6 +294,27 @@ def test_upload_original_of_a_redo_does_not_list_the_original_on_its_own(
     assert outputs["originals"] == "sent"
 
 
+def test_upload_original_of_a_redo_whose_movie_was_cleaned_does_not_list_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pipeline = published(tmp_path)
+    monkeypatch.setattr(viewer, "WEB_VIEWER", web(tmp_path))
+    monkeypatch.setattr("shutil.which", lambda _name: "/bin/bun")
+    edit_root = pipeline.path_of("editRoot")
+    edit_root.mkdir(parents=True, exist_ok=True)
+    storage = tmp_path / "deliveries/replay-123"
+    for movie in storage.glob("revisions/*/delivery/*.mp4"):
+        movie.unlink()  # cleaned after its backup, as the disk relief does
+    (edit_root / "edit-config.json").write_text(
+        json.dumps({"storage_root": str(storage)}), encoding="utf-8"
+    )
+    commands: list[list[str]] = []
+    outputs = viewer.upload_original(pipeline, lambda command, _log: commands.append(list(command)))
+    sync = ["/bin/bun", str(tmp_path / "web/src/bin/sync.ts"), "--originals-only"]
+    assert commands == [[*sync, "--dry-run"], sync]
+    assert outputs["originals"] == "sent"
+
+
 def test_upload_original_after_the_delivery_upload_sends_nothing(tmp_path: Path) -> None:
     pipeline = published(tmp_path)
     (tmp_path / "steps/upload.json").write_text("{}", encoding="utf-8")
@@ -710,3 +731,54 @@ def test_web_hls_without_bun_is_refused(tmp_path: Path, monkeypatch: pytest.Monk
     monkeypatch.setattr("shutil.which", lambda _name: None)
     with pytest.raises(ReplayError, match="bun is required to publish the web viewer's HLS"):
         viewer.web_hls(pipeline, lambda _command, _log: None)
+
+
+def test_the_delivery_is_the_speech_edit_once_it_replaced_the_master(tmp_path: Path) -> None:
+    pipeline = published(tmp_path)
+    receipt = tmp_path / "steps/speech-edit.json"
+    receipt.write_text(json.dumps({"outputs": {"skipped": "no setting"}}), encoding="utf-8")
+    assert viewer.delivery(pipeline).parent.parent.name == "pipeline-abc"
+    receipt.write_text(json.dumps({"outputs": {"delivery": "/s/edited.mp4"}}), encoding="utf-8")
+    assert viewer.delivery(pipeline) == Path("/s/edited.mp4")
+
+
+def test_an_edited_delivery_is_given_again_to_the_viewers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pipeline = published(tmp_path)
+    movie = viewer.delivery(pipeline)
+    root = clip_data(web(tmp_path))
+    monkeypatch.setattr(viewer, "WEB_VIEWER", root)
+    monkeypatch.setattr("shutil.which", lambda _name: "/bin/bun")
+    monkeypatch.setattr(viewer, "duration", lambda _movie, _probe: 12.5)
+    monkeypatch.setattr(viewer, "require_uploaded", lambda video, path, root: None)
+    commands: list[tuple[list[str], str]] = []
+
+    def run(command: Sequence[str], log: Path) -> None:
+        commands.append((list(command), log.name))
+
+    outputs = viewer.refreshed(
+        pipeline, run, movie, fetch=lambda _request: {"status": "ready", "record": {"clips": [{}]}}
+    )
+    stem = movie.stem
+    assert outputs == {"clips": {"video": stem, "clips": 1}}
+    assert [log for _, log in commands] == [
+        "speech-edit-excitement.log", "speech-edit-summary.log", "speech-edit-upload.log",
+        "speech-edit-hls-encode.log", "speech-edit-hls.log", "speech-edit-clips.log",
+    ]  # fmt: skip
+    assert commands[0][0][3:6] == ["replay.excitement", "build", "--transcript"]
+    assert commands[1][0][1:5] == [
+        "generate",
+        "--library",
+        str(tmp_path / "deliveries"),
+        "--transcript",
+    ]
+    assert commands[2][0][-2:] == ["--only", stem]
+    assert commands[4][0][-1] == stem
+    (tmp_path / "edit").mkdir(exist_ok=True)
+    (tmp_path / "edit/video-config.json").write_text(
+        '{"version": 1, "clips": false}', encoding="utf-8"
+    )
+    assert viewer.refreshed(pipeline, run, movie) == {
+        "clips": {"skipped": "video-config.json clips: false"}
+    }

@@ -7,13 +7,17 @@ the same layers: keep silence away from the model, and post-filter a bag of know
 hallucinations. Voice-activity models also misjudge audio that is almost exactly zero, so
 the first layer here is plain measured energy of the separated vocals.
 
-Two deterministic rules apply, identical for every video:
+Three deterministic rules apply, identical for every video:
 
 * silent: a label whose time span (widened by the alignment tolerance) holds no frame at
   or above the speech floor cannot have been spoken, so it is removed;
 * stock phrase: a run of labels spelling a known credits phrase is removed, because
   laughter is voiced and passes the energy test. The one exception is a closing phrase
-  inside the last seconds of the recording that sits on measured speech energy.
+  inside the last seconds of the recording that sits on measured speech energy;
+* unvoiced: a label of several characters needs speech to say them, so one whose span (within
+  the measured drift) holds too little speech per character is removed. The first rule's
+  tolerance let 「ありがとうございました」 pass over 1.5 s of silence because it began just after
+  real speech (n9aJ72etN0Q, 2026-11-08).
 
 Every removal is reported with its evidence; nothing is removed silently and no time is
 invented for the remaining labels.
@@ -44,6 +48,11 @@ SILENT_ACTIVITY = 0.0
 # from the nearest speech frame, so silence must extend well beyond that to count.
 ALIGNMENT_TOLERANCE_SECONDS = 1.0
 CLOSING_WINDOW_SECONDS = 90.0
+# Over a whole recording only stock phrases and a few odd tokens fell under these (5 of 25658
+# labels of n9aJ72etN0Q); two- and three-character words are left to the first rule.
+SHORTEST_PHRASE_CHARACTERS = 4
+SPOKEN_SECONDS_PER_CHARACTER = 0.06
+DRIFT_SECONDS = 0.5
 CLOSING_MIN_ACTIVITY = 0.5
 # Whisper attaches punctuation to the last word (ありがとうございました。); a label is matched by
 # its text without it, so the closing mark does not shield a stock phrase.
@@ -88,6 +97,12 @@ class Envelope:
         if last <= first:
             return 0.0
         return float(np.mean(self.db[first:last] >= self.floor_db))
+
+    def voiced_seconds(self, start: float, end: float, tolerance: float = 0.0) -> float:
+        """Seconds of 20 ms frames in the widened span at or above the speech floor."""
+        first = max(0, int((start - tolerance) / HOP_SECONDS))
+        last = int(np.ceil((end + tolerance) / HOP_SECONDS))
+        return float(np.count_nonzero(self.db[first:last] >= self.floor_db)) * HOP_SECONDS
 
 
 def measure(wav: Path) -> Envelope:
@@ -162,6 +177,17 @@ def filter_labels(labels: Sequence[Label], envelope: Envelope) -> tuple[list[Lab
         if activity <= SILENT_ACTIVITY:
             removals.append(
                 Removal("silent", label.text, label.start, label.end, activity, (index,))
+            )
+            removed.add(index)
+            continue
+        characters = len(label.text.strip(PUNCTUATION))
+        spoken = envelope.voiced_seconds(label.start, label.end, DRIFT_SECONDS)
+        if (
+            characters >= SHORTEST_PHRASE_CHARACTERS
+            and spoken < characters * SPOKEN_SECONDS_PER_CHARACTER
+        ):
+            removals.append(
+                Removal("unvoiced", label.text, label.start, label.end, activity, (index,))
             )
             removed.add(index)
     kept = [label for index, label in enumerate(labels) if index not in removed]

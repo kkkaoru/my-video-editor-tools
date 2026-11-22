@@ -165,7 +165,7 @@ def test_each_finished_step_is_reported_once_with_its_place_and_status_shows_the
             "kind": "step-ok",
             "recording": "7",
             "step": "audio-clock",
-            "done": "1/32",
+            "done": f"1/{len(watch.STEPS)}",
             "wallSeconds": 9.0,
         }
     ]
@@ -180,8 +180,10 @@ def test_each_finished_step_is_reported_once_with_its_place_and_status_shows_the
     monkeypatch.setattr(recording_progress, "running_steps", lambda *_a, **_k: running)
     arguments = ["--queue", "q.json", "--defaults", "d.json", "--jobs", "jobs", "--status"]
     assert watch.main(arguments) == 0
+    count = len(watch.STEPS)
     assert capsys.readouterr().out == (
-        "7: running, 1/32 steps, last audio-clock, next clocks, yolo-track, separation\n"
+        f"7: running, 1/{count} steps, last audio-clock, next clocks, yolo-track, separation\n"
+        f"  finish: unknown ({count - 1} steps have no measured run yet, elapsed 0h00m)\n"
         "  web-hls: 42% (read of a.mp4)\n"
         "  asr: ? (no measure yet)\n"
     )

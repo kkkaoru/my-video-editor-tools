@@ -2,10 +2,13 @@
 
 import hashlib
 import importlib
+import io
 import json
 import multiprocessing
 import subprocess
+import sys
 import threading
+import zlib
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from multiprocessing.connection import Connection
@@ -140,8 +143,14 @@ def test_frames_come_from_the_source_at_the_start(
     monkeypatch.setattr(subprocess, "Popen", Decoder)
     frames = list(sr.decoded(loaded))
     assert [frame.shape for frame in frames] == [(4, 8, 3), (4, 8, 3), (4, 8, 3)]
-    assert seen[0][4:10] == ["-ss", "61.4330", "-i", str(tmp_path / "source.mp4"), "-frames:v", "2"]
-    assert seen[1][4:10] == ["-ss", "70.0000", "-i", str(tmp_path / "source.mp4"), "-frames:v", "1"]
+    # Every segment seeks its own start and is sampled on the deliveries' 30 fps grid.
+    assert seen[0][4] == "-ss" and seen[0][5] == "61.4330"
+    assert seen[1][4] == "-ss" and seen[1][5] == "70.0000"
+    for command in seen:
+        assert f"fps={sr.RATE}" in command
+        assert command[command.index("-i") + 1] == str(tmp_path / "source.mp4")
+    assert seen[0][seen[0].index("-frames:v") + 1] == "2"
+    assert seen[1][seen[1].index("-frames:v") + 1] == "1"
 
 
 def test_frames_need_a_decoder_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -177,7 +186,7 @@ def dropped() -> list[bytes]:
 def test_two_engines_write_every_canvas_in_order(tmp_path: Path) -> None:
     loaded = job(tmp_path)
     written_frames: list[bytes] = []
-    sr.upscale(loaded, frames_of(3), [engine, engine], written_frames.append)
+    sr.upscale(loaded, sr.cropped(loaded, frames_of(3)), [engine, engine], written_frames.append)
     assert [frame[0] for frame in written_frames] == [0, 10, 20]
     assert len(written_frames[0]) == 6 * 6 * 3
 
@@ -187,19 +196,23 @@ def test_an_engine_failure_stops_the_writer(tmp_path: Path) -> None:
         raise RuntimeError("engine")
 
     with pytest.raises(ReplayError, match="Upscaling failed"):
-        sr.upscale(job(tmp_path), frames_of(3), [broken], dropped().append)
+        sr.upscale(
+            job(tmp_path), sr.cropped(job(tmp_path), frames_of(3)), [broken], dropped().append
+        )
 
 
 def test_a_short_or_broken_source_stops_the_writer(tmp_path: Path) -> None:
     with pytest.raises(ReplayError, match="Upscaling failed"):
-        sr.upscale(job(tmp_path), frames_of(2), [engine], dropped().append)
+        sr.upscale(
+            job(tmp_path), sr.cropped(job(tmp_path), frames_of(2)), [engine], dropped().append
+        )
 
     def broken() -> Iterator[np.ndarray]:
         yield np.zeros((4, 8, 3), np.uint8)
         raise OSError("decoder")
 
     with pytest.raises(ReplayError, match="Upscaling failed"):
-        sr.upscale(job(tmp_path), broken(), [engine], dropped().append)
+        sr.upscale(job(tmp_path), sr.cropped(job(tmp_path), broken()), [engine], dropped().append)
 
 
 def tensors() -> dict[str, np.ndarray]:
@@ -351,7 +364,7 @@ def test_main_writes_the_canvases_from_the_chosen_engines(
     assert sr.main([str(path), "--engines", "gpu"]) == 0
     assert asked == [["gpu"]]
     assert len(capsysbinary.readouterr().out) == 3 * 6 * 6 * 3
-    with pytest.raises(ReplayError, match="--engines takes ane, gpu"):
+    with pytest.raises(ReplayError, match="--engines takes ane, gpu, rocm"):
         sr.main([str(path), "--engines", "cpu"])
 
 
@@ -487,3 +500,72 @@ def test_a_closed_channel_means_the_process_ended() -> None:
     with pytest.raises(ReplayError, match="The Neural Engine process ended"):
         sr.answer(parent, sentinel.fileno())
     alive.close()
+
+
+def test_the_rocm_engine_matches_the_gpu_engine_on_another_device(tmp_path: Path) -> None:
+    windows = np.random.default_rng(2).integers(0, 256, (2, 4, 3, 3), np.uint8)
+    bias = np.random.default_rng(3).normal(0, 0.2, 48)
+    found = silent_tensors(bias)
+    columns = sr.rocm_engine(torch, found, device="cpu")(windows)
+    expected = sr.gpu_engine(torch, found, job(tmp_path))(windows)
+    assert columns.shape == (2, 6, 4, 3)
+    assert columns.dtype == np.uint8
+    assert np.abs(columns.astype(int) - expected.astype(int)).max() <= 1
+
+
+def test_the_rocm_engine_reads_the_pushed_tensors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loaded = sr.load_job(written(tmp_path, {**job_data(tmp_path),
+                                            "model": str(tmp_path / "tensors.npz")}))  # fmt: skip
+    np.savez(tmp_path / "tensors.npz", rows=np.ones((6, 16), np.float32))
+    seen: list[list[str]] = []
+
+    def rocm(module: ModuleType, found: dict[str, np.ndarray]) -> sr.Engine:
+        seen.append(sorted(found))
+        return engine
+
+    monkeypatch.setattr(sr, "rocm_engine", rocm)
+    with sr.engines(loaded, ["rocm"]) as built:
+        assert built == [engine]
+    assert seen == [["rows"]]
+
+
+def test_windows_are_sent_and_received_as_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsysbinary: pytest.CaptureFixture[bytes]
+) -> None:
+    path = written(tmp_path, job_data(tmp_path))
+    monkeypatch.setattr(sr, "decoded", lambda loaded: frames_of(3))
+    assert sr.main([str(path), "--send-windows"]) == 0
+    sent = capsysbinary.readouterr().out
+    assert sent[:4] == len(zlib.compress(bytes(72), 1)).to_bytes(4, "big")
+    windows = list(sr.received(job(tmp_path), io.BytesIO(sent + b"x")))
+    assert [found[0, 0, 0, 0] for found in windows] == [0, 1, 2]
+    short = zlib.compress(bytes(5), 1)
+    with pytest.raises(ReplayError, match="another size"):
+        list(sr.received(job(tmp_path), io.BytesIO(len(short).to_bytes(4, "big") + short)))
+
+
+def test_main_upscales_windows_from_stdin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsysbinary: pytest.CaptureFixture[bytes]
+) -> None:
+    path = written(tmp_path, job_data(tmp_path))
+    sent = b"".join(sr.sent(np.full((3, 2, 4, 3, 3), 1, np.uint8)))
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(sent)))
+
+    @contextmanager
+    def engines(loaded: sr.Job, names: list[str]) -> Iterator[list[sr.Engine]]:
+        yield [engine]
+
+    monkeypatch.setattr(sr, "engines", engines)
+    assert sr.main([str(path), "--engines", "rocm", "--windows-in"]) == 0
+    assert capsysbinary.readouterr().out[:1] == bytes([10])
+
+
+def test_main_writes_the_tensors_for_a_host_without_torch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = written(tmp_path, job_data(tmp_path))
+    monkeypatch.setattr(sr, "tensors_of", lambda module, given: {"rows": np.ones(2, np.float32)})
+    assert sr.main([str(path), "--tensors", str(tmp_path / "tensors.npz")]) == 0
+    assert np.load(tmp_path / "tensors.npz")["rows"].tolist() == [1.0, 1.0]

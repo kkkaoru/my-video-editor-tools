@@ -105,20 +105,32 @@ def displayed(candidate: Path) -> list[tuple[str, int, int]]:
 def transcript(candidate: Path) -> list[tuple[str, int, int]]:
     """The SRT's captions: each displayed caption with only its newly spoken text.
 
-    A page that leads with the replaced page's last words (paging's ``carried``) shows them
-    again; the SRT already holds them in the previous caption. A word a cut split in two pages is
-    one caption here.
+    A page that leads with the replaced page's last words (paging's ``carried``) shows again what
+    the previous caption ended with; the SRT already holds that. Measured against what was shown,
+    not against ``carried``: a replaced page's last stage too short for a frame never showed its
+    words, and a page growing on after a frame's gap shows all of the previous caption again
+    (replay-7705784453142645510: 「全て」 then 「全て進め!お前は」 carrying 「全て進め!」
+    lost 「進め!」, and 「人気」 then 「ありがとう!人気ア」 carrying 「ありがとう!」 repeated
+    「人気」). A word a cut split in two pages is one caption here.
     """
     captions: list[tuple[str, int, int]] = []
+    before = ""
     for text, start, end, carried in chains(candidate):
-        words = spoken(text, carried)
+        flat = text.replace("\n", "")
+        words = spoken(text, flat[: overlap(before, flat)] if carried else "")
         if captions and caption_revision.joins(
             captions[-1][0], words, start - captions[-1][2], RATE
         ):
             captions[-1] = (captions[-1][0] + words, captions[-1][1], end)
         else:
             captions.append((words, start, end))
+        before = flat
     return captions
+
+
+def overlap(before: str, flat: str) -> int:
+    """How much of ``flat``'s lead, short of all of it, ``before`` ended with."""
+    return next((size for size in range(len(flat) - 1, 0, -1) if before.endswith(flat[:size])), 0)
 
 
 def spoken(text: str, carried: str) -> str:

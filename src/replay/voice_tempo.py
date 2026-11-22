@@ -20,13 +20,15 @@ import json
 import os
 import shutil
 import wave
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
 import numpy.typing as npt
 
 from replay import voice_repair as repair
+from replay.clocked_tempo_audio import placeholder_header
 from replay.core import ReplayError
 from replay.recordings import record
 from replay.stages import file_digest
@@ -102,16 +104,23 @@ def run(voice: Path, plan_path: Path, directory: Path) -> Path:
     if int(str(plan["sampleRate"])) != source.rate or spans[-1][1] > source.frames:
         raise ReplayError("The voice does not match the tempo plan")
     frames = spans[-1][3] - spans[0][2]
-    if frames * source.channels * 2 >= MAX_WAVE_BYTES:
-        # shortcut: no >4 GiB placeholder WAV header, needed for recordings over ~6.7 h stereo
-        raise ReplayError("The resampled tempo output would exceed a WAV's 4 GiB")
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     output, staged = directory / "candidate.wav", directory / ".candidate.wav.partial"
     samples, clipped, cuts = source.samples(), 0, []
-    with wave.open(str(staged), "wb") as writer:
-        writer.setnchannels(source.channels)
-        writer.setsampwidth(2)
-        writer.setframerate(source.rate)
+    with ExitStack() as stack:
+        handle = stack.enter_context(staged.open("xb"))
+        # A whole 10 h candidate passes 4 GiB, where wave cannot pack its 32-bit sizes: write
+        # FFmpeg-style placeholder sizes instead, which readers resolve through pcm_layout.
+        write: Callable[[bytes], object]
+        if frames * source.channels * 2 >= MAX_WAVE_BYTES:
+            handle.write(placeholder_header(source.channels, 2, source.rate))
+            write = handle.write
+        else:
+            writer = stack.enter_context(wave.open(handle, "wb"))
+            writer.setnchannels(source.channels)
+            writer.setsampwidth(2)
+            writer.setframerate(source.rate)
+            write = writer.writeframesraw
         for low, high, start, end in spans:
             stretched = high - low != end - start
             if stretched:
@@ -120,7 +129,7 @@ def run(voice: Path, plan_path: Path, directory: Path) -> Path:
                 chunk = np.clip(values, -FULL_SCALE, FULL_SCALE - 1).astype("<i2")
             else:
                 chunk = np.asarray(samples[low:high], "<i2")
-            writer.writeframesraw(chunk.tobytes())
+            write(chunk.tobytes())
             cuts.append({"source_start_sample": low, "source_end_sample": high,
                          "output_start_sample": start, "output_end_sample": end,
                          "resampled": stretched})  # fmt: skip

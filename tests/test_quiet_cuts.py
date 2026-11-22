@@ -93,6 +93,12 @@ def test_quiet_under_a_frame_past_the_video_end_is_clipped() -> None:
     )
 
 
+def test_speech_under_a_frame_past_the_video_end_is_protected_to_the_last_frame() -> None:
+    assert quiet_cut_frames(
+        (MeasuredQuietSpan(1, 4.027),), (ClockLabel("お。", 3.9, 4.027, "raw"),), source_frames=120
+    ) == (CutSpan(0, 30, 0), CutSpan(114, 120, 30))
+
+
 def test_bad_label_clock() -> None:
     with pytest.raises(ValueError, match="Recognition"):
         quiet_cut_frames((), (ClockLabel("声", 3, 5, "raw"),), source_frames=120)

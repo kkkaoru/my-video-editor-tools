@@ -19,10 +19,12 @@ ORIENTATION = {
     "leftOut": [[0, 0, 120, 60]],
 }
 STACK = stacked.Stack(
-    panels=(((0, 60, 120, 120), 960), ((120, 0, 120, 120), 960)), left_out=((0, 0, 120, 60),)
+    panels=(((0, 60, 120, 120), 960, 1080), ((120, 0, 120, 120), 960, 1080)),
+    left_out=((0, 0, 120, 60),),
 )
-CENTRED = stacked.Stack(
-    panels=(((0, 60, 120, 120), 960), ((150, 20, 60, 54), 960)), left_out=((0, 0, 120, 60),)
+NARROW = stacked.Stack(
+    panels=(((0, 60, 120, 120), 960, 1080), ((120, 0, 60, 120), 960, 540)),
+    left_out=((0, 0, 120, 60),),
 )
 
 
@@ -65,6 +67,15 @@ def test_the_stack_is_read_only_from_a_stacked_orientation(tmp_path: Path) -> No
     assert source_vertical.intent(root) is None
 
 
+def test_a_narrower_panel_s_sides_continue_its_outermost_columns() -> None:
+    assert stacked.panel_graph("p1", (1582, 680, 338, 400), 960, 812) == (
+        "[p1]crop=338:400:1582:680,scale=812:960:flags=lanczos,setsar=1,split=3[p1c][p1l][p1r];"
+        "[p1l]crop=2:960:0:0,scale=134:960,gblur=sigma=32:sigmaV=32,setsar=1[p1a];"
+        "[p1r]crop=2:960:810:0,scale=134:960,gblur=sigma=32:sigmaV=32,setsar=1[p1b];"
+        "[p1a][p1c][p1b]hstack=inputs=3[p1s]"
+    )
+
+
 def test_the_graph_crops_scales_and_stacks_each_panel() -> None:
     assert stacked.graph(STACK) == (
         "[0:v]split=2[p0][p1];"
@@ -85,16 +96,14 @@ def test_the_copy_fills_the_canvas_keeps_pts_and_audio_and_is_reused(tmp_path: P
     assert record["source"] == str(source)
     assert record["output"] == str(output)
     assert record["outputSHA256"] == sha256(output)
-    assert record["panels"] == [[[0, 60, 120, 120], 960], [[120, 0, 120, 120], 960]]
+    assert record["panels"] == [[[0, 60, 120, 120], 960, 1080], [[120, 0, 120, 120], 960, 1080]]
     assert record["leftOut"] == [[0, 0, 120, 60]]
     assert record["frames"] == 30
     made = output.stat().st_mtime_ns
     again = stacked.prepared(source, directory, STACK, ffmpeg="ffmpeg", ffprobe="ffprobe")
     assert again == output
     assert output.stat().st_mtime_ns == made
-    assert (
-        stacked.prepared(source, directory, CENTRED, ffmpeg="ffmpeg", ffprobe="ffprobe") == output
-    )
+    assert stacked.prepared(source, directory, NARROW, ffmpeg="ffmpeg", ffprobe="ffprobe") == output
     assert output.stat().st_mtime_ns == made
     output.write_bytes(b"changed")
     with pytest.raises(ReplayError, match="no longer matches"):
@@ -114,7 +123,7 @@ def test_changed_panels_make_another_copy_with_the_same_frames(tmp_path: Path) -
     directory = tmp_path / "out"
     output = stacked.prepared(source, directory, STACK, ffmpeg="ffmpeg", ffprobe="ffprobe")
     before = sha256(output)
-    laid = stacked.relaid(CENTRED, output, directory, ffmpeg="ffmpeg", ffprobe="ffprobe")
+    laid = stacked.relaid(NARROW, output, directory, ffmpeg="ffmpeg", ffprobe="ffprobe")
     assert laid.parent.parent == directory
     assert laid.parent.name.startswith("layout-")
     assert laid.name == source.name
@@ -122,9 +131,9 @@ def test_changed_panels_make_another_copy_with_the_same_frames(tmp_path: Path) -
     assert video_pts(laid, "ffprobe") == video_pts(source, "ffprobe")
     assert sha256(output) == before
     record = json.loads((laid.parent / "vertical.json").read_text(encoding="utf-8"))
-    assert record["panels"] == [[[0, 60, 120, 120], 960], [[150, 20, 60, 54], 960]]
+    assert record["panels"] == [[[0, 60, 120, 120], 960, 1080], [[120, 0, 60, 120], 960, 540]]
     made = laid.stat().st_mtime_ns
-    again = stacked.relaid(CENTRED, output, directory, ffmpeg="ffmpeg", ffprobe="ffprobe")
+    again = stacked.relaid(NARROW, output, directory, ffmpeg="ffmpeg", ffprobe="ffprobe")
     assert again == laid
     assert laid.stat().st_mtime_ns == made
 
@@ -136,14 +145,16 @@ def test_a_lead_in_copy_refuses_changed_panels_and_keeps_the_same_ones(tmp_path:
     lead_in = tmp_path / "lead-in" / source.name
     assert stacked.relaid(STACK, lead_in, directory, ffmpeg="ffmpeg", ffprobe="ffprobe") == lead_in
     with pytest.raises(ReplayError, match="lead-in"):
-        stacked.relaid(CENTRED, lead_in, directory, ffmpeg="ffmpeg", ffprobe="ffprobe")
+        stacked.relaid(NARROW, lead_in, directory, ffmpeg="ffmpeg", ffprobe="ffprobe")
 
 
 def test_a_panel_outside_the_frame_and_the_source_directory_are_refused(tmp_path: Path) -> None:
     source = source_movie(tmp_path)
     with pytest.raises(ReplayError, match="apart from its source"):
         stacked.prepared(source, tmp_path, STACK, ffmpeg="ffmpeg", ffprobe="ffprobe")
-    wide = stacked.Stack(panels=(((200, 0, 120, 120), 960), ((0, 0, 120, 120), 960)), left_out=())
+    wide = stacked.Stack(
+        panels=(((200, 0, 120, 120), 960, 1080), ((0, 0, 120, 120), 960, 1080)), left_out=()
+    )
     with pytest.raises(ReplayError, match="outside the source frame"):
         stacked.prepared(source, tmp_path / "out", wide, ffmpeg="ffmpeg", ffprobe="ffprobe")
 

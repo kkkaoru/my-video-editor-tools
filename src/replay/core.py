@@ -46,7 +46,10 @@ class Scope:
             or parts.hostname not in self.hosts
             or parts.port not in (None, 443)
         ):
-            raise ReplayError("URL outside explicit HTTPS host scope; review --host settings.")
+            # The host alone is named: the rest of a media URL carries its signature.
+            raise ReplayError(
+                f"URL outside explicit HTTPS host scope ({parts.hostname}); review --host settings."
+            )
 
 
 def media_kind(url: str, content_type: str) -> str | None:
@@ -83,6 +86,23 @@ def candidate_from_request(
         return None
     kept = {k.lower(): v for k, v in headers.items() if k.lower() in SAFE_HEADERS}
     return Candidate(url, kept, kind)
+
+
+def unchanged(before: os.stat_result, after: os.stat_result) -> bool:
+    """Compare identity without atime; reading a file must not look like a change."""
+    return (
+        before.st_dev,
+        before.st_ino,
+        before.st_size,
+        before.st_mtime_ns,
+        before.st_ctime_ns,
+    ) == (
+        after.st_dev,
+        after.st_ino,
+        after.st_size,
+        after.st_mtime_ns,
+        after.st_ctime_ns,
+    )
 
 
 def private_directory(path: Path) -> None:

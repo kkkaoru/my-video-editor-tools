@@ -23,6 +23,7 @@ from replay.clocked_cut_audio import CutSlot, plan_slots, sample_boundary
 from replay.clocked_tempo_audio import TempoMeasurement, TempoPolicy, tempo_cut
 from replay.continuous_quiet_plan import _labels
 from replay.core import ReplayError
+from replay.core import unchanged as unchanged
 from replay.cut_audio_support import MAX_CUTS, MAX_LABELS, _cuts, _protect_labels
 from replay.input_hash_snapshot import InputHashSnapshot
 from replay.pcm_wav_extent import pcm_extent
@@ -194,7 +195,7 @@ def render(
                 measured.append(measurement)
                 cursor = slot.output_end
             writer.writeframesraw(bytes((prepared.output_samples - cursor) * width))
-    if source.stat() != before:
+    if not unchanged(before, source.stat()):
         raise ReplayError("Partial-edge source changed during rendering")
     return tuple(measured)
 

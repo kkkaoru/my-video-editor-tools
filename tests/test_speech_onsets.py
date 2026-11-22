@@ -119,7 +119,21 @@ def test_measured_onsets_keep_strong_pieces_only() -> None:
     rows = emission_rows(40, {10: 3, 30: 4})
     rows[30, 4] = math.log(0.001)  # う is barely supported
     found = speech_onsets.measured(tokens, 0.5, rows, VOCABULARY)
-    assert found == {0: pytest.approx(0.7), 1: pytest.approx(0.7)}
+    # "あい" is one piece: its two characters take halves of the piece's own audio.
+    assert found == {0: pytest.approx(0.7), 1: pytest.approx(0.9)}
+
+
+def test_a_piece_never_spreads_past_its_recognized_end() -> None:
+    tokens = [Token("あい", 1.0, 1.4, "u"), Token("う", 2.6, 2.8, "u")]
+    found = speech_onsets.measured(tokens, 0.5, emission_rows(400, {10: 3, 390: 4}), VOCABULARY)
+    # The next piece is far away, so "い" still appears by the end of "あい"'s own speech.
+    assert found == {0: pytest.approx(0.7), 1: pytest.approx(0.95), 2: pytest.approx(8.3)}
+
+
+def test_a_single_character_piece_keeps_its_measured_frame() -> None:
+    tokens = [Token("あ", 1.0, 1.2, "u"), Token("う", 1.2, 1.4, "u")]
+    found = speech_onsets.measured(tokens, 0.5, emission_rows(40, {10: 1, 20: 4}), VOCABULARY)
+    assert found == {0: pytest.approx(0.7), 1: pytest.approx(0.9)}
 
 
 def test_text_without_vocabulary_pieces_measures_nothing() -> None:

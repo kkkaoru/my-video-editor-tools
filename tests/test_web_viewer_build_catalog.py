@@ -1,3 +1,4 @@
+import hashlib
 import json
 import subprocess
 import sys
@@ -65,6 +66,40 @@ def test_youtube_videos_carry_their_channel_id(tmp_path: Path) -> None:
         "no channel: youtube-ccccccccccc (default streamer)",
         "no channel: youtube-ddddddddddd (default streamer)",
     ]
+
+
+def test_a_variant_delivery_folder_finds_its_original(tmp_path: Path) -> None:
+    library, originals, out = tmp_path / "lib", tmp_path / "yt", tmp_path / "out"
+    _youtube(library, originals, "aaaaaaaaaaa", None)
+    delivery = library / "youtube-aaaaaaaaaaa-columns" / "delivery"
+    delivery.mkdir(parents=True)
+    stem = "2026-10-23_00-00-00_JST_youtube-aaaaaaaaaaa-columns-review"
+    (delivery / f"{stem}.mp4").write_bytes(b"m")
+    (delivery / f"{stem}.srt").write_text(SRT, encoding="utf-8")
+    subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--root",
+            str(library),
+            "--out",
+            str(out),
+            "--no-duration",
+            "--streamer",
+            "既定",
+            "--youtube-originals",
+            str(originals),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    catalog = json.loads((out / "catalog.json").read_text(encoding="utf-8"))
+    assert {v["id"]: (v.get("original") or {}).get("movie") for v in catalog["videos"]} == {
+        "2026-10-22_00-00-20_JST_youtube-aaaaaaaaaaa-review":
+            "2026-10-22_00-00-20_JST_youtube-aaaaaaaaaaa.mp4",
+        "2026-10-23_00-00-00_JST_youtube-aaaaaaaaaaa-columns-review":
+            "2026-10-22_00-00-20_JST_youtube-aaaaaaaaaaa.mp4",
+    }  # fmt: skip
 
 
 def test_kept_youtube_videos_gain_their_channel_id(tmp_path: Path) -> None:
@@ -467,6 +502,39 @@ def test_version_2_speaker_icons_are_inlined_once_checked(tmp_path: Path) -> Non
     published = json.loads((out / f"{stem}.captions.json").read_text(encoding="utf-8"))
     inlined = [s.get("iconData", "")[:26] for s in published["speakers"]]
     assert inlined == ["data:image/png;base64,iVBO", "", "data:image/png;base64,iVBO"]
+    assert "edits" not in published
+    edits = {"version": 1, "titles": [], "offsetX": 0, "offsetY": 4, "spacing": 0, "icons": {}}
+    (tmp_path / f"{stem}.caption-edits.json").write_text(json.dumps(edits), encoding="utf-8")
+    build_catalog.caption_plan(str(tmp_path / f"{stem}.srt"), f"{stem}.mp4", stem, str(out), issues)
+    published = json.loads((out / f"{stem}.captions.json").read_text(encoding="utf-8"))
+    assert published["edits"] == {
+        "version": 1, "titles": [], "offsetX": 0, "offsetY": 4, "spacing": 0, "icons": {}
+    }  # fmt: skip
+    left = (tmp_path / "synthetic-multi.speaker-left.png").read_bytes()
+    digest = hashlib.sha256(left).hexdigest()
+    (tmp_path / "logo.jpeg").write_bytes(left)
+    logo: dict[str, object] = {"image": "logo.jpeg", "imageSha256": digest, "box": [0, 0, 4, 2]}
+    edits |= {
+        "icons": {"left": {"dx": 0, "dy": 0, "scale": 1,
+                           "image": "synthetic-multi.speaker-left.png", "imageSha256": digest}},
+        "logo": logo,
+    }  # fmt: skip
+    (tmp_path / f"{stem}.caption-edits.json").write_text(json.dumps(edits), encoding="utf-8")
+    build_catalog.caption_plan(str(tmp_path / f"{stem}.srt"), f"{stem}.mp4", stem, str(out), issues)
+    published = json.loads((out / f"{stem}.captions.json").read_text(encoding="utf-8"))
+    assert published["edits"]["icons"]["left"]["imageData"][:26] == "data:image/png;base64,iVBO"
+    assert published["edits"]["logo"]["imageData"][:27] == "data:image/jpeg;base64,iVBO"
+    logo["imageSha256"] = "0" * 64
+    (tmp_path / f"{stem}.caption-edits.json").write_text(json.dumps(edits), encoding="utf-8")
+    assert (
+        build_catalog.caption_plan(
+            str(tmp_path / f"{stem}.srt"), f"{stem}.mp4", stem, str(out), issues
+        )
+        is None
+    )
+    assert issues == [f"caption plan: {stem} (logo.jpeg does not have its recorded SHA-256)"]
+    issues.clear()
+    (tmp_path / f"{stem}.caption-edits.json").unlink()
     (tmp_path / "synthetic-multi.speaker-right.png").write_bytes(b"other")
     assert (
         build_catalog.caption_plan(
@@ -476,3 +544,24 @@ def test_version_2_speaker_icons_are_inlined_once_checked(tmp_path: Path) -> Non
     )
     refused = "synthetic-multi.speaker-right.png does not have its recorded SHA-256"
     assert issues == [f"caption plan: {stem} ({refused})"]
+
+
+def test_a_local_only_folder_stays_off_the_web_catalog(tmp_path: Path) -> None:
+    library, out = tmp_path / "lib", tmp_path / "out"
+    for name in ("youtube-a", "youtube-a-probe"):
+        delivery = library / name / "delivery"
+        delivery.mkdir(parents=True)
+        stem = f"2026-10-08_00-00-00_JST_{name}-review"
+        (delivery / f"{stem}.srt").write_text(SRT, encoding="utf-8")
+        (delivery / f"{stem}.mp4").write_bytes(b"m")
+    (library / "youtube-a-probe" / "web-local-only").write_text("", encoding="utf-8")
+    subprocess.run(
+        [sys.executable, str(SCRIPT), "--root", str(library), "--out", str(out),
+         "--no-duration", "--streamer", "既定"],
+        check=True,
+        capture_output=True,
+    )  # fmt: skip
+    catalog = json.loads((out / "catalog.json").read_text(encoding="utf-8"))
+    assert [Path(video["localPath"]).parent.parent.name for video in catalog["videos"]] == [
+        "youtube-a"
+    ]

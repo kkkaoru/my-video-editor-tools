@@ -33,6 +33,8 @@ MAX_BYTES = 128 * 1024 * 1024
 MAX_CUTS = 200_000  # a 24 h source with frequent pauses stays below this
 MAX_LABELS = 1_000_000  # a 24 h source with frequent pauses stays below this
 HOLE_SECONDS = Fraction(1)
+# Labels are written to the microsecond, so one ending with the audio may round past its end.
+LABEL_RESOLUTION = Fraction(1, 1_000_000)
 RATE_CHANGE = Fraction(1, 2)  # caption_native_continuation.MAXIMUM_RATE_CHANGE (an import cycle)
 
 
@@ -72,19 +74,42 @@ def _protect_labels(
             continue
         low, high = (Fraction(value, fps) for value in removed[index])
         point_removed = start == end and low <= start < high
-        supported = start < end and any(low <= start and end <= high for low, high in support)
+        supported = start < end and any(
+            low - LABEL_RESOLUTION <= start and end <= high + LABEL_RESOLUTION
+            for low, high in support
+        )
         if point_removed or (start < high and end > low and not supported):
             heard = sum(
                 (max(min(end, b) - max(start, a), Fraction(0)) for a, b in decoded), Fraction(0)
             )
-            if (
-                point_removed
-                or heard >= Fraction(1, fps)
-                or not any(start < b and end > a for a, b in holes)
-            ):
+            over_hole = any(start < b and end > a for a, b in holes)
+            if not point_removed and heard < Fraction(1, fps) and over_hole:
+                silent.append(label)
+            elif point_removed or not _bridges_holes(start, end, removed, fps, decoded):
                 raise ReplayError("Audio-support trimming intersects recognized speech or a point")
-            silent.append(label)
     return tuple(silent)
+
+
+def _bridges_holes(
+    start: Fraction,
+    end: Fraction,
+    removed: tuple[tuple[int, int], ...],
+    fps: int,
+    decoded: tuple[tuple[Fraction, Fraction], ...],
+) -> bool:
+    """True when a label starts and ends in retained frames and every removed span under it
+    holds only the partial edge frames of decoded audio around a hole: the join keeps all of
+    its speech (11/13 2026-11-14: one word recognized across a 2 s source hole)."""
+    frame = Fraction(1, fps)
+    inside = [
+        (Fraction(low, fps), Fraction(high, fps))
+        for low, high in removed
+        if Fraction(low, fps) < end and Fraction(high, fps) > start
+    ]
+    return bool(inside) and all(
+        start < low and high < end and all(min(high, b) - max(low, a) < frame for a, b in decoded)
+        for low, high in inside
+    )
 
 
 def support_spans(

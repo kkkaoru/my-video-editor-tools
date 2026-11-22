@@ -319,3 +319,11 @@ def test_no_remux_output(
     )
     with pytest.raises(ReplayError, match="No video"):
         downloader.download(tmp_path / "out")
+
+
+def test_a_url_outside_the_scope_names_its_host_but_not_its_signature() -> None:
+    with pytest.raises(ReplayError) as refused:
+        Scope(("cdn.test",)).check("https://other.test/media.m3u8?signature=secret")
+    assert str(refused.value) == (
+        "URL outside explicit HTTPS host scope (other.test); review --host settings."
+    )

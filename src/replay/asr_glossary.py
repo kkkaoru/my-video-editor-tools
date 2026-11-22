@@ -5,6 +5,11 @@ A glossary is configuration, not code: JSON ``{"version": 1, "replacements": [{"
 convention (NFKC, katakana folded to hiragana, at least two characters). Several files merge, a
 shared one first and the channel's own after it.
 
+``spellings`` (``[{"from": "カシスミルク", "to": "かしすみるく"}]``) rewrite a name's exact surface,
+which no reading match can do: a katakana name reads the same either way. They are character
+exact, so the glossary's protected terms do not block them — a name is protected from homophone
+corrections, not from its owner's chosen kana.
+
 A replacement applies to a run of whole IPADIC morphemes (pinned Vibrato) whose reading equals the
 entry's and whose surface differs and contains kanji, so a wrong homophone is corrected while a
 kana spelling, a mid-word match or a different word is left alone. A run overlapping a protected
@@ -51,10 +56,16 @@ class Replacement:
 class Glossary:
     replacements: tuple[Replacement, ...] = ()
     protected: tuple[str, ...] = ()
+    spellings: tuple[tuple[str, str], ...] = ()
 
     def guarded(self) -> tuple[str, ...]:
-        """Terms no edit may touch: the protected list and every replacement's target word."""
-        return (*self.protected, *(item.word for item in self.replacements))
+        """Terms no edit may touch: the protected list, every replacement's target word and every
+        spelling's target, so a name keeps its kana through rescoring and page breaks."""
+        return (
+            *self.protected,
+            *(item.word for item in self.replacements),
+            *(after for _before, after in self.spellings),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,11 +124,28 @@ def _replacement(value: object) -> Replacement:
     return Replacement(reading, word, variants)
 
 
+def _spelling(value: object) -> tuple[str, str]:
+    if not isinstance(value, dict) or set(value) != {"from", "to"}:
+        raise ReplayError("Each glossary spelling needs a from and a to")
+    before, after = value["from"], value["to"]
+    if not isinstance(before, str) or not isinstance(after, str):
+        raise ReplayError("Glossary spellings must be strings")
+    before, after = before.strip(), after.strip()
+    if (
+        len(before) < MIN_READING
+        or not after
+        or before == after
+        or regex.search(r"\s", before + after)
+    ):
+        raise ReplayError(f"Glossary spelling {before!r} -> {after!r} is not two different words")
+    return before, after
+
+
 def parse(document: object) -> Glossary:
     """One validated glossary document."""
     if not isinstance(document, dict) or document.get("version") != 1:
         raise ReplayError("Glossary must be a version 1 JSON object")
-    if not set(document) <= {"version", "replacements", "protected", "note"}:
+    if not set(document) <= {"version", "replacements", "protected", "spellings", "note"}:
         raise ReplayError("Glossary has unknown keys")
     replacements = document.get("replacements", [])
     if not isinstance(replacements, list):
@@ -125,17 +153,26 @@ def parse(document: object) -> Glossary:
     protected = [term.strip() for term in _strings(document.get("protected", []), "protected")]
     if any(len(term) < MIN_READING for term in protected):
         raise ReplayError("Protected glossary terms must be at least two characters")
-    return Glossary(tuple(_replacement(item) for item in replacements), tuple(protected))
+    spellings = document.get("spellings", [])
+    if not isinstance(spellings, list):
+        raise ReplayError("Glossary spellings must be a list")
+    return Glossary(
+        tuple(_replacement(item) for item in replacements),
+        tuple(protected),
+        tuple(_spelling(item) for item in spellings),
+    )
 
 
 def merged(glossaries: Iterable[Glossary]) -> Glossary:
-    """Later files win a reading; protected terms accumulate."""
+    """Later files win a reading or a spelling; protected terms accumulate."""
     by_reading: dict[str, Replacement] = {}
     protected: dict[str, None] = {}
+    spellings: dict[str, str] = {}
     for glossary in glossaries:
         by_reading.update({item.reading: item for item in glossary.replacements})
         protected.update(dict.fromkeys(glossary.protected))
-    return Glossary(tuple(by_reading.values()), tuple(protected))
+        spellings.update(dict(glossary.spellings))
+    return Glossary(tuple(by_reading.values()), tuple(protected), tuple(spellings.items()))
 
 
 def load(paths: Sequence[Path]) -> Glossary:
@@ -212,6 +249,8 @@ class Matcher:
             (variant, item) for item in glossary.replacements for variant in item.variants
         )
         self.guards = Trie((term, term) for term in glossary.guarded())
+        self.spellings = dict(glossary.spellings)
+        self.spelling_keys = Trie((before, before) for before in self.spellings)
 
     def guarded(self, text: str) -> list[tuple[int, int]]:
         """Character spans of every guarded term in the text."""
@@ -240,13 +279,29 @@ class Matcher:
                 match = (last, self.variants.values[variant], "variant")
         return match
 
+    def spelled(self, chunk: str, text: str) -> list[Edit]:
+        """Leftmost-longest surface rewrites, taking precedence over the reading matches."""
+        edits, index = [], 0
+        while index < len(text):
+            ends = list(self.spelling_keys.ends(text, index))
+            if not ends:
+                index += 1
+                continue
+            end = ends[-1]
+            before = text[index:end]
+            edits.append(Edit(chunk, index, end, before, self.spellings[before], "spelling"))
+            index = end
+        return edits
+
     def find(self, chunk: str, text: str, tokenizer: Vibrato | None = None) -> list[Edit]:
         """Leftmost-longest matches over whole morphemes, never touching a guarded term."""
+        spelled = self.spelled(chunk, text)
         if not self.glossary.replacements:
-            return []
+            return spelled
         guarded = self.guarded(text)
+        taken = [(edit.start, edit.end) for edit in spelled]
         tokens = morphemes(text, tokenizer)
-        edits, index = [], 0
+        edits, index = list(spelled), 0
         while index < len(tokens):
             match = self._longest(tokens, index)
             if match is None:
@@ -255,7 +310,12 @@ class Matcher:
             last, item, rule = match
             start, end = tokens[index].start, tokens[last].end
             surface = text[start:end]
-            if surface != item.word and KANJI.search(surface) and not overlaps(start, end, guarded):
+            if (
+                surface != item.word
+                and KANJI.search(surface)
+                and not overlaps(start, end, guarded)
+                and not overlaps(start, end, taken)
+            ):
                 edits.append(
                     Edit(
                         chunk,
@@ -268,7 +328,7 @@ class Matcher:
                     )
                 )
             index = last + 1
-        return edits
+        return sorted(edits, key=lambda edit: edit.start)
 
 
 @lru_cache(maxsize=4)

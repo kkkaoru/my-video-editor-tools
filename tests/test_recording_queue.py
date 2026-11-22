@@ -230,6 +230,20 @@ def test_done_unbound_and_held_recordings_are_not_launched(tmp_path: Path) -> No
     ]
 
 
+def test_a_recording_whose_original_is_gone_reports_missing(tmp_path: Path) -> None:
+    """Disk relief keeps originals in R2, so a gone one is not an unfinished download."""
+    root = checkout(tmp_path)
+    edit_root = tmp_path / "edits/replay-1"
+    edit_root.mkdir(parents=True)
+    (edit_root / "edit-config.json").write_text(
+        json.dumps({"source": str(tmp_path / "gone.mp4")}), encoding="utf-8"
+    )
+    assert queue.state("1", defaults(tmp_path), checkout=root, since=0.0) == ("missing", 0)
+    (tmp_path / "gone.mp4").write_bytes(b"")
+    assert queue.missing_source(edit_root) is False
+    assert queue.missing_source(tmp_path / "edits/replay-9") is False  # still downloading
+
+
 def test_a_code_change_after_the_failures_retries_a_held_recording(tmp_path: Path) -> None:
     root = checkout(tmp_path)
     recording(tmp_path, "2")
@@ -311,6 +325,45 @@ def test_the_unhold_command_marks_the_recording(
     assert queue.main(["unhold", "2"]) == 0
     assert capsys.readouterr().out == "unheld 2\n"
     assert queue.resolved(pipelines.Layout(directory)) > 0
+
+
+def test_a_recording_can_be_dropped_from_the_queue_and_kept_whole(tmp_path: Path) -> None:
+    path = queue_file(tmp_path, "3", "2")
+    assert queue.remove(path, "3")
+    assert queue.load_queue(path)[2] == ("2",)
+    # Its files are untouched, so re-adding it resumes from its own receipts.
+    assert not queue.remove(path, "3")
+    assert queue.add(path, "3")
+    assert queue.load_queue(path)[2] == ("2", "3")
+
+
+def test_the_whole_queue_can_be_paused_and_resumed(tmp_path: Path) -> None:
+    path = queue_file(tmp_path, "3")
+    assert queue.set_paused(path, True)
+    assert queue.load_queue(path)[1]
+    assert not queue.set_paused(path, True)
+    assert queue.set_paused(path, False)
+    assert not queue.load_queue(path)[1]
+    assert not queue.set_paused(path, False)
+
+
+def test_the_queue_commands_report_what_they_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = queue_file(tmp_path, "3", "2")
+    assert queue.main(["remove", str(path), "3"]) == 0
+    assert capsys.readouterr().out == "removed\n"
+    assert queue.main(["remove", str(path), "3"]) == 0
+    assert capsys.readouterr().out == "not queued\n"
+    assert queue.main(["pause-all", "--queue", str(path)]) == 0
+    assert capsys.readouterr().out == "paused\n"
+    assert queue.main(["pause-all", "--queue", str(path)]) == 0
+    assert capsys.readouterr().out == "already paused\n"
+    assert queue.main(["resume-all", "--queue", str(path)]) == 0
+    assert capsys.readouterr().out == "running\n"
+    assert queue.main(["resume-all", "--queue", str(path)]) == 0
+    assert capsys.readouterr().out == "already running\n"
+    assert queue.load_queue(path)[2] == ("2",)
 
 
 def test_a_paused_queue_launches_nothing(tmp_path: Path) -> None:
@@ -810,7 +863,7 @@ def test_cleanup_chunks_are_set_aside_once_and_a_refusal_keeps_the_request(
     assert rows[0]["state"] == "redo-refused"
     assert "gate reads" in str(rows[0]["redo"])
     assert aside == [(4, 7)]
-    assert redo.pending(path, "3") == redo.Request(("retire-intermediates", "compose"))
+    assert redo.pending(path, "3") == redo.Request(("retire-intermediates", "analysis", "compose"))
 
 
 def test_a_redo_waits_for_a_slot_and_refuses_an_unqueued_recording(

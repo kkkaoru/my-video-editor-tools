@@ -3,11 +3,13 @@
     python -m replay.caption_position show MOVIE
     python -m replay.caption_position set MOVIE --mode aboveFace --offset-y -40
     python -m replay.caption_position resolve MOVIE
+    python -m replay.caption_position check MOVIE
     python -m replay.caption_position faces build WORK-DIR MOVIE
 
 ``set`` changes only the options it is given and keeps the others of the existing
 ``<stem>.caption-layout.json``; ``resolve`` prints how many titles each basis placed (and with
 ``--titles`` every resolved title) for the plan beside the movie (``replay.caption_layout_file``).
+``check`` exits 1 and lists the resolved titles whose block still leaves the plan's safe margins.
 """
 
 import argparse
@@ -16,7 +18,7 @@ from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 
-from replay import caption_faces, caption_layout_file
+from replay import caption_faces, caption_layout_file, caption_plan
 
 OPTIONS = {
     "offset_x": "offsetX", "offset_y": "offsetY", "margin": "margin", "face_gap": "faceGap",
@@ -36,6 +38,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     resolved = commands.add_parser("resolve")
     resolved.add_argument("movie", type=Path)
     resolved.add_argument("--titles", action="store_true")
+    checked = commands.add_parser("check")
+    checked.add_argument("movie", type=Path)
     faces = commands.add_parser("faces").add_subparsers(dest="faces", required=True)
     built = faces.add_parser("build")
     built.add_argument("work", type=Path)
@@ -59,6 +63,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             "basis": dict(Counter(str(t["basis"]) for t in titles)),
         }
         print(json.dumps({**summary, **({"resolved": titles} if args.titles else {})}, indent=1))
+    elif args.command == "check":
+        plan = caption_layout_file.read_plan(movie)
+        found = caption_layout_file.escapes(
+            plan, caption_layout_file.read(movie), caption_faces.read(movie)
+        )
+        print(json.dumps({"escapes": len(found), "titles": found}, indent=1))
+        return 1 if found else 0
     else:
         print(caption_faces.write(caption_faces.build(args.work.resolve(), movie), movie))
     return 0

@@ -219,6 +219,56 @@ def test_prepare_is_idempotent_and_refuses_changed_content(tmp_path: Path) -> No
         pipeline.prepare("42", defaults(tmp_path, ffmpeg="/other"), checkout=tmp_path)
 
 
+def test_a_changed_source_sets_the_earlier_setup_aside(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    edit_root(tmp_path)
+    path = defaults(tmp_path)
+    layout = pipeline.prepare("42", path, checkout=tmp_path)
+    (layout.steps / "asr.json").write_text("{}", encoding="utf-8")
+    (layout.directory / "replay-42").mkdir()
+    (layout.directory / "pipeline-v1.status").write_text("1\n", encoding="utf-8")
+    media = Path(json.loads((layout.directory / "captions.json").read_text("utf-8"))["mediaRoot"])
+    (media / "replay-42/alpha").mkdir(parents=True)
+    monkeypatch.setattr(pipeline, "zero_origin_source", lambda _d, _r: tmp_path / "vertical.mp4")
+    monkeypatch.setattr("time.time_ns", lambda: 7)
+    assert pipeline.prepare("42", path, checkout=tmp_path) == layout
+    assert recording_steps.load(layout.pipeline).text("source") == str(tmp_path / "vertical.mp4")
+    assert sorted(item.name for item in layout.steps.iterdir()) == []
+    aside = layout.directory / "superseded-7"
+    assert sorted(item.name for item in aside.iterdir()) == [
+        "captions.json",
+        "pipeline.json",
+        "replay-42",
+        "steps",
+    ]
+    assert (layout.directory / "captions.json").is_file()
+    assert (aside / "steps/asr.json").read_text(encoding="utf-8") == "{}"
+    assert (layout.directory / "pipeline-v1.status").read_text(encoding="utf-8") == "1\n"
+    assert (media / "replay-42.superseded-7/alpha").is_dir()
+    assert not (media / "replay-42").exists()
+
+
+def test_a_changed_source_is_not_set_aside_under_a_running_pipeline(tmp_path: Path) -> None:
+    edit_root(tmp_path)
+    layout = pipeline.prepare("42", defaults(tmp_path), checkout=tmp_path)
+    config = {**json.loads(layout.pipeline.read_text(encoding="utf-8")), "source": "/other.mp4"}
+    with (
+        execution_lock(layout.directory, "pipeline"),
+        pytest.raises(ReplayError, match="while a run owns"),
+    ):
+        pipeline.supersede_changed_source(layout, config)
+    assert layout.steps.is_dir()
+
+
+def test_an_unchanged_source_keeps_the_setup(tmp_path: Path) -> None:
+    edit_root(tmp_path)
+    path = defaults(tmp_path)
+    layout = pipeline.prepare("42", path, checkout=tmp_path)
+    config = json.loads(layout.pipeline.read_text(encoding="utf-8"))
+    assert pipeline.supersede_changed_source(layout, config) is None
+
+
 def test_prepare_keeps_captions_that_predate_optional_default_keys(tmp_path: Path) -> None:
     edit_root(tmp_path)
     layout = pipeline.prepare("42", defaults(tmp_path), checkout=tmp_path)
@@ -266,7 +316,7 @@ def test_run_executes_every_step_then_skips_them_all(
     assert pipeline.SCHEDULE["cleanup"] == ("cleanup-bootstrap",)
     second = pipeline.run("42", path, checkout=tmp_path)
     assert set(second.values()) == {"reused"}
-    assert len(ran(tmp_path)) == 32
+    assert len(ran(tmp_path)) == 34
 
 
 def test_forcing_a_step_redoes_it_and_its_dependents(
@@ -283,6 +333,7 @@ def test_forcing_a_step_redoes_it_and_its_dependents(
         "cleanup-bootstrap": "reused",
         "cleanup": "reused",
         "asr": "completed",
+        "analysis": "completed",
         "yolo-track": "reused",
         "upload-original": "reused",
         "retire-intermediates": "completed",
@@ -309,6 +360,7 @@ def test_forcing_a_step_redoes_it_and_its_dependents(
         "web-hls-encode": "completed",
         "youtube-master": "completed",
         "web-hls": "completed",
+        "speech-edit": "completed",
     }
 
 
@@ -320,7 +372,7 @@ def test_forcing_everything_redoes_every_step(
     pipeline.run("42", path, checkout=tmp_path)
     results = pipeline.run("42", path, checkout=tmp_path, forcing=pipeline.Forcing(every=True))
     assert set(results.values()) == {"completed"}
-    assert len(ran(tmp_path)) == 64
+    assert len(ran(tmp_path)) == 68
 
 
 def test_a_second_run_of_the_same_recording_is_refused(
@@ -340,6 +392,7 @@ def test_downstream_includes_every_dependent_step() -> None:
         "cleanup-bootstrap",
         "cleanup",
         "retire-intermediates",
+        "analysis",
         "compose",
         "finish",
         "voice-remux",
@@ -356,6 +409,7 @@ def test_downstream_includes_every_dependent_step() -> None:
         "clips-answers",
         "clips",
         "retire-renders",
+        "speech-edit",
     ]
     assert pipeline.downstream([]) == []
     with pytest.raises(ReplayError, match="Unknown steps: nope"):
@@ -534,6 +588,7 @@ def test_a_late_video_source_is_rebound_to_its_lead_in_copy(
 
     monkeypatch.setattr("replay.source_lead_in.prepared", prepared)
     monkeypatch.setattr("replay.source_decodable.prepared", lambda source, *_a, **_k: source)
+    monkeypatch.setattr("replay.yolo_track.probe_video", lambda *_a: (1080, 1920, 30))
     monkeypatch.setattr(pipeline, "load_config", lambda _root: Config)
     monkeypatch.setattr(pipeline, "bind_source", lambda r, s: bound.append((r, s)))
     data: dict[str, object] = {"ffmpeg": "/ffmpeg", "ffprobe": "/ffprobe"}
@@ -567,6 +622,7 @@ def test_an_undecodable_source_is_copied_for_the_pipeline_only(
         "replay.source_decodable.prepared", lambda source, directory, **_k: directory / source.name
     )
     monkeypatch.setattr("replay.source_lead_in.prepared", lambda source, *_a, **_k: source)
+    monkeypatch.setattr("replay.yolo_track.probe_video", lambda *_a: (720, 1280, 30))
     monkeypatch.setattr(pipeline, "load_config", lambda _root: Config)
     monkeypatch.setattr(pipeline, "bind_source", lambda r, s: bound.append((r, s)))
     data: dict[str, object] = {"ffmpeg": "/ffmpeg", "ffprobe": "/ffprobe"}
@@ -574,6 +630,72 @@ def test_an_undecodable_source_is_copied_for_the_pipeline_only(
         tmp_path / "deliveries/source-decodable/replay-42/source.mp4"
     )
     assert bound == []
+
+
+def test_a_wide_source_without_an_orientation_follows_the_character(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = edit_root(tmp_path)
+    monkeypatch.undo()
+    calls: list[tuple[Path, Path, tuple[int, int]]] = []
+
+    def prepared(source: Path, directory: Path, *, aspect: tuple[int, int], **_k: object) -> Path:
+        calls.append((source, directory, aspect))
+        return directory / source.name
+
+    class Config:
+        source = tmp_path / "source.mp4"
+        storage_root: Path | None = tmp_path / "deliveries/youtube-x"
+
+    monkeypatch.setattr(
+        "replay.source_decodable.prepared", lambda source, directory, **_k: directory / source.name
+    )
+    monkeypatch.setattr("replay.yolo_track.probe_video", lambda *_a: (1920, 1080, 60))
+    monkeypatch.setattr("replay.source_vertical.prepared", prepared)
+    monkeypatch.setattr("replay.source_lead_in.prepared", lambda source, *_a, **_k: source)
+    monkeypatch.setattr(pipeline, "load_config", lambda _root: Config)
+    monkeypatch.setattr(pipeline, "bind_source", lambda _r, _s: pytest.fail("rebound"))
+    data: dict[str, object] = {
+        "ffmpeg": "/ffmpeg", "ffprobe": "/ffprobe", "python": "/py", "native": "/n",
+        "yolo": {"step": "2"},
+    }  # fmt: skip
+    assert pipeline.zero_origin_source(data, root) == (
+        tmp_path / "deliveries/source-vertical/replay-42/source.mp4"
+    )
+    assert calls == [
+        (tmp_path / "deliveries/source-decodable/replay-42/source.mp4",
+         tmp_path / "deliveries/source-vertical/replay-42", (9, 16))
+    ]  # fmt: skip
+
+
+def test_a_wide_source_kept_as_it_is_on_the_portrait_canvas_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = edit_root(tmp_path)
+    (root / "video-config.json").write_text(
+        json.dumps({"version": 1, "orientation": "source"}), encoding="utf-8"
+    )
+    monkeypatch.setattr("replay.yolo_track.probe_video", lambda *_a: (1920, 1080, 60))
+    with pytest.raises(ReplayError, match="would letterbox a wide source"):
+        pipeline.portrait_crop(root, tmp_path / "source.mp4", "/ffprobe")
+
+
+def test_a_wide_source_on_a_landscape_canvas_keeps_its_frame(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = edit_root(tmp_path)
+    (root / "video-config.json").write_text(
+        json.dumps({
+            "version": 1,
+            "orientation": "source",
+            "captions": {"layout": {"canvas": [1920, 1080], "align": "left", "originX": 780,
+                                    "regionTop": 560, "regionBottom": 1056,
+                                    "regionRight": 1880}},
+        }),
+        encoding="utf-8",
+    )  # fmt: skip
+    monkeypatch.setattr("replay.yolo_track.probe_video", lambda *_a: (1920, 1080, 60))
+    assert pipeline.portrait_crop(root, tmp_path / "source.mp4", "/ffprobe") is None
 
 
 def test_a_reframe_intent_crops_the_decodable_copy_before_the_lead_in(
@@ -667,10 +789,61 @@ def test_a_stacked_orientation_is_recomposed_between_the_decodable_and_lead_in_c
     )
 
 
+def test_named_overlays_are_filled_in_the_decodable_copy_before_the_lead_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = edit_root(tmp_path)
+    monkeypatch.undo()
+    (root / "video-config.json").write_text(
+        json.dumps({"version": 1, "cleanup": {"overlays": [[24, 268, 696, 64]]}}), encoding="utf-8"
+    )
+    cleanup = tmp_path / "clean-defaults.json"
+    cleanup.write_text(json.dumps({"sttn": {"checkpointSHA256": "c"}}), encoding="utf-8")
+    calls: list[tuple[Path, Path, object, object, str]] = []
+
+    def prepared(
+        source: Path, output: Path, boxes: object, *, sttn: object, ffmpeg: str, ffprobe: str,
+        lease: str,
+    ) -> Path:  # fmt: skip
+        calls.append((source, output, boxes, sttn, lease))
+        return output
+
+    class Config:
+        source = tmp_path / "source.mp4"
+        storage_root: Path | None = tmp_path / "deliveries/youtube-x"
+
+    monkeypatch.setattr(
+        "replay.source_decodable.prepared", lambda source, directory, **_k: directory / source.name
+    )
+    monkeypatch.setattr("replay.source_overlay_clean.prepared", prepared)
+    monkeypatch.setattr("replay.yolo_track.probe_video", lambda *_a: (720, 1280, 30))
+    monkeypatch.setattr("replay.source_lead_in.prepared", lambda source, *_a, **_k: source)
+    monkeypatch.setattr(pipeline, "load_config", lambda _root: Config)
+    monkeypatch.setattr(pipeline, "bind_source", lambda _r, _s: pytest.fail("rebound"))
+    data: dict[str, object] = {
+        "ffmpeg": "/ffmpeg", "ffprobe": "/ffprobe", "references": {"cleanupDefaults": str(cleanup)},
+    }  # fmt: skip
+    copy = tmp_path / "deliveries/source-overlay-clean/replay-42/source.mp4"
+    assert pipeline.zero_origin_source(data, root) == copy
+    assert calls == [
+        (tmp_path / "deliveries/source-decodable/replay-42/source.mp4", copy, [(24, 268, 696, 64)],
+         {"checkpointSHA256": "c"}, "replay-42")
+    ]  # fmt: skip
+
+
 def test_caption_render_waits_on_compressor_without_a_gpu_lease() -> None:
     assert (
         frozenset(
-            {"separation", "asr", "yolo-track", "onsets", "compose", "clips-answers", "clips"}
+            {
+                "separation",
+                "asr",
+                "yolo-track",
+                "onsets",
+                "compose",
+                "clips-answers",
+                "clips",
+                "speech-edit",
+            }
         )
         == pipeline.GPU_STEPS
     )
@@ -1027,14 +1200,17 @@ def test_a_redo_of_a_published_recording_runs_only_its_scope(
     capsys.readouterr()
     results = pipeline.run("42", path, checkout=tmp_path, forcing=pipeline.Forcing(("clips",)))
     out = capsys.readouterr().out
-    assert ran(tmp_path) == ["clips"]
+    assert ran(tmp_path) == ["clips", "speech-edit"]
     assert results["clips"] == "completed"
     assert results["voice-repair"] == "skipped"
-    assert {name for name, result in results.items() if result == "completed"} == {"clips"}
+    assert {name for name, result in results.items() if result == "completed"} == {
+        "clips",
+        "speech-edit",
+    }
     assert "not applicable: voice-repair (added after the published receipts of" in out
     assert "retired intermediates" not in out
     forced = [line for line in out.splitlines() if line.startswith("forced:")]
-    assert forced and all("clips" in line for line in forced)
+    assert forced and all("clips" in line or "speech-edit" in line for line in forced)
     assert sorted(p.name for p in steps_dir.glob("*.json")) == receipts
     assert (steps_dir / recording_steps.LEGACY / "voice-repair.json").is_file()
 
@@ -1099,3 +1275,20 @@ def test_the_youtube_encode_starts_before_the_summary_and_the_clips() -> None:
     assert pipeline.SCHEDULE["clips-answers"] == ("upload", "summary", "web-hls-encode")
     assert pipeline.SCHEDULE["clips"] == ("upload", "summary", "youtube-master", "clips-answers")
     assert pipeline.SCHEDULE["youtube-master"] == ("youtube-encode", "caption-plan", "summary")
+
+
+def test_a_speech_edit_of_a_recording_published_before_its_ladder_binds_what_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 11-03's recording predates web-hls; the speech edit makes the edited master's ladder itself.
+    path = fake_steps(tmp_path, monkeypatch)
+    layout = pipeline.prepare("42", path, checkout=tmp_path)
+    pipeline.run("42", path, checkout=tmp_path)
+    (layout.steps / "web-hls.json").unlink()
+    loaded = recording_steps.load(layout.pipeline)
+    bound = recording_steps.inputs(loaded, "speech-edit", pipeline.graph_of("speech-edit"))
+    assert str(layout.steps / "clips.json") in bound
+    assert str(layout.steps / "web-hls.json") not in bound
+    (layout.steps / "clips.json").unlink()
+    with pytest.raises(ReplayError, match="step has not passed; speech-edit waits for it"):
+        recording_steps.inputs(loaded, "speech-edit", pipeline.graph_of("speech-edit"))

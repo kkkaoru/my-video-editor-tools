@@ -48,6 +48,7 @@ import queue
 import subprocess
 import sys
 import threading
+import zlib
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
@@ -55,6 +56,7 @@ from multiprocessing.connection import Connection, wait
 from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
 from types import ModuleType
+from typing import BinaryIO
 
 import numpy as np
 import numpy.typing as npt
@@ -79,7 +81,8 @@ SIDES = ("left", "right")
 IN_FLIGHT = 12  # decoded frames not yet written
 BUILD = 2  # the Core ML program's layout; part of its file name
 CHUNK_BYTES = 1 << 20
-ENGINES = ("ane", "gpu")
+ENGINES = ("ane", "gpu", "rocm")
+LOCAL_ENGINES = "ane,gpu"
 TENSORS = frozenset(
     {f"body.{n}.{kind}" for n in range(0, LAYERS, 2) for kind in ("weight", "bias")}
     | {f"body.{n}.weight" for n in range(1, LAYERS, 2)}
@@ -128,6 +131,9 @@ kernel void rows(device const half* narrow [[buffer(0)]], device const float* we
     pixels[at_pixel] = uchar(float(v * half(255) + half(0.5)));
 }
 """
+WIRE_LENGTH = 4  # bytes of each sent frame's length
+WIRE_LEVEL = 1  # zlib: 2.6 x smaller at 70 frames a second on one core
+RATE = 30  # the deliveries' frames a second: a job's segment starts are seconds on this grid
 GROUP = (64, 4, 1)  # threads per group: 64 output columns by 4 rows
 
 
@@ -297,12 +303,16 @@ def joined(columns: Pixels, job: Job, alpha: npt.NDArray[np.float32]) -> Pixels:
 
 
 def decoded(job: Job) -> Iterator[Pixels]:
-    """The source's rgb24 frames of each segment in turn."""
+    """The source's rgb24 frames of each segment in turn, at the deliveries' own rate.
+
+    Every segment is its own seek into the source: the source is a delivery's crop or movie, so
+    a segment's first frame is exactly the frame its clock says (a joined intermediate would
+    round two frames' timestamps together at every span edge)."""
     size = job.width * job.height * 3
     for start, count in job.segments:
         command = ["ffmpeg", "-v", "error", "-nostdin", "-ss", f"{start:.4f}",
-                   "-i", str(job.source), "-frames:v", str(count), "-f", "rawvideo",
-                   "-pix_fmt", "rgb24", "-"]  # fmt: skip
+                   "-i", str(job.source), "-vf", f"fps={RATE}", "-frames:v", str(count),
+                   "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]  # fmt: skip
         with subprocess.Popen(command, stdout=subprocess.PIPE) as process:
             stream = process.stdout
             if stream is None:
@@ -311,9 +321,34 @@ def decoded(job: Job) -> Iterator[Pixels]:
                 yield np.frombuffer(data, np.uint8).reshape(job.height, job.width, 3)
 
 
-def upscale(job: Job, frames: Iterable[Pixels], engines: Sequence[Engine],
+def cropped(job: Job, frames: Iterable[Pixels]) -> Iterator[Pixels]:
+    """Each frame's two windows."""
+    for index, frame in enumerate(frames):
+        yield windows_of(frame, job, index)
+
+
+def sent(windows: Iterable[Pixels]) -> Iterator[bytes]:
+    """Each frame's windows as a length and their zlib bytes: a third of the size, so Wi-Fi
+    carries more frames a second than the host makes."""
+    for found in windows:
+        packed = zlib.compress(found.tobytes(), WIRE_LEVEL)
+        yield len(packed).to_bytes(WIRE_LENGTH, "big") + packed
+
+
+def received(job: Job, stream: BinaryIO) -> Iterator[Pixels]:
+    """Windows sent by ``--send-windows`` on another machine: the same decoder's pixels whatever
+    the host (x86 FFmpeg converts YUV to RGB differently: 0.7 levels darker on average)."""
+    shape = windows_shape(job)
+    while len(head := stream.read(WIRE_LENGTH)) == WIRE_LENGTH:
+        data = zlib.decompress(stream.read(int.from_bytes(head, "big")))
+        if len(data) != math.prod(shape):
+            raise ReplayError("The sent windows have another size than the job's")
+        yield np.frombuffer(data, np.uint8).reshape(shape)
+
+
+def upscale(job: Job, windows: Iterable[Pixels], engines: Sequence[Engine],
             write: Callable[[bytes], object]) -> None:  # fmt: skip
-    """Every frame's canvas, written in order; the engines share the frames."""
+    """Every frame's canvas, written in order; the engines share the frames' windows."""
     todo: queue.Queue[tuple[int, Pixels] | None] = queue.Queue()
     done: dict[int, Pixels] = {}
     failures: list[BaseException] = []
@@ -340,9 +375,9 @@ def upscale(job: Job, frames: Iterable[Pixels], engines: Sequence[Engine],
     def feed() -> None:
         count = 0
         try:
-            for count, frame in enumerate(frames, 1):
+            for count, found in enumerate(windows, 1):
                 slots.acquire()
-                todo.put((count - 1, windows_of(frame, job, count - 1)))
+                todo.put((count - 1, found))
         except Exception as error:  # handed to the writer, which raises it
             fail(error)
         if count != job.frames:
@@ -596,13 +631,45 @@ def tensors_of(torch: ModuleType, job: Job) -> dict[str, npt.NDArray[np.float32]
     return tensors
 
 
+def rocm_engine(torch: ModuleType, tensors: dict[str, npt.NDArray[np.float32]],
+                device: str = "cuda") -> Engine:  # fmt: skip
+    """The whole upscale in PyTorch on ROCm (a Radeon through ``REPLAY_REMOTE_SSH``; DirectML is
+    never used, user 2026-11-14): the network in half precision as on the GPU; the shuffle, the
+    residual, the clamps, both resizes (columns, then rows) and the rounding in single."""
+    where = torch.device(device)  # ROCm builds of PyTorch name the HIP device ``cuda``
+    functional, placed = torch.nn.functional, torch.from_numpy
+    params = {key: placed(tensors[key]).to(where).half() for key in TENSORS}
+    cols = placed(np.ascontiguousarray(tensors["cols"].T)).to(where)
+    rows = placed(tensors["rows"]).to(where)
+
+    def run(windows: Pixels) -> Pixels:
+        with torch.inference_mode():
+            x = placed(np.ascontiguousarray(windows)).to(where).permute(0, 3, 1, 2).float() / 255
+            out = x.half()
+            for layer in range(0, LAYERS, 2):
+                out = functional.conv2d(out, params[f"body.{layer}.weight"],
+                                        params[f"body.{layer}.bias"], padding=1)  # fmt: skip
+                if layer < LAYERS - 1:
+                    out = functional.prelu(out, params[f"body.{layer + 1}.weight"])
+            base = functional.interpolate(x, scale_factor=SCALE, mode="nearest")
+            big = (functional.pixel_shuffle(out.float(), SCALE) + base).clamp(0, 1)
+            small = (rows @ (big @ cols)).clamp(0, 1)
+            pixels = torch.floor(small * 255 + 0.5).to(torch.uint8).permute(0, 2, 3, 1)
+            return np.asarray(pixels.cpu().numpy(), np.uint8)
+
+    return run
+
+
 @contextmanager
 def engines(job: Job, names: Sequence[str]) -> Iterator[list[Engine]]:
-    torch = importlib.import_module("torch")
     with ExitStack() as stack:
         made: dict[str, Callable[[], Engine]] = {
             "ane": lambda: stack.enter_context(ane_process(job)),
-            "gpu": lambda: gpu_engine(torch, tensors_of(torch, job), job),
+            "gpu": lambda: gpu_engine(
+                torch := importlib.import_module("torch"), tensors_of(torch, job), job
+            ),  # fmt: skip
+            # the remote job's model is ``--tensors``' file, pushed beside the code
+            "rocm": lambda: rocm_engine(importlib.import_module("torch"), dict(np.load(job.model))),
         }
         yield [made[name]() for name in names]
 
@@ -610,14 +677,32 @@ def engines(job: Job, names: Sequence[str]) -> Iterator[list[Engine]]:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m replay.face_columns_sr")
     parser.add_argument("job", type=Path)
-    parser.add_argument("--engines", default=",".join(ENGINES))
+    parser.add_argument("--engines", default=LOCAL_ENGINES)
+    parser.add_argument("--tensors", type=Path, help="write the weights and resizes; no frames")
+    parser.add_argument("--send-windows", action="store_true",
+                        help="write the decoded windows instead of the canvases")  # fmt: skip
+    parser.add_argument("--windows-in", action="store_true",
+                        help="upscale the windows on stdin, not the source's")  # fmt: skip
     arguments = parser.parse_args(argv)
     names = arguments.engines.split(",")
     if not names or not set(names) <= set(ENGINES):
         raise ReplayError(f"--engines takes {', '.join(ENGINES)}")
     job = load_job(arguments.job)
+    if arguments.tensors is not None:
+        torch = importlib.import_module("torch")
+        with arguments.tensors.open("wb") as stream:
+            np.savez(stream, allow_pickle=False, **tensors_of(torch, job))
+        return 0
+    if arguments.send_windows:
+        for packed in sent(cropped(job, decoded(job))):
+            sys.stdout.buffer.write(packed)
+        sys.stdout.buffer.flush()
+        return 0
+    windows = (
+        received(job, sys.stdin.buffer) if arguments.windows_in else cropped(job, decoded(job))
+    )
     with engines(job, names) as built:
-        upscale(job, decoded(job), built, sys.stdout.buffer.write)
+        upscale(job, windows, built, sys.stdout.buffer.write)
     sys.stdout.buffer.flush()
     return 0
 

@@ -152,7 +152,7 @@ def test_build_puts_every_title_on_the_delivery_clock(
     assert plan == {
         "version": 1, "clock": "delivery", "movie": "d-review.mp4", "burned": True,
         "width": 1080, "height": 1920, "rate": 30, "frames": 40, "style": STYLE,
-        "safeLeft": 54, "safeRight": 54,
+        "safeLeft": 54, "safeRight": 54, "safeTop": 192, "safeBottom": 192,
         "titles": [
             {"text": "あ\nい", "startFrame": 3, "endFrame": 8, "x": 0, "y": 700.5,
              "graphemeFrames": [3, 3, 5]},
@@ -798,3 +798,110 @@ def test_margins_come_together_and_leave_part_of_the_width() -> None:
         caption_plan.safe_margins({**plan, "safeLeft": 50, "safeRight": 50})
     with pytest.raises(ReplayError, match="leave part"):
         caption_plan.safe_margins({**plan, "safeLeft": -1, "safeRight": 2})
+
+
+def test_vertical_margins_come_together_and_leave_part_of_the_height() -> None:
+    plan = {"width": 100, "height": 200}
+    caption_plan.safe_margins({**plan, "safeTop": 10, "safeBottom": 20})
+    with pytest.raises(ReplayError, match="come together"):
+        caption_plan.safe_margins({**plan, "safeTop": 10})
+    with pytest.raises(ReplayError, match="leave part"):
+        caption_plan.safe_margins({**plan, "safeTop": 100, "safeBottom": 100})
+    with pytest.raises(ReplayError, match="leave part"):
+        caption_plan.safe_margins({**plan, "safeTop": -1, "safeBottom": 2})
+
+
+def test_margins_writes_both_pairs() -> None:
+    assert caption_plan.margins(1080, 1920) == {
+        "safeLeft": 54, "safeRight": 54, "safeTop": 192, "safeBottom": 192
+    }  # fmt: skip
+
+
+def test_v2_an_icon_box_is_kept_with_its_icon() -> None:
+    boxed = {**v2_speakers()[0], "iconBox": [24, 48, 160, 224]}
+    plan = caption_plan.validate({**v2(), "speakers": [boxed, *v2_speakers()[1:]]})
+    table = plan["speakers"]
+    assert isinstance(table, list)
+    assert table[0]["iconBox"] == [24, 48, 160, 224]
+
+
+def test_v2_an_icon_box_needs_an_icon() -> None:
+    boxed = {**v2_speakers()[1], "iconBox": [24, 48, 160, 224]}
+    with pytest.raises(ReplayError, match="iconBox"):
+        caption_plan.validate({**v2(), "speakers": [v2_speakers()[0], boxed, *v2_speakers()[2:]]})
+
+
+def test_v2_a_malformed_icon_box_is_refused() -> None:
+    boxed = {**v2_speakers()[0], "iconBox": [24, 48, 0, 224]}
+    with pytest.raises(ReplayError, match="whole pixels"):
+        caption_plan.validate({**v2(), "speakers": [boxed, *v2_speakers()[1:]]})
+
+
+def test_v2_icons_may_be_hidden_over_spans_of_frames() -> None:
+    plan = caption_plan.validate({**v2(), "iconsHidden": [[0, 40], [40, 300]]})
+    assert plan["iconsHidden"] == [[0, 40], [40, 300]]
+    assert caption_plan.icons_hidden([], 300) == []
+
+
+def test_icons_hidden_spans_are_in_order_inside_the_movie() -> None:
+    with pytest.raises(ReplayError, match="inside the movie, in order"):
+        caption_plan.validate({**v2(), "iconsHidden": [[0, 301]]})
+    with pytest.raises(ReplayError, match="inside the movie, in order"):
+        caption_plan.validate({**v2(), "iconsHidden": [[0, 40], [30, 50]]})
+    with pytest.raises(ReplayError, match="a list of"):
+        caption_plan.validate({**v2(), "iconsHidden": [[0, 40, 50]]})
+    with pytest.raises(ReplayError, match="a list of"):
+        caption_plan.validate({**v2(), "iconsHidden": "0-40"})
+    with pytest.raises(ReplayError, match="version 1 or 2"):
+        caption_plan.validate({**fixture(), "iconsHidden": [[0, 4]]})
+
+
+def test_titles_inside_hidden_icon_spans_are_centred() -> None:
+    plan = caption_plan.validate(v2())
+    titles = plan["titles"]
+    assert isinstance(titles, list)
+    end = titles[0]["endFrame"]
+    hidden = caption_plan.hide_icons(plan, [(0, end)])
+    moved = hidden["titles"]
+    assert isinstance(moved, list)
+    assert hidden["iconsHidden"] == [[0, end]]
+    assert moved[0]["x"] == 0.0 and "alignment" not in moved[0]
+    assert moved[1:] == titles[1:]
+    with pytest.raises(ReplayError, match="inside the movie, in order"):
+        caption_plan.hide_icons(plan, [(0, 10**6)])
+
+
+def test_v2_icon_spans_draw_icons_only_there_and_then() -> None:
+    spans = [{"speaker": "left", "box": [81, 1646, 160, 224], "startFrame": 0, "endFrame": 40}]
+    plan = caption_plan.validate({**v2(), "iconSpans": spans})
+    assert plan["iconSpans"] == [
+        {"speaker": "left", "box": [81, 1646, 160, 224], "startFrame": 0, "endFrame": 40}
+    ]
+
+
+def test_v2_icon_spans_need_an_iconic_speaker_a_box_and_frames_in_the_movie() -> None:
+    span = {"speaker": "left", "box": [1, 2, 3, 4], "startFrame": 0, "endFrame": 40}
+    with pytest.raises(ReplayError, match="for a speaker with an icon"):
+        caption_plan.validate({**v2(), "iconSpans": [{**span, "speaker": "middle"}]})
+    with pytest.raises(ReplayError, match="An icon span has exactly"):
+        caption_plan.validate({**v2(), "iconSpans": [{"speaker": "left"}]})
+    with pytest.raises(ReplayError, match="whole pixels"):
+        caption_plan.validate({**v2(), "iconSpans": [{**span, "box": [1, 2, 0, 4]}]})
+    with pytest.raises(ReplayError, match="inside the movie"):
+        caption_plan.validate({**v2(), "iconSpans": [{**span, "endFrame": 301}]})
+    with pytest.raises(ReplayError, match="iconSpans must be a list"):
+        caption_plan.validate({**v2(), "iconSpans": {}})
+    with pytest.raises(ReplayError, match="version 1 or 2"):
+        caption_plan.validate({**fixture(), "iconSpans": []})
+
+
+def test_v2_a_face_lane_is_a_finite_number() -> None:
+    faced = {**v2_speakers()[0], "faceLaneX": -250.0}
+    plan = caption_plan.validate({**v2(), "speakers": [faced, *v2_speakers()[1:]]})
+    table = plan["speakers"]
+    assert isinstance(table, list)
+    assert table[0]["faceLaneX"] == -250.0
+    with pytest.raises(ReplayError, match="faceLaneX"):
+        caption_plan.validate(
+            {**v2(), "speakers": [{**faced, "faceLaneX": "left"}, *v2_speakers()[1:]]}
+        )

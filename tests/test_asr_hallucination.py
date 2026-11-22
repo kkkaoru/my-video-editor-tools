@@ -75,6 +75,30 @@ def test_label_beyond_the_alignment_slack_of_any_energy_is_removed(tmp_path: Pat
     assert (kept, [item.reason for item in removals]) == ([], ["silent"])
 
 
+def test_a_long_label_just_after_speech_needs_speech_of_its_own(tmp_path: Path) -> None:
+    wav = _write_wav(
+        tmp_path / "a.wav", np.concatenate([_silence(2.0), _voiced(1.0), _silence(4.0)])
+    )
+    labels = [
+        _label("見たぞ", 2.2, 2.9),
+        _label("ありがとうございました", 3.2, 4.7),
+        _label("どっかで見た", 2.0, 3.0),
+    ]
+    kept, removals = hallucination.filter_labels(labels, hallucination.measure(wav))
+    assert kept == [_label("見たぞ", 2.2, 2.9), _label("どっかで見た", 2.0, 3.0)]
+    assert [(item.reason, item.text, item.indices) for item in removals] == [
+        ("unvoiced", "ありがとうございました", (1,)),
+    ]
+
+
+def test_voiced_seconds_count_the_frames_over_the_floor(tmp_path: Path) -> None:
+    wav = _write_wav(tmp_path / "a.wav", np.concatenate([_silence(1.0), _voiced(1.0)]))
+    envelope = hallucination.measure(wav)
+    assert envelope.voiced_seconds(0.0, 0.5) == 0.0
+    assert envelope.voiced_seconds(1.0, 1.5) == pytest.approx(0.5)
+    assert envelope.voiced_seconds(0.8, 1.0, 0.1) == pytest.approx(0.1)
+
+
 def test_stock_phrase_over_voiced_laughter_is_removed(tmp_path: Path) -> None:
     wav = _write_wav(tmp_path / "a.wav", _voiced(200.0))
     labels = [*_phrase_labels(10.0), _label("次の話題", 20.0, 21.0)]

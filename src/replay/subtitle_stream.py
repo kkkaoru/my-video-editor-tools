@@ -21,6 +21,8 @@ from replay.subtitle_repair import (
 )
 from replay.subtitle_vision import vision_text_masks
 
+MIN_REGION_PIXELS = 8  # a narrower or shorter region cannot hold a caption
+
 
 @dataclass(frozen=True, slots=True)
 class SubtitleSpan:
@@ -34,7 +36,7 @@ class SubtitleSpan:
     def __post_init__(self) -> None:
         if self.start_frame < 0 or self.end_frame <= self.start_frame:
             raise ValueError("Invalid subtitle frame range")
-        if min(self.x, self.y) < 0 or min(self.width, self.height) < 8:
+        if min(self.x, self.y) < 0 or min(self.width, self.height) < MIN_REGION_PIXELS:
             raise ValueError("Invalid subtitle region")
 
 

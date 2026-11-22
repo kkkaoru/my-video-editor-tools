@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 
 from replay.core import ReplayError
+from replay.core import unchanged as unchanged
 from replay.edit_completion import is_superseded
 from replay.recordings import record
 from replay.stages import file_digest
@@ -95,7 +96,7 @@ def retire_processed_source(source: Path, output: Path, before: os.stat_result) 
         stream.flush()
         os.fsync(stream.fileno())
         os.link(stream.name, marker)
-    if source.stat() != current:
+    if not unchanged(current, source.stat()):
         raise ReplayError("Source delivery changed before retirement; keep both for inspection")
     source.unlink()
 

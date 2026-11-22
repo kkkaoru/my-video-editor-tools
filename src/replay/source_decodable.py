@@ -211,9 +211,15 @@ def prepared(source: Path, directory: Path, *, ffmpeg: str, ffprobe: str) -> Pat
     if receipt.exists():
         recorded = record(json.loads(receipt.read_text(encoding="utf-8")))
         kept = {key: recorded.get(key) for key in expected}
-        if kept != expected or recorded.get("outputSHA256") != sha256(output):
+        if kept != expected or (
+            output.is_file() and recorded.get("outputSHA256") != sha256(output)
+        ):
             raise ReplayError("The decodable copy no longer matches its record; remove it to redo")
-        return output
+        if output.is_file():
+            return output
+        # Disk relief removes derived copies, so a missing one is derived again from this source
+        # instead of failing the pipeline that needs it (2026-11-22: youtube-n9aJ72etN0Q stopped
+        # with FileNotFoundError at 33 of 34 steps, and every resume stopped there again).
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     partial = directory / f"partial-{output.name}"
     partial.unlink(missing_ok=True)

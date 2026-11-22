@@ -170,6 +170,29 @@ def test_the_srt_holds_only_newly_spoken_words_while_the_display_keeps_the_carry
     assert completion.spoken("動画でもしてる \n定期的にね", "動画でもしてる") == "定期的にね"
 
 
+def test_a_carry_takes_off_only_what_the_caption_before_ended_with(tmp_path: Path) -> None:
+    path = tmp_path / "c.json"
+    rows = [
+        # 「全て」 grew to 「全て進め!」 too briefly for a frame; the next page carried all of it.
+        cue("全て", 0, 1), carrying("全て進め!お前は", 2, 3, "全て進め!"),
+        carrying("お前は\nクソ", 4, 5, "お前は"), carrying("クソ人気", 6, 7, "クソ"),
+        # The same page growing on after a gap carries the page before it again.
+        carrying("クソ人気だね", 8, 9, "クソ"),
+        # Carried words no caption showed are spoken here.
+        carrying("あいう", 10, 11, "あい"),
+    ]  # fmt: skip
+    path.write_text(json.dumps({"candidates": rows}), encoding="utf-8")
+    assert completion.transcript(path) == [
+        ("全て", 0, 30), ("進め!お前は", 60, 90), ("クソ", 120, 150), ("人気", 180, 210),
+        ("だね", 240, 270), ("あいう", 300, 330),
+    ]  # fmt: skip
+    assert completion.overlap("全て", "全て進め!お前は") == 2
+    assert completion.overlap("今日はいい天気", "いい天気ですね") == 4
+    assert completion.overlap("はい", "はいはい") == 2
+    assert completion.overlap("あい", "あい") == 0  # never all of it: a caption shows new words
+    assert completion.overlap("クソ", "あいう") == 0
+
+
 def test_a_word_split_by_a_cut_is_one_caption_in_the_srt(tmp_path: Path) -> None:
     path = tmp_path / "placement.json"
     rows = [cue("合", 0, 1), cue("わない配信は", 1, 2), cue("合", 3, 4), cue("わない", 6, 7)]

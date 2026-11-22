@@ -12,6 +12,7 @@ recording; every outcome stays a candidate (quality and delivery flags are false
 
 import argparse
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -26,8 +27,17 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
-from replay import cleanup_learning, failure_notify, gpu_lease, memory_admission, yolo_boxes
+from replay import (
+    cleanup_learning,
+    failure_notify,
+    gpu_lease,
+    memory_admission,
+    remote_orchestra,
+    sttn_remote,
+    yolo_boxes,
+)
 from replay import delivery_source_assembly_parallel as assembly_runner
+from replay import face_columns_remote as remote
 from replay import recording_priority as priority
 from replay import subtitle_cleanup_assembly as preparation
 from replay import subtitle_sampled_consumer as consumer
@@ -101,6 +111,9 @@ STAGGER_SECONDS = 8.0
 # Beside the lease directories: chunks waiting for a memory reservation, in lease rank.
 MEMORY_QUEUE = "memory-waiting"
 LEASE_POLL_SECONDS = 2.0  # an admitted chunk waiting only for a GPU lease (REPORT7 #5)
+# A remote host that was unreachable when the run began is probed again this often, so a machine
+# back from a reboot takes chunks instead of idling for the rest of the cleanup.
+REMOTE_REPROBE_SECONDS = 120.0
 
 Runner = Callable[[Sequence[str], Path], int]
 FreeBytes = Callable[[], int]
@@ -328,6 +341,35 @@ def run(
             sleep(min(poll_seconds, boxes_stall_seconds))
         return "fallback"
 
+    # Ordered compute backends (Mac, My-Win, Google Colab): ready remote hosts run STTN chunks
+    # alongside this Mac, and higher-ranked backends are tried first. A remote host that fails a
+    # chunk is dropped for the rest of this run; one that was only unreachable when the run began
+    # is probed again between chunks, so a host that comes back still gets work.
+    order = remote_orchestra.load_order() if "sttn" in recording.data else (remote_orchestra.LOCAL,)
+    remotes = [backend for backend in order if backend != remote_orchestra.LOCAL]
+    offload = [backend for backend in remotes if remote.ready(backend)]
+    failed_hosts: set[str] = set()
+    last_probe: dict[str, float] = {backend: time.monotonic() for backend in remotes}
+    offload_lock = threading.Lock()
+    # Chunks rotate the backend they try first, so every ready machine works at once instead of
+    # the highest-ranked host absorbing the whole pool while the others idle.
+    rotation = itertools.count()
+
+    def refresh_offload() -> None:
+        """Probe the remotes that are not in use, so a host back from a reboot joins the run."""
+        for backend in remotes:
+            with offload_lock:
+                if backend in offload or backend in failed_hosts:
+                    continue
+                if time.monotonic() - last_probe.get(backend, 0.0) < REMOTE_REPROBE_SECONDS:
+                    continue
+                last_probe[backend] = time.monotonic()
+            if remote.ready(backend):
+                with offload_lock:
+                    if backend not in offload:
+                        offload.append(backend)
+                        remote.log(f"{backend} answers again; its chunks join this run")
+
     (recording.work / "logs").mkdir(mode=0o700, parents=True, exist_ok=True)
     stop = threading.Event()
     retrying = threading.Event()  # the once-more pass of the chunks that failed
@@ -348,6 +390,7 @@ def run(
     started = time.time()
 
     def one(index: int) -> None:
+        refresh_offload()
         name = f"chunk-{index:05d}"
         config = recording.work / "configs" / f"{name}.json"
         if finished(recording, name):
@@ -369,7 +412,14 @@ def run(
             )
             decisions.flush()
         held: int | None = None
+        device: str | None = None  # the remote host whose lease the chunk holds
         waiter = gpu_lease.Waiter(leases, replay_id, step=f"cleanup {name}", job=CHUNK_JOB)
+        aways = {
+            host: gpu_lease.Waiter(
+                remote.leases(host), replay_id, start=waiter.start, step=f"cleanup {name}"
+            )
+            for host in offload
+        }
         memory_queue = gpu_lease.Waiter(
             leases, replay_id, start=waiter.start, step=f"cleanup {name}", queue=MEMORY_QUEUE
         )
@@ -399,7 +449,21 @@ def run(
                         and reservation.try_reserve(budgets, pressure)
                     ):
                         leased = True
-                        held = waiter.try_acquire()
+                        with offload_lock:
+                            ready_backends = tuple(order) if offload else (remote_orchestra.LOCAL,)
+                        start = next(rotation) % len(ready_backends)
+                        for backend in ready_backends[start:] + ready_backends[:start]:
+                            if backend == remote_orchestra.LOCAL:
+                                held = waiter.try_acquire()
+                                if held is not None:
+                                    device = None
+                                    break
+                            elif backend in offload and backend in aways:
+                                remote_orchestra.refresh_host_capacity(backend)
+                                held = aways[backend].try_acquire()
+                                if held is not None:
+                                    device = backend
+                                    break
                         if held is None:
                             reservation.release()  # never hold memory while waiting for a lease
                     elif load is not None:
@@ -407,6 +471,8 @@ def run(
                         # use the free leases meanwhile. A settling job keeps its place, since a
                         # lease taken by a lower rank is not returned until that job ends.
                         waiter.close()
+                        for away in aways.values():
+                            away.close()
                     decisions.write(
                         json.dumps(
                             {"t": round(time.time(), 1), "chunk": index, "active": active[0],
@@ -423,6 +489,8 @@ def run(
             finally:
                 waiter.close()
                 memory_queue.close()
+                for away in aways.values():
+                    away.close()
             active[0] += 1
             last_start[0] = clock()
         state = recording.work / "state" / name
@@ -446,7 +514,12 @@ def run(
             log.rename(log.with_name(f"{name}.interrupted-{time.time_ns()}.log"))
         began = time.time()
         job = [sys.executable, "-B", "-m", "replay.subtitle_sampled_job", str(config)]
-        command = ["/usr/bin/env", *(f"{k}={v}" for k, v in caps.items()), *job] if caps else job
+        variables = caps if device is None else {**caps, sttn_remote.HOST_ENV: device}
+        command = (
+            ["/usr/bin/env", *(f"{k}={v}" for k, v in variables.items()), *job]
+            if variables
+            else job
+        )
         text = " ".join(job)
         try:
             with memory_admission.measuring(
@@ -459,8 +532,14 @@ def run(
             with admission:
                 active[0] -= 1
                 admission.notify_all()
+        if code and device is not None:
+            with offload_lock:
+                if device in offload:
+                    offload.remove(device)
+                failed_hosts.add(device)
         results[index] = {
             "exit": code,
+            **({} if device is None else {"device": device}),
             "startedAt": round(began, 1),
             "wallSeconds": round(time.time() - began, 1),
         }

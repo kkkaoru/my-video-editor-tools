@@ -65,6 +65,7 @@ from replay import (
     step_retry,
     video_config,
     volume_events,
+    yolo_track,
 )
 from replay import caption_palette as palette
 from replay import recording_caption_steps as captions
@@ -74,6 +75,7 @@ from replay import recording_steps as steps
 from replay import recording_viewer_steps as viewer
 from replay import source_decodable as decodable
 from replay import source_lead_in as lead_in
+from replay import source_overlay_clean as overlays
 from replay import source_stack as stacked
 from replay import source_vertical as vertical
 from replay.core import ReplayError
@@ -113,13 +115,13 @@ DRAINED_EXIT = 75  # EX_TEMPFAIL: stopped by a drain, not failed (the queue does
 # Start order among ready steps: the longest branch first (yolo-track -> cleanup).
 ORDER = (
     "audio-clock", "clocks", "yolo-track", "separation", "cleanup-bootstrap", "cleanup", "asr",
-    "upload-original",
+    "analysis", "upload-original",
     "voice-repair", "cut-plan",
     "paging", "voice-audio", "onsets", "placement", "caption-parts", "compose", "finish",
     "voice-remux", "publish", "caption-plan",
     "summarize", "excitement", "upload", "summary", "clips-answers", "clips", "retire-renders",
     "youtube-encode",
-    "web-hls-encode", "youtube-master", "web-hls",
+    "web-hls-encode", "youtube-master", "web-hls", "speech-edit",
 )  # fmt: skip
 DEPENDENCIES = {**steps.DEPENDENCIES, **captions.DEPENDENCIES}
 # Start order only, not receipt inputs: summary reuses what summarize gated and generated, so it
@@ -145,10 +147,11 @@ TIMEOUTS = dict.fromkeys(
     (
         "audio-clock", "clocks", "separation", "cleanup-bootstrap", "cleanup", "asr", "yolo-track",
         "retire-intermediates", "upload-original", "cut-plan", "voice-repair", "paging",
+        "analysis",
         "placement", "onsets", "caption-parts", "compose", "finish",
         "voice-audio", "voice-remux", "publish", "caption-plan",
         "excitement", "upload", "summarize", "summary", "clips-answers", "clips", "retire-renders",
-        "youtube-encode", "web-hls-encode", "youtube-master", "web-hls",
+        "youtube-encode", "web-hls-encode", "youtube-master", "web-hls", "speech-edit",
     ),
     OUTER_CAP,
 )  # fmt: skip
@@ -161,6 +164,7 @@ IDLE_SECONDS = {
     "audio-clock": HOUR, "clocks": 2 * HOUR, "separation": 2 * HOUR,
     "cleanup-bootstrap": 2 * HOUR, "cleanup": HOUR, "asr": 2 * HOUR, "yolo-track": 2 * HOUR,
     "retire-intermediates": HOUR, "upload-original": 2 * HOUR, "cut-plan": HOUR,
+    "analysis": HOUR,
     "voice-repair": 2 * HOUR,
     "paging": 2 * HOUR, "placement": HOUR, "onsets": HOUR, "caption-parts": 2 * HOUR,
     "compose": 2 * HOUR, "finish": 2 * HOUR, "voice-audio": 2 * HOUR, "voice-remux": 2 * HOUR,
@@ -169,6 +173,7 @@ IDLE_SECONDS = {
     "clips-answers": 2 * HOUR, "clips": 2 * HOUR, "retire-renders": HOUR,
     "youtube-encode": 2 * HOUR,
     "web-hls-encode": 2 * HOUR, "youtube-master": 2 * HOUR, "web-hls": 2 * HOUR,
+    "speech-edit": 2 * HOUR,
 }  # fmt: skip
 # youtube-encode only waits on Compressor, which renders one job at a time machine-wide: it
 # takes the one Compressor lease instead of a GPU lease.
@@ -179,9 +184,11 @@ IDLE_SECONDS = {
 # voice-repair is computation only on the CPU (no GPU lease).
 # clips runs clef and clef-flash on Metal for most of its 30-minute budget: beside a compose or an
 # asr its prefill (at the matmul peak alone) slowed to a quarter (11/1, 2026-11-03).
+# speech-edit computes the edited movie's clip points again (clips' models).
 GPU_STEPS = frozenset(
-    {"separation", "asr", "yolo-track", "onsets", "compose", "clips-answers", "clips"}
-)
+    {"separation", "asr", "yolo-track", "onsets", "compose", "clips-answers", "clips",
+     "speech-edit"}
+)  # fmt: skip
 SERIAL_STEPS = {
     "compose": "compose-leases",
     "finish": "compose-leases",
@@ -376,7 +383,9 @@ def zero_origin_source(defaults: dict[str, object], edit_root: Path) -> Path:
     own size: composition scales it up last (``fit``). A recording whose edit root holds the
     editing intent ``reframe.json`` is cropped around its character, and one whose orientation is
     a stack is recomposed from its panels (both ``source-vertical``), between the decodable and
-    lead-in copies.
+    lead-in copies. One whose ``video-config.json`` names ``cleanup.overlays`` has those fixed
+    overlays filled in the decodable copy first (``source-overlay-clean``), so every later copy and
+    step reads the picture without them.
     """
     config = load_config(edit_root)
     if config.storage_root is None:
@@ -385,8 +394,19 @@ def zero_origin_source(defaults: dict[str, object], edit_root: Path) -> Path:
     readable = decodable.prepared(
         config.source, config.storage_root.parent / decodable.DIRECTORY / edit_root.name, **tools
     )
+    boxes = overlays.intent(edit_root)
+    if boxes:
+        references = record(defaults["references"])
+        cleanup = record(json.loads(Path(str(references["cleanupDefaults"])).read_text("utf-8")))
+        cleaned = config.storage_root.parent / overlays.DIRECTORY / edit_root.name
+        readable = overlays.prepared(
+            readable, cleaned / readable.name, boxes, sttn=record(cleanup["sttn"]), **tools,
+            lease=edit_root.name,
+        )  # fmt: skip
     aspect = vertical.intent(edit_root)
     panels = stacked.intent(edit_root)
+    if aspect is None and panels is None:
+        aspect = portrait_crop(edit_root, readable, tools["ffprobe"])
     directory = config.storage_root.parent / vertical.DIRECTORY / edit_root.name
     if panels is not None:
         framed = stacked.prepared(readable, directory, panels, **tools)
@@ -408,6 +428,27 @@ def zero_origin_source(defaults: dict[str, object], edit_root: Path) -> Path:
     if framed == config.source and derived != config.source:
         bind_source(edit_root, derived)
     return derived
+
+
+def portrait_crop(edit_root: Path, source: Path, ffprobe: str) -> tuple[int, int] | None:
+    """(9, 16) when a source wider than the delivery canvas would be fitted onto a portrait one.
+
+    A wide source is never letterboxed on the portrait canvas (user, 2026-11-11): without an
+    orientation it follows the character; an explicit ``"source"`` is refused.
+    """
+    layout = caption_layout.captions_settings({}, edit_root).get("layout")
+    width, height = (
+        captions.PORTRAIT_FRAME if layout is None else caption_layout.frame(record(layout))
+    )
+    source_width, source_height, _rate = yolo_track.probe_video(source, ffprobe)
+    if width >= height or source_width * height <= source_height * width:
+        return None
+    if video_config.setting(edit_root, "orientation")[0]:
+        raise ReplayError(
+            f"{edit_root.name}: orientation 'source' would letterbox a wide source on the "
+            "portrait canvas; follow the character or stack panels"
+        )
+    return 9, 16
 
 
 def bind(replay_id: str, python: str, checkout: Path) -> Path:
@@ -486,14 +527,51 @@ def prepare(replay_id: str, defaults_path: Path, *, checkout: Path) -> Layout:
     edit_root = bind(replay_id, str(defaults["python"]), checkout)
     bind_delivery_storage(edit_root, Path(str(defaults["deliveryRoot"])))
     layout = layout_of(replay_id, defaults, checkout)
+    config = pipeline_config(defaults, layout, replay_id, edit_root)
+    supersede_changed_source(layout, config)
     layout.steps.mkdir(mode=0o700, parents=True, exist_ok=True)
-    write_pipeline(layout.pipeline, pipeline_config(defaults, layout, replay_id, edit_root))
+    write_pipeline(layout.pipeline, config)
     settings = caption_layout.captions_settings(
         palette.captions_settings(record(defaults["captions"]), palette.intent(edit_root)),
         edit_root,
     )
     write_captions(layout.directory / "captions.json", settings)
     return layout
+
+
+def supersede_changed_source(layout: Layout, config: dict[str, object]) -> Path | None:
+    """Set an earlier setup aside when the recording's source changed (a new orientation, say).
+
+    Every receipt binds the old source, so none is reusable: its pipeline.json, captions.json,
+    receipts and work move into ``superseded-<ns>`` beside them, its renders to
+    ``<media>.superseded-<ns>``. The launch logs and statuses stay where the queue reads them.
+    """
+    if not layout.pipeline.exists():
+        return None
+    if record(json.loads(layout.pipeline.read_text("utf-8"))).get("source") == config["source"]:
+        return None
+    with execution_lock(layout.directory, "pipeline") as acquired:
+        if not acquired:
+            raise ReplayError("The source changed while a run owns this recording's pipeline")
+        return set_aside(layout, config)
+
+
+def set_aside(layout: Layout, config: dict[str, object]) -> Path:
+    stamp = time.time_ns()
+    aside = layout.directory / f"superseded-{stamp}"
+    aside.mkdir(mode=0o700)
+    for path in (layout.pipeline, layout.steps, Path(str(config["work"]))):
+        if path.exists():
+            path.rename(aside / path.name)
+    settings = layout.directory / "captions.json"
+    if settings.exists():
+        media = Path(str(record(json.loads(settings.read_text("utf-8")))["mediaRoot"]))
+        renders = media / layout.directory.name
+        if renders.exists():
+            renders.rename(renders.with_name(f"{renders.name}.superseded-{stamp}"))
+        settings.rename(aside / settings.name)
+    print(f"source changed: the earlier setup is set aside in {aside}", flush=True)
+    return aside
 
 
 def write_pipeline(path: Path, config: dict[str, object]) -> None:

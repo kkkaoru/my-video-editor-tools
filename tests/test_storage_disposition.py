@@ -26,6 +26,8 @@ def complete(owner: str) -> bool:
         ("/w/models/replay-1234567890123456/a.pt", 1 << 30,
          ("keep", "protected, model or tool data")),
         ("/w/bgm-library/abcdefghijk/a.m4a", 1 << 30, ("keep", "protected, model or tool data")),
+        ("/w/jingle-library/0123456789ab/a.mp4", 1 << 30,
+         ("keep", "protected, model or tool data")),
         ("/w/replay-1234567890123456/delivery/a.mp4", 1 << 30, ("keep", "dated delivery")),
         ("/w/replay-1234567890123456/source-proxy-native-clock.mp4", 1 << 30,
          ("keep", "reused caption proxy")),

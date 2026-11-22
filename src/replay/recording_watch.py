@@ -20,6 +20,7 @@ import argparse
 import json
 import time
 from collections.abc import Callable, Iterator, Sequence
+from datetime import datetime
 from pathlib import Path
 
 from replay import disk_budget, recording_progress
@@ -40,7 +41,9 @@ RESUME = (
 
 
 def last_tick(log: Path) -> list[dict[str, object]]:
-    """The recordings of the runner's latest tick (none before its first)."""
+    """The recordings of the runner's latest tick (none before its first, or without a log)."""
+    if not log.is_file():
+        return []
     for line in reversed(log.read_text(encoding="utf-8", errors="replace").splitlines()):
         try:
             found = json.loads(line)
@@ -96,6 +99,51 @@ def running_lines(name: str, *, defaults: dict[str, object], checkout: Path) -> 
         yield f"  {found.step}: {percent} ({found.basis})"
 
 
+def elapsed_line(layout: pipelines.Layout) -> int:
+    """Seconds since the recording's first finished step: its own clock, not a guess."""
+    stamps = [path.stat().st_mtime for path in layout.steps.glob("*.json")]
+    if not stamps:
+        return 0
+    return max(0, int(time.time() - min(stamps)))
+
+
+def finish_line(
+    name: str, left: Sequence[str], *, defaults: dict[str, object], checkout: Path,
+    layout: pipelines.Layout,
+) -> str | None:  # fmt: skip
+    """The recording's estimated finish from the remaining steps' own finished-run medians.
+
+    A step that has never finished anywhere has no median; the estimate then names how many
+    steps it could not weigh instead of pretending to know. ``elapsed`` is measured from the
+    recording's first finished step, so the app can count down and show time spent."""
+    if not left:
+        return None
+    recordings = Path(str(defaults["root"]))
+    running = {
+        found.step: found.percent
+        for found in recording_progress.running_steps(
+            name, edit_work=checkout / "edits/work", recordings=recordings
+        )
+    }
+    seconds, unknown = 0.0, 0
+    for step in left:
+        typical = recording_progress.typical_seconds(recordings, step)
+        if typical is None:
+            unknown += 1
+            continue
+        percent = running.get(step, 0)
+        share = 1.0 if percent < 0 else max(0.0, 1.0 - percent / 100)
+        seconds += typical * share
+    elapsed = elapsed_line(layout)
+    spent = f"elapsed {elapsed // 3600}h{(elapsed % 3600) // 60:02d}m"
+    if seconds <= 0 and unknown:
+        return f"  finish: unknown ({unknown} steps have no measured run yet, {spent})"
+    stamp = datetime.fromtimestamp(time.time() + seconds).strftime("%m-%d %H:%M")
+    hours, minutes = divmod(int(seconds) // 60, 60)
+    caveat = "" if unknown == 0 else f", {unknown} steps unmeasured"
+    return f"  finish: {stamp} (left {hours}h{minutes:02d}m, {spent}{caveat})"
+
+
 def status_lines(log: Path, *, defaults: dict[str, object], checkout: Path) -> Iterator[str]:
     """One line per queued recording: its state, finished steps and the steps left."""
     for row in last_tick(log):
@@ -110,6 +158,9 @@ def status_lines(log: Path, *, defaults: dict[str, object], checkout: Path) -> I
             f"{name}: {row['state']}, {len(done)}/{total} steps, "
             f"last {done[-1] if done else '-'}, next {', '.join(left[:3]) or '-'}"
         )
+        estimate = finish_line(name, left, defaults=defaults, checkout=checkout, layout=layout)
+        if estimate is not None:
+            yield estimate
         yield from running_lines(name, defaults=defaults, checkout=checkout)
 
 

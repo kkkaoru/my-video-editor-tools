@@ -3,9 +3,11 @@ import subprocess
 import wave
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from replay import asr_dtw_timing as timing
+from replay import asr_hallucination as hallucination
 from replay.core import ReplayError
 from replay.stages import file_digest
 
@@ -147,15 +149,83 @@ def test_retimed_labels_keep_their_text_and_take_the_matched_times() -> None:
         {"text": "あい", "start": 0.0, "end": 1.0, "provenance": "p:0"},
         {"text": "う", "start": 1.0, "end": 2.0, "provenance": "p:1"},
     ]
-    tokens = [timing.TimedToken("あい", 3.0, 3.5, True), timing.TimedToken("う", 4.0, 4.2, True)]
+    tokens = [timing.TimedToken("あい", 0.4, 0.9, True), timing.TimedToken("う", 1.3, 1.5, True)]
     assert timing.retimed(labels, tokens, 60.0) == (
         [
-            {"text": "あい", "start": 3.0, "end": 3.5, "provenance": "p:0"},
-            {"text": "う", "start": 4.0, "end": 4.25, "provenance": "p:1"},
+            {"text": "あい", "start": 0.4, "end": 0.9, "provenance": "p:0"},
+            {"text": "う", "start": 1.3, "end": 1.55, "provenance": "p:1"},
         ],
         3,
         3,
     )
+
+
+def test_a_match_far_from_its_own_time_is_no_anchor() -> None:
+    labels = [
+        {"text": "あ", "start": 0.0, "end": 0.5, "provenance": "p:0"},
+        {"text": "い", "start": 1.0, "end": 1.5, "provenance": "p:1"},
+        {"text": "う", "start": 2.0, "end": 2.5, "provenance": "p:2"},
+    ]
+    tokens = [
+        timing.TimedToken("あ", 0.2, 0.4, True),
+        timing.TimedToken("い", 300.0, 300.2, True),
+        timing.TimedToken("う", 2.2, 2.4, True),
+    ]
+    assert timing.retimed(labels, tokens, 600.0) == (
+        [
+            {"text": "あ", "start": 0.2, "end": 0.45, "provenance": "p:0"},
+            {"text": "い", "start": 1.2, "end": 1.45, "provenance": "p:1"},
+            {"text": "う", "start": 2.2, "end": 2.45, "provenance": "p:2"},
+        ],
+        2,
+        3,
+    )
+
+
+def test_labels_whose_matches_are_all_far_keep_their_own_times() -> None:
+    labels = [
+        {"text": "あい", "start": 0.0, "end": 1.0, "provenance": "p:0"},
+        {"text": "う", "start": 1.0, "end": 2.0, "provenance": "p:1"},
+    ]
+    tokens = [timing.TimedToken("あい", 3.0, 3.5, True), timing.TimedToken("う", 4.0, 4.2, True)]
+    assert timing.retimed(labels, tokens, 60.0) == (
+        [
+            {"text": "あい", "start": 0.0, "end": 0.5, "provenance": "p:0"},
+            {"text": "う", "start": 1.0, "end": 1.25, "provenance": "p:1"},
+        ],
+        0,
+        3,
+    )
+
+
+def envelope(voiced: tuple[float, float]) -> hallucination.Envelope:
+    """Ten seconds of 20 ms frames, speech over ``voiced`` only."""
+    frames = np.arange(500) * hallucination.HOP_SECONDS
+    db = np.where((frames >= voiced[0]) & (frames < voiced[1]), -20.0, -90.0)
+    return hallucination.Envelope(db, -45.0, 10.0)
+
+
+def test_a_far_move_stays_only_where_the_speech_bears_it_out() -> None:
+    labels = [
+        {"text": "あ", "start": 1.0, "end": 1.5},
+        {"text": "い", "start": 2.0, "end": 2.5},
+        {"text": "う", "start": 3.0, "end": 3.5},
+    ]
+    warped = [1.4, 6.0, 7.0]
+    assert timing.trusted(labels, warped, envelope((6.0, 6.5))) == [1.4, 6.0, 3.0]
+    assert timing.trusted(labels, warped, envelope((0.0, 0.1))) == [1.4, 2.0, 3.0]
+
+
+def test_retimed_labels_keep_their_own_time_when_the_move_has_no_speech() -> None:
+    labels = [
+        {"text": "あい", "start": 0.0, "end": 1.0, "provenance": "p:0"},
+        {"text": "う", "start": 1.0, "end": 2.0, "provenance": "p:1"},
+    ]
+    tokens = [timing.TimedToken("あい", 3.0, 3.5, True), timing.TimedToken("う", 4.0, 4.2, True)]
+    assert timing.retimed(labels, tokens, 60.0, envelope((0.0, 2.0)))[0] == [
+        {"text": "あい", "start": 0.0, "end": 0.5, "provenance": "p:0"},
+        {"text": "う", "start": 1.0, "end": 1.25, "provenance": "p:1"},
+    ]
 
 
 def test_labels_stay_inside_the_audio() -> None:
@@ -243,4 +313,4 @@ def test_labels_that_are_no_list_are_refused(tmp_path: Path) -> None:
     labels = tmp_path / "labels.json"
     labels.write_text('{"labels": 1}', encoding="utf-8")
     with pytest.raises(ReplayError):
-        timing.write(labels, whisper(), 60.0, "0", tmp_path / "out.json")
+        timing.write(labels, whisper(), envelope((0.0, 1.0)), "0", tmp_path / "out.json")

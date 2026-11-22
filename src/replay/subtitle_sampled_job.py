@@ -23,7 +23,7 @@ from typing import Protocol
 
 import numpy as np
 
-from replay import cleanup_learning, subtitle_sttn, yolo_boxes, yolo_learning
+from replay import cleanup_learning, sttn_remote, subtitle_sttn, yolo_boxes, yolo_learning
 from replay import subtitle_band_audit as band_audit
 from replay import subtitle_colour_audit as colour_audit
 from replay import subtitle_colour_scene as scene
@@ -50,6 +50,7 @@ from replay.subtitle_profile import (
 )
 from replay.subtitle_region_fill import Region
 from replay.subtitle_repair_audit import MIN_CONFIDENCE, Residual
+from replay.subtitle_sampled_admission import _within_zone
 from replay.subtitle_stream import SubtitleSpan
 from replay.subtitle_sttn import refill_stream
 from replay.subtitle_video import VideoRepairJob
@@ -82,6 +83,13 @@ def _rectangle_box(box: TextRectangle) -> tuple[float, float, float, float]:
     return box.x, box.y, box.width, box.height
 
 
+def _in_band(box: tuple[float, float, float, float], band: tuple[int, int]) -> bool:
+    """Whether ``box`` (x, y, width, height) overlaps the caption band ``(top, height)``."""
+    _, y, _, height = box
+    top = band[0]
+    return y < top + band[1] and y + height > top
+
+
 def _corner_box(corners: yolo.Corners) -> colour.Box:
     """A YOLO box's float corners as the whole pixels it touches."""
     return (floor(corners[0]), floor(corners[1]), ceil(corners[2]), ceil(corners[3]))
@@ -97,6 +105,22 @@ def _entry_boxes(entry: object) -> list[colour.Box]:
     if not isinstance(raw, list):
         raise ValueError("Admission line boxes must be a list")
     return [(int(b[0]), int(b[1]), int(b[2]), int(b[3])) for b in raw]
+
+
+def presence_boxes(
+    boxes: Sequence[Sequence[colour.Box]], planned: Sequence[Sequence[yolo.Corners]]
+) -> list[list[colour.Box]]:
+    """Per frame, the admission line boxes and the YOLO caption boxes: where a caption may be.
+
+    The colour gate's last recount (``subtitle_colour_scene``) counts inside these, so a residual
+    the repair must reach can lie in a YOLO box outside every admission line box.
+    """
+    return [
+        [*row, *(_corner_box(corners) for corners in planned[index])]
+        if index < len(planned)
+        else list(row)
+        for index, row in enumerate(boxes)
+    ]
 
 
 def key_frames(
@@ -264,7 +288,17 @@ def with_residual(
             _promote(entries, masks, index, added, clock, sampled=index in read)
             overlays = sorted([*overlays, index])
         entry = record(entries[index])
-        entry["lineBoxes"] = [*_entry_boxes(entry), *(list(box) for box in added)]
+        # Each heal pass appends its own findings; without deduplication the same box is stored
+        # once per pass and a frame ends up with a hundred near-identical boxes to count in.
+        existing = _entry_boxes(entry)
+        seen = set(existing)
+        fresh: list[list[int]] = []
+        for box in added:
+            if box in seen:
+                continue
+            seen.add(box)
+            fresh.append(list(box))
+        entry["lineBoxes"] = [*existing, *fresh]
         regions = [record(entry["region"]), record(record(masks[overlays.index(index)])["region"])]
         for region in regions:
             _widen(region, added)
@@ -423,7 +457,7 @@ def real_collaborators(
     caption_detector: yolo.Detector | None = None,
     caption_masks: bool = False,
     yolo_admission: bool = False,
-    sttn: subtitle_sttn.Inpainter | None = None,
+    sttn: subtitle_sttn.Tiler | None = None,
     stored_boxes: Sequence[Sequence[yolo.Corners]] | None = None,
 ) -> tuple[runner.Collaborators, dict[str, str]]:
     """Build the planning, rendering and auditing collaborators from one chunk description."""
@@ -435,6 +469,14 @@ def real_collaborators(
     media_root = Path(str(config.get("mediaOutput", config["output"])))
     profile = _profile(Path(str(config["profileDirectory"])))
     envelope = profile.measured_envelope
+    # The measured caption band: a caption remnant lies inside it (grown as the admission grows
+    # it), so nothing outside it may become a repair box or a colour-gate box.
+    caption_zone = (
+        envelope[0],
+        envelope[1],
+        envelope[0] + envelope[2],
+        envelope[1] + envelope[3],
+    )
     band = chunk.ocr_band(envelope, canvas)
     radius = int(str(config.get("radius", 6)))
     workers = int(str(config.get("workers", 2)))
@@ -473,6 +515,14 @@ def real_collaborators(
             planned = next(iter(rendered.values()), {}).get("frames")
             if isinstance(planned, list):
                 box = line_extent(box, planned, line.frame, audit_stride)
+            # A caption remnant lies in the measured band, grown by half its height as the
+            # admission grows it. A residual outside is interface or decoration (chunk-00165: an
+            # icon at y=685 against a band at 1001-1130); boxing and widening the region for it
+            # makes the gate count that object's own colour on every frame, so the chunk can
+            # never pass however often it is repaired.
+            box = _within_zone(box, caption_zone)
+            if box[2] <= box[0] or box[3] <= box[1]:
+                continue
             boxes.append((line.frame, box))
         grid = list(range(0, len(clock.pts), audit_stride))
         flags = caption_present(sorted({box for _, box in boxes}), grid) if boxes else {}
@@ -723,6 +773,24 @@ def real_collaborators(
                 )  # fmt: skip
             return styles[0].get("outlined") is True
 
+    def residual_gate() -> int | None:
+        """The unchanged caption-colour floor of one audited frame, or None where it cannot judge.
+
+        ``GATE`` is a glyph-fragment floor, which is right where the captions are pink-outlined.
+        On a recording whose probe finds no outlined caption, pink is scene colour (a comment
+        bubble's border, the stream's props), so no count of it is evidence of a caption left
+        behind: the count is still recorded, nothing is flagged (2026-11-22: 218 px of pink
+        background failed chunks on every attempt, on a stream whose captions are white boxes
+        with dark text).
+
+        A probe that measured no caption at all cannot calibrate, so it keeps the glyph floor.
+        """
+        if "residualGate" in config:
+            # Tests exercise the gate itself with counts far under a caption line's pink.
+            return int(str(config["residualGate"]))
+        unoutlined = not outlined_style() and bool(styles[0].get("lines"))
+        return None if unoutlined else GATE
+
     def styled_caption(lines: Sequence[Residual]) -> list[bool]:
         """Which below-floor (or unplanned) lines are an unread caption: Japanese ones styled
         like the captions (``japanese_styled``) or English ones left in caption pink
@@ -796,9 +864,10 @@ def real_collaborators(
         ]
         if not filled:
             return [False] * len(lines)
+        floor = residual_gate()
         if video is None:
             pink = dict(zip(chosen, counts, strict=True))
-            return [item in filled and pink[item] >= GATE for item in lines]
+            return [item in filled and floor is not None and pink[item] >= floor for item in lines]
         boxes: list[list[colour.Box]] = [[] for _ in clock.pts]
         for item in filled:
             if item.box is not None:
@@ -820,7 +889,9 @@ def real_collaborators(
                 strict=True,
             )
         )  # fmt: skip
-        return [item in filled and left[item.frame] >= GATE for item in lines]
+        return [
+            item in filled and floor is not None and left[item.frame] >= floor for item in lines
+        ]
 
     def notes() -> dict[str, object]:
         style = {"captionStyle": dict(styles[0])} if styles else {}
@@ -956,10 +1027,11 @@ def real_collaborators(
         if not isinstance(entries, list):
             raise ValueError("Admission lacks per-frame entries")
         excluded: list[list[colour.Box]] = [[] for _ in entries]
+        gate = residual_gate()
         again = [
             frame
             for frame, value in zip(indices, counts, strict=True)
-            if value >= GATE and frame in observed
+            if gate is not None and value >= gate and frame in observed
             and _interface_boxes(observed, frame, excluded, moving_interface)
         ]  # fmt: skip
         if not again:
@@ -995,17 +1067,14 @@ def real_collaborators(
         """Counts again the frames still at or over the gate without the residual components the
         source shows as scene (``subtitle_colour_scene``): caption boxes are the plan's line boxes
         and the YOLO caption boxes, caption lines the audit's reads that are not interface text."""
-        if all(value < GATE for value in counts):
+        gate = residual_gate()
+        if gate is None or all(value < gate for value in counts):
             return counts
         entries = admitted["frames"]
         if not isinstance(entries, list):
             raise ValueError("Admission lacks per-frame entries")
         boxes = [_entry_boxes(entry) for entry in entries]
-        presence = [
-            [*row, *(_corner_box(corners) for corners in planned_boxes[index])]
-            if index < len(planned_boxes) else row
-            for index, row in enumerate(boxes)
-        ]  # fmt: skip
+        presence = presence_boxes(boxes, planned_boxes)
         lines = {
             frame: [_rectangle_corners(line.rectangle) for line in item.detections]
             for frame, item in observed.items()
@@ -1076,13 +1145,15 @@ def real_collaborators(
         entries = admitted["frames"]
         if not isinstance(entries, list):
             raise ValueError("Admission lacks per-frame entries")
+        # The gate's last recount counts inside the line boxes and the YOLO boxes; a residual in
+        # the latter alone would be flagged with nothing to repair (chunk 147: 42 frames).
         found = colour_audit.residual_boxes(
             ffmpeg=str(config.get("ffmpeg", "ffmpeg")),
             source=source,
             source_start=float(clock.pts[0] * clock.time_base),
             cleaned=video,
             indices=sorted(set(frames)),
-            boxes=[_entry_boxes(entry) for entry in entries],
+            boxes=presence_boxes([_entry_boxes(entry) for entry in entries], planned_boxes),
             size=canvas,
         )
         return [
@@ -1107,8 +1178,18 @@ def real_collaborators(
         )
         # A Japanese line must also be caption-styled (pink outline around white glyphs); an
         # English translation line is pink fill and keeps the plain pink test.
+        #
+        # On a recording whose probe says its captions are not pink-outlined, pink is the stream's
+        # background and its interface rather than the caption colour, so a Japanese line is no
+        # caption on colour alone (2026-11-22: a pink comment bubble and the game's `HP` label
+        # failed their chunks on every attempt, and no repair could remove interface). A read
+        # shorter than a caption line is a label, not a translation.
         styled = outlined_style()
-        japanese = [styled and japanese_letters(item.text) for item in residuals]
+        japanese = [japanese_letters(item.text) for item in residuals]
+        caption_length = [
+            len("".join(item.text.split())) >= colour_audit.LOW_CONFIDENCE_MIN_LETTERS
+            for item in residuals
+        ]
         shares = (
             colour_audit.source_outlined_shares(
                 ffmpeg=ffmpeg,
@@ -1118,13 +1199,16 @@ def real_collaborators(
                 size=canvas,
                 masks=source_masks,
             )
-            if any(japanese)
+            if styled and any(japanese)
             else [1.0] * len(residuals)
         )
         return [
             count >= colour_audit.MINIMUM_CAPTION_PINK
-            and (not kana or share >= colour_audit.MINIMUM_OUTLINED_SHARE)
-            for count, kana, share in zip(counts, japanese, shares, strict=True)
+            and (not kana or (styled and share >= colour_audit.MINIMUM_OUTLINED_SHARE))
+            and (kana or long_enough)
+            for count, kana, share, long_enough in zip(
+                counts, japanese, shares, caption_length, strict=True
+            )
         ]
 
     pins = {"native": fingerprint(native), "source": str(config.get("sourceSHA256", ""))}
@@ -1147,6 +1231,18 @@ def real_collaborators(
         """Moving interface text, or (gated) a still label misread below the floor: one of its
         nearby vocabulary reads holds no caption colour in the source. Residual lines only; the
         colour recount keeps such a box."""
+        # A caption remnant lies inside the caption band (the invariant the repair boxes and the
+        # colour-gate boxes keep), so a read outside it is scene text. 2026-11-22: the character's
+        # striped sleeve was read as `Hinoki` below the band and failed its chunk on every
+        # attempt, with nothing for a repair to remove.
+        if not _in_band(_rectangle_box(observed[frame].detections[index].rectangle), band):
+            return True
+        if residual_gate() is None:
+            # The caption colour cannot judge this recording (its captions are not pink-outlined),
+            # so a line the plan left unmasked is not evidence of a caption behind: a viewer
+            # comment's name sits in the band and reads back unchanged (2026-11-22: `Hinoki`
+            # failed chunk-00122 on every attempt, with nothing for a repair to remove).
+            return True
         if moving_interface(observed, frame, index):
             return True
         if not gated:
@@ -1166,6 +1262,7 @@ def real_collaborators(
         residual,
         flagged_regions,
         residual_interface,
+        colour_gate=residual_gate(),
         styled_caption=styled_caption if gated else None,
         notes=notes,
         source_read=(
@@ -1221,19 +1318,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         masks = (":masks" if settings.masks else "") + (":admission" if settings.admission else "")
         region_pins = {"regionDetector": f"yolo:{settings.sha256}:{settings.imgsz}{masks}"}
     sttn_pins: dict[str, str] = {}
-    painter: subtitle_sttn.Inpainter | None = None
+    painter: subtitle_sttn.Tiler | None = None
     if "sttn" in config:
         settings_sttn = record(config["sttn"])
-        painter = subtitle_sttn.Inpainter(
-            Path(str(settings_sttn["directory"])),
-            checkpoint_sha=str(settings_sttn["checkpointSHA256"]),
-            architecture_sha=str(settings_sttn["architectureSHA256"]),
-        )
+        directory = Path(str(settings_sttn["directory"]))
+        # Set by source_clean_run on a chunk that holds a remote host's lease.
+        host = os.environ.get(sttn_remote.HOST_ENV, "").strip()
+        if host:
+            painter = sttn_remote.RemoteInpainter(host, directory)
+        else:
+            painter = subtitle_sttn.Inpainter(
+                directory,
+                checkpoint_sha=str(settings_sttn["checkpointSHA256"]),
+                architecture_sha=str(settings_sttn["architectureSHA256"]),
+            )
         sttn_pins = {
             "sttn": str(settings_sttn["checkpointSHA256"]),
             "sttnAttention": subtitle_sttn.ATTENTION,
             "sttnTiles": subtitle_sttn.TILES,
-            "sttnCompute": subtitle_sttn.compute(),
+            "sttnCompute": (
+                subtitle_sttn.compute(sttn_remote.precision(directory))
+                if host
+                else subtitle_sttn.compute()
+            ),
         }
     tools, pins = real_collaborators(
         config,

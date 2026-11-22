@@ -477,14 +477,16 @@ def output_table(device: Any, dtype: Any = None) -> Any:
     return ((every.to(device).float() + 1) / 2 * 255).contiguous()
 
 
-def compute() -> str:
-    """The compute choices that change the fill, for chunk pins (old and new never mix)."""
-    rows = "all" if ROW_MARGIN is None else f"m{ROW_MARGIN}"
+def compute(remote: str | None = None) -> str:
+    """The compute choices that change the fill, for chunk pins (old and new never mix); a remote
+    fill (``sttn_remote``) names its own precision and decodes every row."""
+    dtype, row_margin = (DTYPE, ROW_MARGIN) if remote is None else (remote, None)
+    rows = "all" if row_margin is None else f"m{row_margin}"
     skip = f"skip{EDGE}" if SKIP_UNNEEDED else "noskip"
     masks = f"-any{REUSE_SLACK}" if REUSE_ANY_MASK else ""
     overlap = "" if OVERLAP == 12 else f"-o{OVERLAP}"
     choices = f"rows{rows}-reuse{REUSE_CHANGED:g}{masks}{overlap}"
-    return f"v1-{DTYPE}-n{NEIGHBORS}-{skip}-{choices}"
+    return f"v1-{dtype}-n{NEIGHBORS}-{skip}-{choices}"
 
 
 def load_architecture(directory: Path, sha: str) -> ModuleType:

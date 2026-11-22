@@ -55,7 +55,8 @@ RECORD = "reencode-verification.json"
 # master has the delivery's frames, so they hold for it unchanged.
 SIDECARS = (
     ".srt.excitement.json", ".captions.json", ".faces.json", ".nameplate.png",
-    ".caption-layout.json", ".bgm.json",
+    ".caption-layout.json", ".bgm.json", ".bgm.m4a", ".export-groups.json",
+    ".export-ranges.json",
 )  # fmt: skip
 SUMMARIES = ".srt.summaries"
 DELETIONS = Path("edits/work/recording-pipeline/deletions.md")
@@ -169,7 +170,7 @@ def stage(delivery: Path, *, ffmpeg: str) -> Path:
 
 
 def carry(delivery: Path, master: Path) -> None:
-    """The delivery's saved summaries and excitement levels, beside the master."""
+    """The delivery's saved summaries, excitement levels and export groups, beside the master."""
     for suffix in SIDECARS:
         source = delivery.with_suffix(suffix)
         if source.is_file() and not master.with_suffix(suffix).exists():

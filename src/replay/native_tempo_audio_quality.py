@@ -33,6 +33,7 @@ from replay.bgm_separation import SeparationBackend
 from replay.caption_measured_job import _json, _local, _object, _rational
 from replay.clocked_cut_audio import CutSlot, plan_slots, sample_boundary
 from replay.clocked_tempo_audio import TempoPolicy
+from replay.core import unchanged as unchanged
 from replay.foreground_evidence import _bound_bytes
 from replay.pcm_wav_extent import pcm_extent
 from replay.process_family_observation import SystemHost
@@ -607,7 +608,7 @@ def inspect_audio_only(request: Path, *, sha256: str) -> dict[str, object]:
     _bound_bytes(_local(source_name), source_digest, MAX_RECORD_BYTES)
     _bound_bytes(observation, observation_digest, 128 * 1024**2)
     _bound_bytes(request, sha256, MAX_REQUEST_BYTES)
-    if candidate.stat() != before or file_digest(candidate) != digest:
+    if not unchanged(before, candidate.stat()) or file_digest(candidate) != digest:
         raise ValueError("Standalone AAC changed during observation")
     result.update(
         request={"path": str(request), "sha256": sha256},
@@ -774,7 +775,7 @@ def inspect_pcm_clock(request: Path, *, sha256: str) -> dict[str, object]:
         raise ValueError("PCM header or zero origin differs from original producer")
     _bound_bytes(producer, producer_sha, MAX_RECORD_BYTES)
     _bound_bytes(request, sha256, MAX_REQUEST_BYTES)
-    if source.stat() != before or file_digest(source) != source_sha:
+    if not unchanged(before, source.stat()) or file_digest(source) != source_sha:
         raise ValueError("PCM source changed during clock observation")
     return {
         "version": 1,

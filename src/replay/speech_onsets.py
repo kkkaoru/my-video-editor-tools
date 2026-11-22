@@ -190,7 +190,13 @@ def measured(
     log_probabilities: npt.NDArray[np.float64],
     vocabulary: dict[str, int],
 ) -> dict[int, float]:
-    """Strongly supported character onsets of one window, keyed by character index."""
+    """Strongly supported character onsets of one window, keyed by character index.
+
+    A recognized piece covers one or more characters, so its characters are spread across the
+    piece's own audio, from its first frame up to the next piece's (never past the recognizer's
+    end for the last one): one onset per character, in speaking order, instead of the whole
+    piece appearing at once.
+    """
     text = "".join(token.text for token in tokens)
     found = pieces(text, vocabulary)
     if not found:
@@ -199,12 +205,21 @@ def measured(
         spans = forced_align(log_probabilities, [piece.identifier for piece in found])
     except ValueError:
         return {}
-    return {
-        index: begin + frame * FRAME_SECONDS
-        for piece, (frame, mean) in zip(found, spans, strict=True)
-        if mean >= WEAK_LOG_PROBABILITY
-        for index in range(piece.first, piece.last)
-    }
+    times = recognized_times(tokens)
+    result: dict[int, float] = {}
+    for position, (piece, (frame, mean)) in enumerate(zip(found, spans, strict=True)):
+        if mean < WEAK_LOG_PROBABILITY:
+            continue
+        start = begin + frame * FRAME_SECONDS
+        following = (
+            begin + spans[position + 1][0] * FRAME_SECONDS if position + 1 < len(spans) else start
+        )
+        last = min(following, times[piece.last - 1])
+        stop = max(start, last)
+        count = piece.last - piece.first
+        for step, index in enumerate(range(piece.first, piece.last)):
+            result[index] = start + (stop - start) * step / count
+    return result
 
 
 def characters(tokens: Sequence[Token], onsets: dict[int, float]) -> list[dict[str, object]]:

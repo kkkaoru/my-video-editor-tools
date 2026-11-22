@@ -11,6 +11,7 @@ import pytest
 
 from replay import cleanup_learning, failure_notify, gpu_lease, memory_admission
 from replay import delivery_source_assembly_parallel as assembly_runner
+from replay import face_columns_remote as remote
 from replay import recording_priority as priority
 from replay import source_clean_run as runner
 from replay import subtitle_cleanup_assembly as preparation
@@ -1063,3 +1064,58 @@ def test_reruns_do_not_count_in_the_attempt_rate(
 
     runner.run(recording, first=0, last=1, runner=fake, free=lambda: 100 * runner.GIB)
     assert max(seen, key=len) == [3]  # chunk 1 counted once; chunk 0 (a rerun) never
+
+
+def test_a_chunk_goes_to_the_remote_host_while_this_macs_leases_are_busy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    leases = tmp_path / "gpu-leases"
+    leases.mkdir()
+    (leases / "settings.json").write_text('{"capacity": 1}', "utf-8")
+    blocker = gpu_lease.Waiter(leases, "9", start=9).try_acquire()
+    assert blocker is not None
+    monkeypatch.setenv("REPLAY_REMOTE_SSH", "my-win")
+    monkeypatch.setattr(remote, "ready", lambda host: True)
+    recording = make(tmp_path, streams=1, maxStreams=1, sttn={"directory": "/sttn"})
+    runner.configs(recording)
+    commands: list[list[str]] = []
+
+    def job(command: Sequence[str], _log: Path) -> int:
+        commands.append([part for part in command if part.startswith("REPLAY_STTN")])
+        if len(commands) == 1:
+            threading.Timer(0.2, gpu_lease.release, [blocker]).start()
+            return 1  # the host failed: the rest of the run stays here
+        return 0
+
+    summary = runner.run(
+        recording, first=0, last=1, runner=job, free=lambda: 100 * runner.GIB,
+        measure=lambda: IDLE, poll_seconds=0.01, settle_seconds=0.0, leases=leases,
+    )  # fmt: skip
+    assert commands == [["REPLAY_STTN_REMOTE=my-win"], [], []]
+    results = summary["results"]
+    assert isinstance(results, dict)
+    assert results["0"] == {
+        "exit": 0,
+        "startedAt": results["0"]["startedAt"],
+        "wallSeconds": results["0"]["wallSeconds"],
+    }  # its retry, here
+    host = (tmp_path / "remote-my-win" / "holders.jsonl").read_text("utf-8").splitlines()
+    assert [json.loads(line)["step"] for line in host] == ["cleanup chunk-00000"] * 2
+
+
+def test_no_chunk_goes_to_a_host_that_is_not_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("REPLAY_REMOTE_SSH", "my-win")
+    monkeypatch.setattr(remote, "ready", lambda host: False)
+    recording = make(tmp_path, sttn={"directory": "/sttn"})
+    runner.configs(recording)
+    commands: list[Sequence[str]] = []
+
+    def job(command: Sequence[str], _log: Path) -> int:
+        commands.append(command)
+        return 0
+
+    runner.run(recording, first=0, last=0, runner=job, free=lambda: 100 * runner.GIB)
+    assert [part for part in commands[0] if "REPLAY_STTN" in part] == []
+    assert not (tmp_path / "remote-my-win").exists()

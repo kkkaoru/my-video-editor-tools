@@ -13,6 +13,7 @@ import pytest
 import torch
 from numpy.typing import NDArray
 
+from replay import sttn_remote, subtitle_sttn, yolo_boxes
 from replay import subtitle_band_audit as band_audit
 from replay import subtitle_colour_audit as colour_audit
 from replay import subtitle_colour_scene as colour_scene
@@ -20,7 +21,6 @@ from replay import subtitle_detector_mps as mps
 from replay import subtitle_sampled_job as job
 from replay import subtitle_sampled_run as runner
 from replay import subtitle_yolo_regions as yolo_regions
-from replay import yolo_boxes
 from replay.caption_io import FrameObservation
 from replay.caption_masks import TextDetection, TextRectangle
 from replay.local_asr import fingerprint
@@ -121,6 +121,10 @@ def _configuration(tmp_path: Path, *, residual: float) -> dict[str, object]:
         "checkoutRoot": str(tmp_path),
         "output": str(tmp_path / "chunk"),
         "profileDirectory": str(profile),
+        # These tests' counts are far under a caption line's pink, so they keep the glyph floor;
+        # the calibration the recording needs is tested in
+        # test_a_recording_without_outlined_captions_needs_a_caption_line_of_pink.
+        "residualGate": 40,
     }
 
 
@@ -348,6 +352,23 @@ def test_colour_regions_collaborator_reads_only_the_flagged_frames(tmp_path: Pat
         tools.colour_regions({"frames": 3}, Path(str(config["source"])), [2])
 
 
+def test_a_still_line_the_plan_left_is_scene_text_when_colour_cannot_judge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A viewer comment's name sits in the band and reads back unchanged; with no pink-outlined
+    # caption to judge by, that is scene text, not a caption left behind (2026-11-22: `Hinoki`
+    # failed chunk-00122 on every attempt, with nothing for a repair to remove).
+    config = _configuration(tmp_path, residual=0.3)
+    del config["residualGate"]
+    tools, _ = job.real_collaborators(config, network=_bar, render=_fake_render)
+    # ``residual_interface`` is the collaborator the runner calls as its interface rule.
+    assert tools.moving_interface is not None
+    monkeypatch.setattr(job, "_in_band", lambda *_args: True)
+    name = TextDetection("Hinoki", 1.0, TextRectangle(282, 1201, 116, 36))
+    observed = {0: FrameObservation(0, 0, WIDTH, HEIGHT, (name,))}
+    assert tools.moving_interface(observed, 0, 0) is True
+
+
 def test_the_moving_interface_rule_uses_the_profile_vocabulary(tmp_path: Path) -> None:
     tools, _ = job.real_collaborators(
         _configuration(tmp_path, residual=0.3), network=_bar, render=_fake_render
@@ -402,6 +423,18 @@ def test_entry_boxes_reject_non_list_boxes() -> None:
     assert job._entry_boxes({}) == []
     with pytest.raises(ValueError, match="must be a list"):
         job._entry_boxes({"lineBoxes": 4})
+
+
+def test_presence_boxes_add_the_yolo_boxes_the_gate_counts_inside() -> None:
+    # The gate's last recount counts inside line boxes and YOLO boxes, so the repair must reach
+    # a residual in a YOLO box outside every line box (chunk 147: 42 flagged frames, no regions).
+    lines = [[(10, 10, 20, 20)], [(30, 30, 40, 40)]]
+    planned = [[(50.4, 60.4, 70.6, 80.6)], []]
+    assert job.presence_boxes(lines, planned) == [
+        [(10, 10, 20, 20), (50, 60, 71, 81)],
+        [(30, 30, 40, 40)],
+    ]
+    assert job.presence_boxes(lines, []) == lines
 
 
 def test_caption_coloured_collaborator_classifies_residuals_by_source_pink(tmp_path: Path) -> None:
@@ -741,6 +774,18 @@ def test_frames_under_the_gate_skip_the_scene_recount(
     assert tools.colour(plan, video, [0, 5, 10]) == [3, 3, 3]
 
 
+def test_a_recording_without_outlined_captions_lets_pink_not_judge(
+    tmp_path: Path,
+) -> None:
+    # This stream's captions are white boxes with dark text, so pink is scene colour: 218 px of
+    # background pink failed chunks on every attempt with nothing for a repair to remove
+    # (2026-11-22).
+    config = _configuration(tmp_path, residual=0.3)
+    del config["residualGate"]
+    tools, _ = job.real_collaborators(config, network=_bar, render=_fake_render)
+    assert tools.colour_gate is None
+
+
 def test_an_invalid_audit_tile_is_refused(tmp_path: Path) -> None:
     config = _configuration(tmp_path, residual=0.3)
     config["auditTile"] = 9
@@ -1044,3 +1089,68 @@ def test_a_residual_heals_over_every_frame_its_caption_persists() -> None:
     assert job.persistence(12, 35, 5, present) == (5, 25)
     assert job.persistence(0, 35, 5, [False] * 7) == (0, 5)
     assert job.persistence(34, 35, 5, [False] * 6 + [True]) == (25, 34)
+
+
+def test_main_fills_on_the_remote_host_it_was_given_and_pins_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _configuration(tmp_path, residual=0.3)
+    config.update(output=str(tmp_path / "out"), stride=13, detectorProgram="d.pt2",
+                  detectorProgramSHA256="0" * 64)  # fmt: skip
+    config["sttn"] = {"directory": str(tmp_path / "sttn"), "checkpointSHA256": "c" * 64,
+                      "architectureSHA256": "d" * 64}  # fmt: skip
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    painters: list[tuple[str, Path]] = []
+
+    def remote_painter(host: str, models: Path) -> object:
+        painters.append((host, models))
+        return object()
+
+    monkeypatch.setattr(mps, "lazy_network", lambda *_args, **_kw: _bar)
+    monkeypatch.setattr(sttn_remote, "RemoteInpainter", remote_painter)
+    monkeypatch.setattr(
+        sttn_remote,
+        "precision",
+        lambda models: "torch-rocm-fp32-undilated-splitk64-0123456789abcdef",
+    )
+    monkeypatch.setattr(
+        job, "render_repaired_video_fast", lambda video_job, **_: video_job.output.write_bytes(b"v")
+    )
+    monkeypatch.setattr(job, "render_refilled_video", lambda *_args, **_kw: None)
+    monkeypatch.setenv("REPLAY_STTN_REMOTE", "my-win")
+    assert job.main([str(path)]) == 0
+    receipt = json.loads((tmp_path / "out" / "chunk-receipt.json").read_text(encoding="utf-8"))
+    assert painters == [("my-win", tmp_path / "sttn")]
+    assert receipt["pins"]["sttnCompute"] == (
+        "v1-torch-rocm-fp32-undilated-splitk64-0123456789abcdef-n10-skip4-rowsall-reuse0-any3-o6"
+    )
+
+
+def test_main_fills_here_without_a_remote_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _configuration(tmp_path, residual=0.3)
+    config.update(output=str(tmp_path / "out"), stride=13, detectorProgram="d.pt2",
+                  detectorProgramSHA256="0" * 64)  # fmt: skip
+    config["sttn"] = {"directory": str(tmp_path / "sttn"), "checkpointSHA256": "c" * 64,
+                      "architectureSHA256": "d" * 64}  # fmt: skip
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    loaded: list[tuple[Path, str, str]] = []
+
+    def painter(directory: Path, *, checkpoint_sha: str, architecture_sha: str) -> object:
+        loaded.append((directory, checkpoint_sha, architecture_sha))
+        return object()
+
+    monkeypatch.setattr(mps, "lazy_network", lambda *_args, **_kw: _bar)
+    monkeypatch.setattr(subtitle_sttn, "Inpainter", painter)
+    monkeypatch.setattr(
+        job, "render_repaired_video_fast", lambda video_job, **_: video_job.output.write_bytes(b"v")
+    )
+    monkeypatch.setattr(job, "render_refilled_video", lambda *_args, **_kw: None)
+    monkeypatch.delenv("REPLAY_STTN_REMOTE", raising=False)
+    assert job.main([str(path)]) == 0
+    receipt = json.loads((tmp_path / "out" / "chunk-receipt.json").read_text(encoding="utf-8"))
+    assert loaded == [(tmp_path / "sttn", "c" * 64, "d" * 64)]
+    assert receipt["pins"]["sttnCompute"] == "v1-bfloat16-n10-skip4-rowsm2-reuse0-any3-o6"
