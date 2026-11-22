@@ -15,6 +15,11 @@ check_path() {
         .agents/skills/*/SKILL.md) ;;
         tests/stateful_guard_fixture.py) ;;
         src/replay/*.py|src/replay/py.typed|tests/test_*.py|docs/*.md|scripts/*.sh|.github/workflows/*.yml) ;;
+        scripts/check-bgm-bed.py|scripts/remote-sr-setup.ps1|scripts/replay-resume.plist.in) ;;
+        scripts/mirrored-text/.gitignore|scripts/mirrored-text/README.md) ;;
+        scripts/mirrored-text/*.py|scripts/mirrored-text/ocr.swift) ;;
+        TranscriptViewer/scripts/check-join-captions.py) ;;
+        native/caption-render/Sources/CaptionHarness/main.swift) ;;
         TranscriptViewer/Package.swift|TranscriptViewer/Package.resolved|TranscriptViewer/.swift-format|TranscriptViewer/build-app.sh) ;;
         TranscriptViewer/Sources/TranscriptCore/*.swift|TranscriptViewer/Sources/TranscriptViewer/*.swift|TranscriptViewer/Sources/TranscriptCheck/*.swift|TranscriptViewer/Sources/TranscriptSummaries/*.swift|TranscriptViewer/Sources/TranscriptSummaryCLI/*.swift) ;;
         TranscriptViewer/Tests/TranscriptCoreTests/*.swift) ;;

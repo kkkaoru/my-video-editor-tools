@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Installed by `scripts/tiktok-requests.sh install-agent`; __REPO__ is this checkout. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.kkkaoru.replay-resume</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/bash</string>
+		<string>__REPO__/scripts/replay-resume.sh</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StartInterval</key>
+	<integer>600</integer>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>StandardOutPath</key>
+	<string>__REPO__/edits/work/tiktok-intake/resume-agent.log</string>
+	<key>StandardErrorPath</key>
+	<string>__REPO__/edits/work/tiktok-intake/resume-agent.log</string>
+</dict>
+</plist>
