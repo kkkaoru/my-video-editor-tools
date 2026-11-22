@@ -21,9 +21,10 @@ it is a safety net, not a substitute for keeping a secret out of the tree.
 ## Kept out of Git, but not secret
 
 Deployment-specific settings that differ per machine: `web-viewer/deploy.env`
-(`VIEWER_DOMAIN`, template `deploy.env.example`) and `web-viewer/sync.config.json`
-(library roots, bucket, streamer; template `sync.config.example.json`). They hold local
-paths and a personal domain, so they are ignored and shipped only as templates.
+(`VIEWER_DOMAIN`, `CLOUDFLARE_ACCOUNT_ID`; template `deploy.env.example`) and
+`web-viewer/sync.config.json` (library roots, bucket, streamer; template
+`sync.config.example.json`). They hold local paths and a personal domain, so they are ignored
+and shipped only as templates.
 
 ## In Git
 
@@ -40,6 +41,7 @@ Worker and Cloudflare configuration that only *names* environment variables, and
 | `YOUTUBE_DOWNLOAD_DIR` | `scripts/download-youtube.sh` | Optional output directory. |
 | `REPLAY_NATIVE_WORK_NAME`, `HF_HUB_OFFLINE`, `HF_DATASETS_OFFLINE`, `TRANSFORMERS_OFFLINE` | native build and ASR tooling | Non-secret switches. |
 | `VIEWER_DOMAIN` | `web-viewer/cloudflare.config.ts` | `web-viewer/deploy.env`, read by `bun run deploy`. |
+| `CLOUDFLARE_ACCOUNT_ID` | every `cf` call of the sync | `web-viewer/deploy.env`, read by `bun run sync` and `bun run deploy`; a pipeline starts the sync without the shell's exports and `cf` would otherwise pick another account ("This Worker does not exist on your account"). |
 | `X_CLIENT_ID`, `X_CLIENT_SECRET`, `SESSION_SECRET`, `X_ADMIN_USERNAMES`, `DEBUG_TOKEN`, `DEBUG_TOKEN_EXPIRES`, `BASIC_USER`, `BASIC_PASS`, `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY`, `CLIPS_API_TOKEN` | viewer Worker | Uploaded as Worker secrets from `web-viewer/secrets.json`. |
 | `UPLOAD_TOKEN` | temporary uploader Worker | Random per sync run; never stored. |
 

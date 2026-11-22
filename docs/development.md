@@ -1270,6 +1270,44 @@ swift build -c release -Xswiftc -warnings-as-errors
 # bash build-app.sh
 ```
 
+The behaviors requested for the Viewer on 2026-11-20 are judged by one program, one test per
+requirement (0.25x speed, doubled waveform resolution, 次の区間, the playing range's highlight,
+the range menu's new clip group, movies inserted between ranges, per-range switching (and no
+group-wide switch setting left in the panel), every setting reaching the written movie, no
+debug export button):
+
+```sh
+cd TranscriptViewer
+swift test --filter GoalRequirementsTests
+```
+
+The export panel's 順に再生 order is judged on the built app itself, not on a unit test:
+`scripts/check-app-join.sh MOVIE` plays the delivery's saved groups inside
+`TranscriptViewer/dist/TranscriptViewer.app` through its own `PlaybackSession` and time
+observer, and fails unless every piece is entered in the export's order, each piece's
+ranges are reached, and the movie in the player is that piece's own movie — so a join that
+stops at the first movie, or a range that never advances, is measured rather than guessed.
+It also fails when the sidebar selection moves off the delivery, when the clip group panel
+leaves the delivery's groups, or when the BGM changes track during the order: only the
+player shows another movie's footage (user, 2026-11-21). The BGM's own position is sampled
+through the order too, so a track that is started over at another movie's group, or that
+drifts away from the order's elapsed time, is reported as a jump with both positions and the
+piece it happened at. `TV_JOIN_BREAK=1` disables the movie switch, `TV_JOIN_SELECT=1` moves
+the selection and `TV_JOIN_BGM=1` starts the BGM over at every piece, all three of which the
+check must report as failures.
+`scripts/check-app-fresh.sh` runs first and fails when the bundle was built from older sources
+than `Sources`, `App` or `native/caption-render` hold, so a check can never pass against a
+stale app:
+
+The written join keeps the open movie's BGM for every piece, other movies' footage included
+(user, 2026-11-21); `Tests/TranscriptCoreTests/ExportJoinRenderTests.swift` renders two movies
+with a 1 kHz BGM and measures the band in the second piece, so a per-movie BGM returns as a
+failure.
+
+```sh
+bash scripts/check-app-join.sh "/path/to/<delivery>-review.mp4"
+```
+
 The optional Viewer installer explicitly binds both SwiftPM invocations to
 `TranscriptViewer/.build` and uses a local manifest cache. Its temporary files,
 cache, configuration, security state, module cache and profiles live under

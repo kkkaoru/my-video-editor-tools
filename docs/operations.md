@@ -397,7 +397,8 @@ Measures, limits and the 10/28 evaluation: [voice repair](voice-repair.md#comput
 ### From a YouTube URL to HLS, unattended
 
 `scripts/youtube-requests.sh [--accept-provisional] URL [URL ...]` starts all of it; its `status`
-and `watch` subcommands run the two watcher commands below. It runs the
+and `watch` subcommands run the two watcher commands below. A URL may be a watch, `live/` or
+`youtu.be` link: the intake downloads its watch URL and refuses any other link at once. It runs the
 queue runner (once) and an intake in their own `tmux-job`s, on a queue holding only requested
 recordings, so paused backlog entries are not launched. The intake writes a measured
 `video-config.json` when there is none; write the file first to choose otherwise. For a
@@ -458,6 +459,222 @@ without an event. Every launch reuses finished steps' receipts, so it resumes at
 a held recording resumes the same way after a shared-code fix (with `recording_queue unhold ID`
 after three identical stops) or `recording_queue unhold ID`.
 
+### From a creator's new TikTok posts to the queue, unattended
+
+`scripts/tiktok-requests.sh` takes the creator's posts newer than the last import and queues them;
+`status`, `watch`, `pause`, `resume` and `debug` are its other subcommands. **It takes no input**:
+the creator is `private/tiktok-handle` (a 0600 file outside Git, holding `@handle`), because a
+TikTok archive is only reachable with the authorized session and an unauthorized caller has
+nothing to aim at. `--cookies-from-browser BROWSER[:PROFILE]` lets yt-dlp read that signed-in
+session itself; the cookies never pass through this process or its arguments. `--dry-run` prints
+the posts a real run would take.
+
+The listing is yt-dlp's own (`replay.tiktok_posts`, `--flat-playlist --dump-single-json`), so no
+TikTok endpoint or signature is guessed. A post without a numeric ID or its upload time refuses
+the listing rather than importing a guessed date, and a pinned post stays older than the watermark.
+`replay.tiktok_intake` downloads each new post once through the download-job record (an already
+downloaded post is queued again without a second download) and adds it to the queue that owns
+every stage after it: vertical framing, backup upload, YOLO caption boxes, caption cleanup, BGM
+separation, quiet cuts, voice repair, transcription and delivery. The watermark
+(`edits/work/tiktok-intake/state.json`) advances only for the posts actually queued, so a post that
+failed is taken again by the next run and nothing has to remember where it stopped. A recording is
+paused, resumed, cancelled and retried with the queue's own commands (`recording_queue drain`,
+`pause`, `undrain`, `resume`, `remove`, `unhold`, `redo --from STEP`), which the Viewer's 動画
+window drives; `debug` prints what an import would use (checkout, python, yt-dlp, handle presence,
+queue and watermark, whether the runner ticks) without a credential or a signed URL.
+
+### Ordered compute backends: Mac, My-Win and Google Colab
+
+Caption-removal chunks and vertical upscales run on the backends listed in
+`edits/work/remote-orchestra/settings.json`, highest priority first:
+
+```bash
+python -m replay.remote_orchestra order colab-replay colab-replay2 my-win mac
+python -m replay.remote_orchestra status
+```
+
+`mac` is always last and always ready; every other name is an ssh host prepared as a face-columns
+host (Windows ROCm) or as a Linux CUDA host. `REPLAY_REMOTE_SSH` overrides the file with a
+comma-separated list, and `google-colab`/`colab`/`my-win` are accepted as aliases. A backend whose
+chunk fails is dropped for the rest of that run and the others finish it.
+
+Google Colab runtimes are prepared from the installed `colab` CLI and its own OAuth state
+(`~/.config/colab-cli/`); no token is read or printed. **Several L4 runtimes can run at once** —
+the account's own limit is what stops a further `runtimes.create`, and the CLI reports it as a
+precondition failure:
+
+```bash
+python -m replay.colab_remote prepare --session replay-gpu  --gpu L4 --alias colab-replay
+python -m replay.colab_remote prepare --session replay-gpu2 --gpu L4 --alias colab-replay2
+python -m replay.colab_remote status
+python -m replay.colab_remote stop --session replay-gpu2
+```
+
+`prepare` creates or reuses the session, writes a `Host <alias>` block into `~/.ssh/config`
+(`ProxyCommand colab ssh --proxy-mode -s SESSION`, multiplexed with `ControlMaster`), stages the
+checkout's `face_columns_sr`/`sttn_remote` and the pinned STTN checkpoint, and marks the host
+`.linux-cuda` so it is driven with `python3`/`ffmpeg` instead of a Windows `cmd` line. Each Colab
+L4 is billed per hour while it exists: stop the sessions you are not using.
+
+Each backend's lease capacity is kept to what it can take without OOM. `my-win` and the Colab
+hosts are re-probed at most once per 30 s (`FreePhysicalMemory` + `LoadPercentage` on Windows;
+`MemAvailable` + `nvidia-smi` + load average on Linux) and their live `capacity` is rewritten from
+70% of free VRAM and RAM at 3.5 GiB VRAM / 2.0 GiB RAM per worker, capped at 3 and dropped to 0
+while a host is below one worker's worth of memory. The Mac's own `edits/work/gpu-leases/settings.json`
+stays at one slot so the machine is not saturated while the remotes work.
+
+### Two speakers over a fixed still (`multi-speaker-config.json`)
+
+A stream whose picture is a fixed image of its speakers (8VsPf99vRlk: two characters beside the
+chat column) is not queued: the single-speaker pipeline would run on it. It is edited apart, by
+`replay.multi_speaker_still` from `edits/youtube-<id>/multi-speaker-config.json`
+(`replay.multi_speaker_config`: the still's second and crop, each speaker's face box and enrolled
+seconds, caption sizes). Large files go under `/Volumes/m.2-ssd/movie/replay-work/youtube-<id>/`.
+
+1. `replay.separation_gpu` (Mel-RoFormer env) separates the voice from a 44.1 kHz 16-bit mix.
+2. `replay.asr_context_streams mono` and `run` recognize the voice (pinned whisper-large-v3).
+3. `replay.speaker_turns MONO.wav DIARIZATION.json` takes the speaker turns from Nemotron 3.5
+   Transcribe's speaker branch as the transcribe app does (its patched `nemo-speech serve`, the
+   201 MB encoder in `edits/models/nemotron-3.5-speaker/` and the app's zero-weight decoder
+   stand-in; 2 h 15 m in 26 s at about 3 GB). It replaced Nemotron-3-Diarization (removed 2026-11-14):
+   on rFIx2h_yonE it keeps one number a voice over 2 h, where the older model gave one voice a
+   third number from the second hour.
+   `replay.multi_speaker_assign` reads it with `replay.diarized_words.read_diarization` and names
+   each word's speaker by the enrolled seconds. The diarizer's turns are steadied first (a turn
+   takes whoever speaks most in the 4 s around it unless another voice talks over it for 1 s,
+   ported from the transcribe app). A word under two voices stays unassigned unless it sits in
+   one speaker's run and that speaker also has the larger overlap. WavLM did not tell
+   these two voices apart (see the module).
+   With `"overlaps": true` the config gives words spoken at once to both speakers instead
+   (`replay.multi_speaker_overlap`): `clips` cuts the raw overlaps (at least 0.2 s) with 1 s of
+   context into clips of at most 8 s, the transcribe app's `separate-coreml` (MossFormer2, Core
+   ML: `edits/models/mossformer2-ss-16k/coreml-s3-s8.mlpackage`, one function per whole second
+   from 3 to 8 s so a clip is padded only to the next second: median 21.2 dB from the upstream
+   model at the clip's own length against 9.5 dB padded to 8 s, none worse over 55 clips, 2.1 GB
+   peak and ~25 s to load, 2026-11-14; rebuild with `edits/work/separation-speed/convert_multi.py
+   --shapes 1x3 1x4 1x5 1x6 1x7 1x8`) splits each into two tracks,
+   `tracks` names them by their level where only one speaker talks and joins each speaker's,
+   `replay.asr_context_streams run WORK/<id>.wav MODEL WORK/asr-<id> --no-context --streams 2`
+   recognizes them (two workers: labels byte-identical to one, 0.71x the time, 7.1 GB peak,
+   2026-11-14), and `assign CONFIG DIARIZATION LABELS WORK OUTPUT` puts those words in the overlaps,
+   only where that speaker's raw turn covers them, an echo on both tracks kept once. This
+   overrides decision 5 of [Multiple speakers](caption-plan.md#multiple-speakers) for this
+   flow; a clip the levels cannot name stays on the rule above.
+4. `multi_speaker_still still` draws the picture: characters at the bottom, a round icon per
+   speaker at the top of its column (with `captions.rows`, no icons in the picture: `still`
+   writes `<still stem>.speaker-<id>.png` beside it, the face ringed in the speaker's `color`,
+   and the plan places each at the left of its row through `iconBox`; the names are drawn live
+   from the caption edits' `label`, so the viewers draw icons, names and captions); `edit` keeps the mix (room sound) but replaces tonal music
+   by the voice, cuts stretches with neither speech nor sound unless the live chat reacted
+   (`excitement.fetch_chat` cache), and writes the captions, each speaker's turns grouped on
+   their own so two voices at once never cut each other's captions; with `captions.rows`
+   (`["left", "right"]`: top first) each speaker's captions start one two-line caption and `gap`
+   below the previous speaker's, alone or at once, so the order never changes; `render` writes the movie, `.srt`
+   (`[left] text`), the version-2 caption plan (columns at the top, `speaker_caption_plan.Geometry`)
+   and `.srt.speakers.json` into
+   `edited-deliveries/youtube-<id>/revisions/multi-<edit.json sha256 12>/delivery/`, the picture
+   exactly as long as the delivered sound. `edit` also writes `filter.txt`, the kept ranges as an
+   ffmpeg `select`. With `--source SOURCE.mp4`, `render` also writes `<stem>.source.json`,
+   `{"version": 1, "movie": "<absolute source path>", "kept": [[start, end], ...]}`: the source
+   seconds the delivery plays back to back, so the viewers can open the original at any delivery
+   time (`read_source` validates it). `multi_speaker_still source WORK SOURCE.mp4 MOVIE
+   [--within START END]` writes it alone for an earlier delivery, or for a probe cut from delivery
+   seconds START to END.
+5. `multi_speaker_still check MOVIE` stands for the completion gate: the picture ends within a
+   frame of the sound, the whole movie decodes, the plan validates and `.srt.speakers.json`
+   matches it. `edit_completion` does not apply (it gates a replay edit's stages).
+6. `replay.excitement build --transcript SRT --duration SECONDS --movie MOVIE --chat CHAT
+   --cut-filter WORK/filter.txt` puts the source-clock chat onto the delivery's clock.
+7. Upload with `bun src/bin/sync.ts --only <stem>` under `web-viewer/sync.lock`, then
+   `bun src/bin/hls.ts --encode MOVIE NAME` and `bun src/bin/hls.ts <stem>`.
+
+`captions.banner` (`{"text", "fontSize", "colorTop", "colorBottom"}`) is a text logo the
+viewers draw with the captions' renderer, never the movie or the still: `render` writes it into
+`<stem>.caption-edits.json` (with the names' `label`) in the captions' style at its size, with
+its face grown by 3% of its size (bolder), one white outline 6% of its size wide and no black
+outline or shadow (the Viewer's look panel changes its colours, 太さ, the inner and outer
+outlines' widths and colours and the shadow live and saves them in the edits).
+`captions.logo` (`{"image": "logo.png", "width": 640}`, one of `banner` and `logo`) is a
+picture logo instead: an image beside the config, transparent around it, that `render` scales to
+`width`, writes beside the delivery as `<stem>.logo-<sha12>.png` and puts in the edits' `logo`,
+centred with its top at `iconTop`. `multi_speaker_still logo IMAGE OUT.png` makes that image from
+a logo on a plain page: the page reached from the edges (within 24 of its corner colour) turns
+transparent and the rest is cropped (t__ULrIUydE, user 2026-11-14). Put `iconTop` at the
+Viewer's top guide (5.4 % of the height, 104 px at 1920) so the logo and rows clear it.
+Speakers who talk at once keep both captions for their own spoken intervals, on their own
+rows. A caption is not cut short, and a speaker is not moved, so that the timeline has only
+one caption at a time. A name wider than
+its icon moves the icon in from the left margin (`icon_inset`), so the centred name never
+crosses it.
+The rows' first place is measured on the still: `scene_top` is its first row that differs from
+the plain backdrop (the characters' top). With a text logo the block sits halfway between the
+logo's bottom and `scene_top` (right below the logo when that leaves under `gap` on a side);
+without one, halfway between the frame's top edge and `scene_top`, never above `iconTop`. The
+viewers' `offsetY` moves them from there. Check its
+WCAG contrast on a burned frame's real pixels (the fill against the background and the white
+band; 7:1 for AAA), and darken the fill colours when it falls short. `captions.safeLeftPercent`/`safeRightPercent` (0 to 40, else the
+frame's own margins) put each icon at the left margin and wrap the text between the icon's
+column and the right margin. The rows' font size is derived, not set: `fitted` takes the largest
+size (never below `captions.fontSize`) at which every row's three-line box fits between the top
+edge and `scene_top` and a longest cue (`2 * wrap` graphemes) fits the row width in three lines
+(98 px for 8VsPf99vRlk, user 2026-11-12). Each row's captions are paged at natural breaks by
+`caption_revision.natural_pages` (rev 3 least cost, three lines at most, at that width; a page
+wraps twice only when two lines cannot hold it), and a word piece split across two speakers goes to the other piece's
+speaker, so no word is left half on each row.
+`"assignAll": true` in the config gives every word a speaker (its diarization lead, else the
+nearest assigned word's). When only the captions change, `render --reuse EARLIER.mp4` links the
+earlier movie of the same sound instead of encoding it again. A clip of several joined ranges is rendered
+the same way from its own `edit.json` (its cues on the clip's clock) and `delivered.wav`;
+the optional `joins` (seconds where the ranges meet) keep any page from spanning two ranges. Text, speaker, block position,
+row spacing and icon edits are made in TranscriptViewer (字幕を編集) and kept beside the plan
+([Caption edits](caption-plan.md#caption-edits-stemcaption-editsjson-transcriptviewers-字幕を編集)),
+so caption-burn and the web viewer show them.
+
+No YouTube master or `edit_completion` gate runs on this path; `check` stands for the gate.
+The plan, its speaker table and `.srt.speakers.json` are the shared ones of
+[Multiple speakers](caption-plan.md#multiple-speakers); only the lane geometry differs. Without rows, the
+plan's own speaker icons would sit at the bottom edge, over the characters, so the picture
+carries them; with rows, the plan's `iconBox` puts each icon beside its row and the readers
+(`caption_layout_file`, CaptionRender for caption-burn and TranscriptViewer, the web viewer)
+draw it.
+
+**Moving characters** (`replay.multi_speaker_follow`, rFIx2h_yonE): the same config and steps,
+but the bottom panel is the source video instead of the still. `faces SOURCE NATIVE OUT
+--duration S` records Vision's face boxes every second, and `window CONFIG FACES WIDTH --left X`
+reports how many speaker faces the window holds. The window is `still.crop`'s size at rest and
+stays there while it holds every face and otherwise slides only as far as keeps them all inside
+with a margin. A face counts from 1/16 of the
+source width (120 px at 1920, 80 px at 1280); pass `--source-width` (and `window`'s `WIDTH`) for
+a source that is not 1920 wide. Samples in cut stretches never move it.
+`"still": {"backdrop": "backdrop.png"}` replaces the blurred rows above the characters with a
+canvas-size image beside the config, such as the stream's own background rebuilt as one still
+(t__ULrIUydE: lace, grid, ribbon, hearts and the halo the stream logo hid, upscaled with
+realesr-animevideov3; user 2026-11-14). It must line up with `still.crop` at the canvas scale,
+and the caption rows then end at the characters' panel instead of the measured `scene_top`. `picture CONFIG SOURCE FACES WORK
+STILL MOVIE` then cuts the kept frames by frame index, so the picture never drifts from
+`delivered.wav`, crops them, overlays them on the still under its feathered edge and adds the
+sound. `render CONFIG WORK STILL MOVIE --reuse THAT_MOVIE` adds the captions as before. Two
+further options: `still --icons THUMB.png` cuts the speakers' `face` boxes from another image
+(the video's thumbnail), and `"voiceOnly": true` delivers the separated voice throughout, for a
+stream whose music plays under all of the talk. A speaker may list several `enroll` spans: each
+names its own diarization number, which handles a voice the diarizer renumbers partway through.
+`"panels": {"sourceWidth": 460, "canvasWidth": 580}` shows the speakers larger: each gets its own
+window of `sourceWidth` source pixels (of `still.crop`'s height), split from the other by the
+faces' median centres and following only its own speaker's faces. The windows are scaled to
+`canvasWidth` side by side and the later one fades in over their overlap. Above them is the
+same footage, blurred and darkened. `window` then reports each panel. It includes
+`canvasFaceTop`, the highest any of that panel's faces reaches on the canvas. Pass it, less
+`gap`, as `render --floor`, so the caption rows may run over the picture but never over a face.
+
+Rows captions (all multi-speaker deliveries):
+- The top of a caption's outline lines up with its icon's top.
+- The side margins and the icon-to-caption `gap` are measured to the caption's outline.
+- A speaker may set `keyline` (a share of the font size, at most 0.2, off by default) in the
+  multi-speaker config to draw a thin black keyline in that speaker's titles, for a pale colour
+  that disappears against style 20's white band. `render` prints each speaker's ratios.
+- Each row's page starts where its voice starts (`caption_revision.voice_aligned`, row by row);
+  a page never moves back over the other row's graphemes, whose voice that is.
+
 ### Per-video config (`video-config.json`)
 
 Each new video is configured by one optional file, `edits/<recording>/video-config.json`
@@ -491,13 +708,18 @@ is refused). Example (a YouTube recording):
 ```
 
 - `orientation`: `"source"` keeps the frame; `{"aspect": [9, 16], "follow": "character"}` crops
-  around the character (`source-vertical`). A `stack` recomposes the source for the 1080x1920
+  around the character (`source-vertical`). A source wider than a portrait delivery canvas is never
+  fitted into it (user, 2026-11-11): without an `orientation` it follows the character, and
+  `"source"` is refused (`recording_pipeline.portrait_crop`). A recording whose source changes after
+  it was set up (an orientation added later) has its earlier pipeline.json, captions.json, receipts,
+  work and renders set aside as `superseded-<ns>` on the next prepare and runs again from the start
+  (`recording_pipeline.supersede_changed_source`); the launch logs stay for the queue. A `stack` recomposes the source for the 1080x1920
   canvas (`source_stack`): each panel, top to bottom, is a `crop` (x, y, width, height in even source
-  pixels) scaled to the canvas's width and its own `height`, the heights adding up to 1920, with
-  nothing added around a panel. To centre a character near the frame's edge, crop as far on each
-  side of it as the frame allows; the panel then enlarges it (a blurred fill beside a narrower panel
-  was rejected, 2026-11-08). `leftOut` names the boxes the panels must not show, the source's
-  burned-in captions. No caption
+  pixels) scaled to the canvas's width and its own `height`, the heights adding up to 1920. A smaller
+  `width` centres the panel, and its sides continue its two outermost columns, blurred, so nothing
+  of the character shows in them. Frame a character as a bust-up, never a face close-up (user,
+  2026-11-08). `leftOut` names the boxes the panels must not show, the source's burned-in
+  captions. No caption
   survey runs then: what it could find is text the picture keeps, such as a game's dialogue. The gate
   checks the boxes again (`caption_absence.left_out`). To change the panels later, edit the file and
   run `recording_queue redo QUEUE ID --from cleanup-bootstrap`: only the picture is made again, and
@@ -526,9 +748,50 @@ is refused). Example (a YouTube recording):
   span: check them, since the speaker's own comments over a song go too.
 - `cut.nonSpeech` and `cleanup.sourceCaptions` accept only `true` (the pipeline always does both);
   `cleanup.commentBoxes` removes chat comment boxes (`source_comment_clean`).
+- `cleanup.overlays`: boxes `[x, y, width, height]` (even source pixels) around overlays fixed on
+  the stream, such as a goal banner, that the delivery must not show. `source_overlay_clean` learns
+  each overlay's own pixels from frames sampled over the source (they stay put while the scene under
+  them changes; a box whose scene never changes is refused), fills them with the pinned STTN into
+  `source-overlay-clean/<recording>/` between the decodable and lead-in copies. An overlay shown
+  elsewhere for a while (moved, resized or retyped live) is found by its own colours where it is
+  not in place, if the scene never shows them, and filled in its shape in the final pass. The
+  record lists the frame runs without the overlay in place (`absent`), the colours (`palette`) and
+  the runs filled by them (`moved`): look at the first, middle and last frame of each. It stores
+  the filled band segment by segment, so after an interruption (the external SSD drops for a
+  moment under load) a rerun resumes at the first unrecorded segment; the final pass then copies
+  the filled pixels in.
 - `clips: false` makes the clips step record a skip instead of computing clip points.
 - `channelLabel` sets the viewers' label of the original's YouTube channel at upload.
-- `asrGlossary` replaces the defaults' glossary for this recording. Its words also stay whole across caption page and line breaks ([caption revisions](caption-plan.md#caption-revisions)).
+- `asrGlossary` replaces the defaults' glossary for this recording. Its words also stay whole across caption page and line breaks ([caption revisions](caption-plan.md#caption-revisions)). A glossary's `spellings` (`{"from": "カシスミルク", "to": "かしすみるく"}`) rewrite a name's exact surface at the ASR step, which no reading match can do, and are exempt from `protected`: a name is protected from homophone corrections, not from its owner's kana.
+- `speechEdit` runs the `speech-edit` step after the delivery is final (see below).
+
+#### Cutting acknowledgments from a delivery (`speechEdit`)
+
+`speechEdit` lists, for one recording, what its finished delivery loses (user, 2026-11-08):
+`cut` words whose acknowledgments are cut from picture and sound (an acknowledgment takes the
+ありがとう said with the word, a ナイス before it, the viewer's katakana name before it or a name
+with さん after it; a bare word its sentence goes on from, such as 「ハートミーの柄」, or one quoted
+with と/って is kept), `omit` words kept out of the captions only, `replace` respellings of caption
+words, and `mute` spans (seconds of the original recording, mapped through the cut plan) silenced in
+place for an acknowledgment the captions missed. List the recogniser's variants of a word as words of
+their own (ハートミン, ノイスミー, 何フォロー). Cuts start and end in the voice's pauses or the gaps
+between quick words; onsets packed tighter than speech allows look past the next word's onset. Check
+what would change before the step runs:
+
+```bash
+.venv/bin/python -m replay.speech_edit plan edits/replay-<id> DELIVERY.mp4 \
+  edits/work/recordings/replay-<id>/replay-<id>/cut-plan-v1/supported-cuts.json
+```
+
+The step (last in the graph, after `web-hls` and `clips`, GPU lease) edits the master that
+`youtube-master` verified, publishes it as revision `speech-<sha12>` with its caption plan, SRT and
+face track moved onto the new clock and `metadata/speech-edit-evidence.json` (the completion gate's
+backend for it), supersedes and deletes the master, then makes the excitement, summary, upload, HLS
+ladder and clip points again. A recording published before `web-hls` runs it alone:
+`.venv/bin/python -m replay.recording_caption_steps speech-edit edits/work/recordings/replay-<id>/pipeline.json`.
+Without the setting the step records a skip. Only a delivery whose sound is the voice alone is
+edited. Changing `speechEdit` afterwards fails the gate on purpose: the edit came from a master that
+is gone, so a new edit needs the master redone.
 
 Copy into `captions.json`/`pipeline.json` happens at prepare (write-once): change the file before
 the first launch, or move the written settings aside before their steps run.
@@ -717,6 +980,7 @@ retained log and status before claiming the whole workflow finished.
 | Download exceeded byte limit | Review available storage and the per-recording limit before authorizing a larger transfer. A partial file is not a completed recording. |
 | Unsupported/encrypted/open-ended HLS | Stop. This tool does not support bypasses for those formats. |
 | FFmpeg unavailable or remux failure | Check FFmpeg/ffprobe and local disk capacity. Preserve existing outputs; investigate with synthetic media first. |
+| Viewer freezes for ~20 s on opening a long movie | The sampled stack is AVKit's own synchronous timecode inspection (`AVPlayerView availableTimeDisplayStylesInternal` → `AVPlayerController hasReadableTimecodes` → `AVTimecodeController readTimecodes` → `AVAssetReaderTrackOutput copyNextSampleBuffer`) reading the whole video track on the main thread, so the freeze lasts as long as that read takes. Measured on the 86-minute 8 GB delivery: 1.8 s passthrough and no stall in a visible `AVPlayerView` (`edits/work/player-stall.swift`), so a longer freeze means the library volume was slow or contended, not an app defect; do not "fix" it by changing coordinates or trimming the movie. |
 
 Reload the secret file into the parent shell after a standalone session refresh. Child processes cannot change the parent's exported environment. Fresh visible Web login and expired-session recovery must not be assumed to work merely because their mocked tests pass.
 
@@ -736,7 +1000,6 @@ There is **no automatic migration CLI command**. Bootstrap provisions software; 
 Historical investigation material can be retained separately under `private/legacy-investigation/`. Old scripts, device configurations, and logs may retain historical absolute paths; archiving them does not make those auxiliary environments immediately runnable. Never substitute old experimental credentials for the active credential.
 
 Local migration runbooks and account-specific settings, if present, belong under `private/`; do not copy their contents into public documentation or an agent handoff.
-
 
 ## Workflow failure records
 
@@ -793,7 +1056,6 @@ the move need re-pinning, while content sha256 still verifies.
   `edits/work/cold-consolidation/repin-report.json` and `repin-report-2.json`. Plans that will run again are re-bound with
   `replay.separation_plan_refresh` or `replay.metal_asr_config`.
 
-
 ## Clip points
 
 The Mac computes clip points (切り抜き) per video by default and the Worker stores them in R2 under
@@ -845,10 +1107,12 @@ before bumping `ALGORITHM`. Details: [web-viewer/README.md](../web-viewer/README
 vertical clip that shows both characters filling the 9:16 screen, each in a full-height column.
 Every frame must show both characters and both faces; speaker-follow and top/bottom splits are
 not wanted. The config is `edits/<clip folder>/face-columns.json` (fields in the module
-docstring). `faces CONFIG NATIVE` finds Vision faces on every frame of the range. `render CONFIG`
-writes the clip into its own deliveries folder, together with a caption plan (live captions,
-centred at `captionTop`, no icons), an SRT, the speakers and default caption edits. Caption edits
-the Viewer has already saved are kept. The two 580 px columns overlap by 80 px, and the right one
+docstring). `faces CONFIG NATIVE` samples Vision faces in the ranges. `picture CONFIG` writes the
+movie into its own deliveries folder in resumable parts. `plan CONFIG` writes a caption plan beside
+it, with an SRT, the speakers and default caption edits; caption edits the Viewer has already
+saved are kept. Each title shows with its speaker's icon (`iconSpans`): a lone title ends at
+`captionBottom`, titles that meet keep the plan's row order, and a title moves above the faces
+sampled in its time when they lie under it and there is room (user, 2026-11-14). The two 580 px columns overlap by 80 px, and the right one
 fades in across the overlap, as the delivery's panels do. Each window pans so that every face it
 saw stays in the clear part of its column. Vision misses some faces (a cap or a profile), so look
 at those frames yourself.
@@ -862,6 +1126,55 @@ libx264 (crf 16, preset medium). It needs `edits/.venv-face-sr`:
 `UV_PROJECT_ENVIRONMENT="$PWD/edits/.venv-face-sr" uv sync --locked --no-dev --no-install-project
 --extra coreml-extraction --extra ctc-alignment`. `--engines ane` or `gpu` on the module runs one
 engine only, for timing.
+
+Another machine can make parts at the same time (user, 2026-11-14): set `REPLAY_REMOTE_SSH` to an
+ssh host (Windows with a ROCm-capable Radeon; `my-win` here) before `picture`. Prepare the host once with
+`scripts/remote-sr-setup.ps1` (see its header): everything goes under
+`%USERPROFILE%\replay-offload`, user scope, no admin. This Mac makes parts from the front and the
+host from the back (`replay.face_columns_remote`) until they meet; a `part-NNNN.remote` file marks
+a part the host has. This Mac still decodes and crops every frame and sends the windows over ssh,
+because x86 FFmpeg converts YUV to RGB 0.7 levels darker on average. The host runs the network
+in PyTorch on ROCm (`--engines rocm`, half-precision network as on this Mac's GPU; DirectML is never
+used) and encodes with the
+same libx264 arguments. Each part is checked (codec, level, time base, frame count) before the
+join copies it. A host that is unset, does not answer, or fails leaves its parts to this Mac.
+Every part ends with `release` on the host (user, 2026-11-15: 不要になったら my-win 側で解放):
+whatever still runs for that part there is ended by its job's name (never another process) and
+its staged files are deleted, so a part that was made, refused or given up leaves no Python or
+FFmpeg holding the Radeon. The host check asks for the ROCm venv `backends\rocm\venv`, the same
+paths the part's command runs. On
+Wi-Fi the ssh stream carries about 47 MB/s, about 20 windows a second, which is about what the
+Radeon makes. To help a `picture` that is already running, run `python -m replay.face_columns_clip
+remote CONFIG` with the variable set.
+
+Upscaling and cleanup share the GPUs through leases (user, 2026-11-14: アップスケールと字幕除去を
+効率よく協調). Each local part holds one `edits/work/gpu-leases` slot (job `face-columns`, under
+the config's folder name) while it is upscaled, the same slots cleanup chunks take, and waits like
+any job outside a pipeline: behind every queued recording, because cleanup is on their critical
+path. A host is one more GPU with one slot, `edits/work/remote-<host>` (made with `{"capacity":
+1}`, since one stream already saturates it); the host takes it for one part at a time and stops
+waiting once nothing is left for it. While cleanup holds this Mac's GPU, the parts here wait and
+the host keeps taking parts from the back, so the work moves to it without a planner.
+`gpu_orchestra` knows `face-columns` (weight 0.5, an estimate) but stays as `settings.json` sets
+it.
+
+Cleanup chunks use the same host (user, 2026-11-14: 字幕除去も my-win で). With
+`REPLAY_REMOTE_SSH` set for `source_clean_run run` and an `sttn` recording, a chunk admitted on
+memory that finds no free lease here takes the host's slot instead and runs with
+`REPLAY_STTN_REMOTE=<host>`: its STTN refill runs on the host (`replay.sttn_remote`, PyTorch
+on ROCm, float32; DirectML is never used, user 2026-11-14), everything else (decode, detector,
+OCR, audit, encode) here. ROCm on the RX 6900 XT has no fast dilated convolution, so the host runs
+the dilation-2 convolution as an undilated one over four polyphase sub-images and splits the
+attention scores into 64-row blocks; both are exact rewrites. The first chunk that fails there
+keeps the rest of the run here (its retry runs here). The receipt's `sttnCompute` names the
+remote compute (`torch-rocm-fp32-undilated-splitk64-<digest>`), so remote and local chunks never
+pass for each other. Prepare the host once with the ROCm environment
+(`scripts/remote-sr-setup.ps1`), then
+`python -m replay.sttn_remote push my-win <checkpoint folder>`, which copies this module,
+`architecture.py` and `sttn.pth`; the host's copies are checked by digest at every chunk. MIOpen
+compiles each new tile shape once (6–11 s) into `backends\rocm\cache\miopen`.
+Measured 2026-11-14: one 240-frame h240 tile is 6.47 s of compute on the host, 51.4 dB from this
+Mac's fill (largest difference 33 levels).
 
 ## BGM library
 
@@ -890,12 +1203,14 @@ under −50 dBFS held). The Viewer never decodes audio for this: the video's per
 `edits/excitement-cache/levels-<movie key>.json` (written by `replay.excitement catalog` or
 `python -m replay.excitement levels MOVIE...`; the key is size plus first/last MiB, so moved or
 offloaded copies match) and the BGM's level is `track.json` `loudness` (written on `add`/`add-loop`;
-backfill with `python -m replay.bgm_library loudness`). Missing data shows 音量データなし and
-assumes −20 dBFS talk and a −10 dBFS BGM. Both modes follow the video's own volume and mute. The
-choice and volume are saved per recording ID (else movie file name) in the app's preferences, not
-in `edits/`. **BGMを止める** pauses the BGM for every video without changing any video's choice or
-volume; **BGMを再開** continues the track where it stopped. The stop lasts until resumed or the app
-quits (it is not saved).
+backfill with `python -m replay.bgm_library loudness`). Missing levels are assumed
+(−20 dBFS talk, −10 dBFS BGM) without a separate "no data" note. Both modes follow the video's own
+volume and mute. The choice and volume are saved per recording ID (else movie file name) in the
+app's preferences, not in `edits/`. **BGMを止める** pauses the BGM for every video without changing
+any video's choice or volume; **再開** continues the track where it stopped. The stop lasts until
+resumed or the app quits (it is not saved). While the chooser is open, ↑/↓ step through its list
+and play the BGM at each step. The timeline under the player draws the video's volume levels and
+the speech-recognition density (characters per second); clicking it seeks.
 
 ### Clips that loop with their BGM
 
@@ -911,12 +1226,69 @@ A title on screen in a range where none of its graphemes is spoken is not drawn 
 names it in `speechlessTitles`; the clip's `.srt` leaves out a cue with under half inside. The export
 measures its own seam: `loopAudio` in the report, the status line in the Viewer, and
 `caption-burn check-loop MOVIE` for any finished file (exit 1 with `problems`: length off the video,
-a click, a hole, a level jump, a cut through speech, an abrupt change of spectrum). The save panel suggests `<recording>-loop-<start second>/delivery/`, where the library lists
-the clip; beside it go `.srt` and `.bgm.json` (the mark that makes the Viewer play no BGM over it), and
-beside the source goes `.export-ranges.json`, which refills the ranges when that video is opened.
-`caption-burn --range ... --music FILE --music-gain-db DB` makes the same MP4 without the side files.
+a click, a hole, a level jump, a cut through speech, an abrupt change of spectrum). For eligible
+canonical `-review` movies, the save panel suggests `<recording>-loop-<start second>/delivery/`,
+where the library lists the clip. Every export writes an `.srt`; BGM exports additionally write
+`.bgm.json` (so the Viewer does not add BGM again) and `.export-ranges.json` beside the source to
+restore the ranges when that video is reopened. `caption-burn --range ... --music FILE
+--music-gain-db DB` makes the same MP4 without the side files.
 L in the Viewer loops by seeking, which is not gapless. For a clip with BGM the ∞ button beside it
 opens a separate player (`AVPlayerLooper`) that repeats the file with no seek.
+
+### A BGM that loops in musical time
+
+`python -m replay.music_loop MUSIC SECONDS OUTPUT.wav [--from S --to E] [--report REPORT.json]` fits
+music to a movie of SECONDS as a loop that runs from its end back into its start (user,
+2026-11-08: the spectral fit of the Viewer export still sounded off at the seam). It analyses the
+music in musical time: tempo and beats (onset strength, autocorrelation, dynamic-programming beat
+tracking), bars (four beats, the downbeat where the bass is), and each bar's chroma, 24-band
+spectrum and loudness. It picks whole bars within 4 % of the length, never across quiet bars, whose
+following bar (what the end ran into) is most like the first and whose preceding bar is most like
+the last. Those bars and the next are stretched together by Rubber Band (R3, pitch kept), and the
+next bar folds over the start for one beat with gains that keep the level for the two bars'
+correlation. The report gives the tempo, the bars chosen, the stretch, the seam scores and the
+rendered wrap: beat spacing against the grid, the level step beside the music's own step at that
+point, and the sample jump. Analyse a few minutes of a long track (`--from 0 --to 360`): the
+spectrum of a 30-minute loop takes gigabytes. Clip 1103-3084's BGM: t__ULrIUydE, 78.4 BPM, bars
+91-110 (277.97-339.10 s) stretched 0.996, chroma 0.95, wrap beat error 19 ms, level step -2.0 dB
+against the music's own -2.1 dB. The burned clip mixes it at the Viewer's automatic gain (the voice's
+audible level -12 dB against the track's `loudness`) and carries `.bgm.json` so the Viewer adds none.
+`python -m replay.burned_clip CLIP --music TRACK` does all of this for a clip's burned delivery and
+has Compressor encode it to MP4; `--music-silence START END` (repeatable) drops the BGM exactly to
+zero between those seconds, fading out over the `--music-fade` seconds before START and in again
+after END (default 2.5 s), leaving the voice untouched. A clean clip never holds the BGM (see
+[the caption plan](caption-plan.md#a-clips-burned-delivery-always-compressors-mp4)).
+
+### Ending on a drawn-out last vowel
+
+`python -m replay.ending_fade MOVIE OUTPUT [--vowel START END] [--hold 0.55] [--plan PLAN]` ends
+any movie on its last vowel drawn out while it fades (user, 2026-11-08, clip 1056's 「…なのに」).
+
+- **Grains.** The vowel's pitch periods are marked back from the end of its last voiced stretch,
+  each on the same peak. The last full-level period ends the vowel. The periods before it whose band
+  levels stay within 3 dB of its own are the grains. `--vowel`, in seconds, takes the periods
+  inside instead.
+- **Synthesis.** The grains are laid end to end (TD-PSOLA): in a seeded random order, a period
+  apart, with the period lengthening by 1.5 semitones over the hold and 0.5 % jitter.
+- **Fade.** The level falls linearly in dB from the join to -45 dB, then to silence in 20 ms. What
+  followed the vowel goes.
+- **Picture and captions.** The picture holds its last frame for the time added. The caption plan
+  beside the movie (or `--plan`) keeps its last page to the new end, with the SRT made from it.
+- **Input.** Give it the movie's unfaded sound: a fade already applied stays.
+
+Rubber Band's R3 drew the last 40 ms out about 20 times. On clip 1056 that window held ん turning
+into い, and the result sounded frozen and wrong. Its raised-cosine fade stayed within 2 dB for 0.4
+s, which read as no fade at all (user: 「フェードアウトしていない」「伸ばし方も不自然」).
+
+Check a result by measurement:
+
+- the level per 50 ms falls throughout;
+- f0 starts at the voice's own;
+- the >1.5 kHz ratio stays within 2 dB of the grains';
+- the jump at the join is no larger than the vowel's own.
+
+When measuring, decode stereo and average the channels: ffmpeg's `-ac 1` sums them at √2, which
+shows as a false 3 dB step.
 
 ### Looping BGM from a talk stream
 
@@ -947,3 +1319,42 @@ amplifies no rounding noise (scaling a saved 16-bit master would). Publish it wi
 the thumbnail and encodes 24-bit Apple Lossless (sample-exact length, so the file wraps gaplessly;
 the Viewer's restart at the end of the item is not guaranteed gapless); `--replace` swaps an existing track only after the new one is staged and decodes.
 The track is marked `loop` and the Viewer restarts it at its end.
+
+## Jingle library
+
+Jingles (short title-card movies with audio) are kept apart from replays and BGM in ignored
+`edits/jingle-library/<id>/`: `<id>.mp4` (an unchanged copy), `<id>.jpg` (the middle frame) and
+`jingle.json` (title, duration, width, height, sha256, source path). The ID is the first 12 hex
+digits of the movie's SHA-256, so re-importing a file reports `present`. Import a local
+`.mp4`/`.mov`/`.m4v` with `python -m replay.jingle_library add FILE [--title TITLE]`; it needs one
+video and an audio stream and appears only after every stream decodes. `list` prints each record
+as a JSON line. URLs are not accepted. TranscriptViewer lists the library in its **Jingle** window
+(sidebar ジングル or ⌘J): thumbnail, title, length and size, in-place preview, Reveal Finder and
+Copy Path. Inserting a jingle into a clip is not a Viewer feature. `storage_disposition` always
+keeps `jingle-library`.
+
+## Cut a clip from a delivery
+
+`python -m replay.clip build` cuts one clip out of a finished delivery movie and carries everything
+the viewers draw onto the clip's clock. Nothing is burned into the movie.
+
+```bash
+uv run python -m replay.clip build DELIVERY-MOVIE \
+  00:08:54.075-00:09:02.057 00:08:06.093-00:08:13.975 00:08:17.223-00:09:53.639 \
+  --out EDITS-DELIVERIES/<clip>/delivery \
+  --stand-in ~/Downloads/stand-in.png --stand-in-window 00:09:00.167-00:09:39.045 \
+  --countdown three.png two.png one.png --countdown-window 00:08:56.700-00:08:59.748
+```
+
+- Ranges and windows are delivery times. Each join fades to black (`--dip`, 0.5 s), holds the screen off for 1 s, then fades in.
+- Beside `<movie stem>-clip.mp4` it writes `.captions.json` (the delivery plan's titles and icon
+  spans moved onto the clip), `.caption-edits.json` (stand-in windows and countdown), `.srt`, the
+  images those files name, and `.clip.json` with the ranges so the clip can be rebuilt exactly.
+- Rebuild by reading `.clip.json` and running the same command again; never re-derive ranges by hand.
+- The human title corrections are baked into the clip plan, so the clip edits keep empty
+  `titles`/`added`: repeating them would apply twice on load and refuse the whole plan.
+  Icon spans follow the native run rule (`CaptionEdits.spans`), keeping the delivery's boxes.
+- Verify with `edits/work/massage-clip-verify/check_clip.py` (exit 0 means the clip's
+  titles, icons, layout, subtitles and frames match the original delivery).
+- The clip folder needs a movie named `..._JST_<folder name>-review.mp4` (or `<folder name>.mp4`) for
+  the viewers to list it.

@@ -115,10 +115,19 @@ do this before the upload so the web viewer gets the new summary too.
 
 The web viewer and the Mac TranscriptViewer draw the plan over the video with the
 shared style-20 renderer (`native/caption-render`, product `CaptionRender`, and its
-web port). Captions start off when `burned` is true and on otherwise; the viewer
-also offers the nameplate, the gradient (off = the top colour alone) and the two
-colours. The Mac viewer exports ordered ranges with captions burned through the
-same `CaptionRender` export API as `caption-burn`.
+web port). Captions start off when `burned` is true and on otherwise. The Mac
+viewer also offers the nameplate, the gradient (off = the top colour alone), the
+two colours, and the shadow: on by default in black, with an editable colour,
+offset, blur and opacity. That look is saved per video and restored when the
+video is opened again. The Mac viewer exports ordered ranges with the shown
+colours and shadow burned through the same `CaptionRender` export API as
+`caption-burn`.
+
+The shadow is the glyphs blurred by a Gaussian, moved down and scaled by its
+opacity, drawn behind the black rim. A colour other than black tints that layer;
+opacity 0 draws none. The plan's `shadowOffsetY`, `shadowSigma` and
+`shadowOpacity` are the defaults, and the viewer's or `caption-burn`'s values
+replace them for that output only: the plan file is not rewritten.
 
 ## Burning captions on demand
 
@@ -142,6 +151,8 @@ caption-burn MOVIE PLAN OUTPUT.mp4 [--range START:END]... [--no-nameplate]
   [--nameplate-font FONT] [--no-gradient] [--top #RRGGBB] [--bottom #RRGGBB]
   [--codec h264|hevc] [--over-burned] [--layout FILE]
   [--mode plan|aboveFace|bottom|top|center] [--offset-x PX] [--offset-y PX]
+  [--shadow-colour #RRGGBB] [--shadow-offset-y PX] [--shadow-blur PX]
+  [--shadow-opacity 0...1] [--no-shadow]
   [--speaker ID]... [--hide-speaker ID]...
 ```
 
@@ -170,6 +181,10 @@ caption-burn MOVIE PLAN OUTPUT.mp4 [--range START:END]... [--no-nameplate]
 - `--no-gradient`: a single fill in the top colour.
 - `--top` and `--bottom`: replace the gradient colours. The plan's colours are
   used otherwise.
+- `--shadow-colour`, `--shadow-offset-y`, `--shadow-blur` and
+  `--shadow-opacity`: replace every caption's shadow; omitted values keep the
+  plan's (style 20 at its 88 px reference: black, 16 px below, 8 px blur, 0.8
+  opacity). `--no-shadow` draws none. See "Viewers" for how the shadow is drawn.
 - `--codec`: `h264` (default) or `hevc`. Video is tagged BT.709, at about
   9 Mbit/s for 1080p30. Audio is the movie's own audio, re-encoded as 48 kHz
   stereo AAC. The `moov` atom is at the front, so QuickTime opens the file.
@@ -241,6 +256,55 @@ Rules:
 - Check the JSON report (frames, ranges, duration) and play or decode the
   result before reporting it.
 - Record why the captioned copy was made beside it.
+
+### A clip's burned delivery: always Compressor's MP4
+
+A clip's burned version is made by `python -m replay.burned_clip CLIP.mp4 [--music TRACK]
+[--music-window START END] [--music-silence START END]... [--music-fade SECONDS]
+[--work WORK_ROOT]` (user, 2026-11-08; silences and fades, 2026-11-10). The rules:
+
+- **The burned delivery is Compressor's MP4.** It is
+  `<root>/<label>-burned/delivery/<stem, label-burned>.mp4`, never caption-burn's own movie and never
+  a QuickTime movie ("常に burned では mp4エンコード済みの内容が出力されるように").
+- **The BGM is written only here.** A clean clip holds its voice alone, and the viewers draw its
+  captions and play their own BGM. A requested BGM goes into the sound only in the burned version
+  ("BGMは burned になるまでは書き込まない").
+
+The steps:
+
+1. caption-burn draws the plan (the viewers' renderer).
+2. With `--music`, `replay.music_loop` loops the track to the clip in whole bars. It is mixed at
+   the Viewer's automatic gain: the voice's audible level -12 dB against `loudness` in the track's
+   `track.json`. Each `--music-silence START END` makes the BGM exactly zero between those seconds,
+   with a linear fade out over the `--music-fade` seconds before START and a fade in over
+   the same length after END (default 2.5 s); the voice is untouched.
+3. Picture and PCM sound go to Compressor with **Replay Burned MP4 H264 v1**, under the
+   `compressor-leases` lease.
+4. The MP4 must keep the clip's frame size and frame count, and be an MP4 (brand mp42/mp41/isom)
+   with sound.
+5. The SRT from the plan and `.bgm.json` go beside it: the track's file name, or `""` when there is
+   no music. The burned sound is final, so the viewers add no BGM.
+6. **A 720p copy for X** (user, 2026-11-14). X serves at most 720p, so a clip larger than 720 on
+   its short side also gets `<stem>.720p.mp4` beside the delivery. Compressor encodes it in the
+   same batch as the delivery, at the same time, with the preset copied and only its frame size
+   changed. The size has to change in both `<bounds>` and `<automatic>`: if only `<bounds>`
+   changes, Compressor keeps the source size. The stem does not end in `-review`, so neither the
+   Mac nor the web viewer takes it for the delivery.
+
+`--work` moves the intermediate work root; point it at the approved external scratch when the
+start disk is below its free-space floor.
+
+The preset was made in Compressor's own UI, by プリセットを追加 → 新規プリセット… → フォーマット
+MPEG-4. It has H.264 at the source's frame size and rate, an automatic data rate (14.7 Mbit/s on a
+1080x1920 clip) and AAC 48 kHz stereo at 128 kbit/s. Compressor keeps it in
+`~/Library/Group Containers/PTN9T2S29T.com.apple.videoProApps/Library/Application Support/Compressor/Settings/`.
+
+Two things to know about Compressor here:
+
+- It writes a new preset to that folder only when it quits. Quit it normally, with no job
+  running, before the CLI can use the preset.
+- Its built-in presets cannot write `.mp4`. The QuickTime-encoder presets (YouTube, Website
+  Sharing) write `.mov`, and Apple Devices writes `.m4v`.
 
 ## How a title's text appears
 
@@ -431,13 +495,16 @@ frame size:
 Another size takes the row nearest in aspect (the smaller on a tie), scaled to its width and
 rounded to whole pixels.
 
-- **Plan:** `safeLeft` and `safeRight` are optional integers that come together: each at least 0,
-  and their sum below `width`. `replay.caption_plan` writes them. Readers accept a plan without
-  them and change nothing for it.
+- **Plan:** `safeLeft`/`safeRight` and `safeTop`/`safeBottom` are optional integer pairs that
+  each come together: every margin at least 0, each pair's sum below `width`/`height`.
+  `replay.caption_plan` writes all four. Readers accept a plan without a pair and change nothing
+  for it.
 - **Lines:** a title's line breaks are made once, by paging, at the width the margins leave (972 px
   at 1080x1920). Readers draw the breaks they are given.
 - **Position:** after the clamp above, a title that is not left-aligned moves so that its block
-  lies between the margins, and a block wider than they leave sits in their middle:
+  lies between the side margins, and a block wider than they leave sits in their middle; a block
+  keeps the same distance from the top and bottom margins (a tenth of the height each where the
+  plan has none, `replay.caption_safe_zone.safe_vertical`):
 
   ```
   w     = widest line of (0.6 em per ASCII character, 0.5 em per U+FF61-FFDC, 1 em per other
@@ -445,11 +512,15 @@ rounded to whole pixels.
   low   = safeLeft - W/2
   high  = W/2 - safeRight
   x     = (high - low <= w) ? (low + high) / 2 : max(low + w/2, min(x, high - w/2))
+  box   = 1.5 em + (lines - 1) * 1.16 em
+  top   = max(safeTop, min(top + offsetY, H - safeBottom - box))
+  y     = H/2 - (top + 24 + 1.16 em)
   ```
 
   It is an estimate, so every reader gets the same doubles with no font installed. The web viewer,
   `CaptionPlacement.swift` (TranscriptViewer and `caption-burn`) and `replay.caption_layout_file`
-  implement it alike.
+  implement it alike. A title with an `alignment` keeps its own x, so the CLI's `check` reports
+  it if that block leaves a side margin.
 - Readers built before these keys refuse a plan with them (the native decoder refuses unknown
   keys), so rebuild TranscriptViewer and `caption-burn` before relying on a new plan.
 
@@ -461,7 +532,12 @@ rounded to whole pixels.
 .venv/bin/python -m replay.caption_position set MOVIE --mode aboveFace --offset-y -40
 .venv/bin/python -m replay.caption_position set MOVIE --mode bottom --margin 160
 .venv/bin/python -m replay.caption_position resolve MOVIE [--titles]     # basis counts
+.venv/bin/python -m replay.caption_position check MOVIE                  # exits 1 on an escape
 ```
+
+`check` lists the resolved titles whose block still leaves the plan's side margins (a title with
+its own `alignment` keeps its x) and prints `{"escapes": 0, "titles": []}` when every block
+fits. Run it on a delivery whose captions were reported inside a safe zone.
 
 `set` keeps every option it is not given. Each new or changed sibling is a web-viewer data
 change on the next sync.
@@ -469,7 +545,10 @@ change on the next sync.
 ## Multiple speakers
 
 Multiple speakers use the same plan, the same Viewer drawing and the same `caption-burn` path
-as one speaker. Version 1 and single-speaker behaviour do not change. The fixtures are:
+as one speaker. Version 1 and single-speaker behaviour do not change. Landscape YouTube edits build the
+plan in `replay.youtube_render`; a vertical edit over a fixed still of its speakers builds it in
+`replay.multi_speaker_still` with `speaker_caption_plan.Geometry` (columns at the top), as in
+[two speakers over a fixed still](operations.md#two-speakers-over-a-fixed-still-multi-speaker-configjson). The fixtures are:
 
 - `tests/fixtures/caption-plan-v2.json`
 - `caption-layout-v2.json`
@@ -497,7 +576,9 @@ these fixtures.
 4. **Position.** Fixed lanes at the bottom. The builder writes them as each title's planned
    `x`/`y`. Layouts can move them per speaker.
 5. **Unassigned speech.** A title with no speaker is grey, centred, and stacked when it
-   overlaps another one in time. It never gets an identity.
+   overlaps another one in time. It never gets an identity. Exception: a fixed-still vertical edit whose config sets
+   `overlaps` separates the voices and gives both speakers their words at once (user,
+   2026-11-12; [two speakers over a fixed still](operations.md#two-speakers-over-a-fixed-still-multi-speaker-configjson)).
 6. **Names.** No names are burned in. Speakers are told apart by colour. The viewers show
    chips.
 7. **`<transcript>.speakers.json`.** It stays, for web compatibility. It is derived from the
@@ -521,6 +602,10 @@ list in lane order, left to right:
 - `colorTop` and `colorBottom`: `#RRGGBB`.
 - `laneX`: the lane's Motion anchor x, finite, with the origin at the canvas centre.
 - `icon` and `iconSha256`: optional, and given together or not at all.
+- `faceLaneX`: optional, finite. The Motion x of the speaker's face when it is not over the
+  lane (a clip's columns): `aboveFace` bands use it instead of `laneX`.
+- `iconBox`: optional, only with `icon`. `[x, y, width, height]` in whole canvas pixels, origin
+  top left, width and height at least 1 (see "Speaker icons").
 - Version 2 needs at least two speakers. One speaker is a version 1 plan.
 
 Titles keep the version 1 keys:
@@ -529,7 +614,8 @@ Titles keep the version 1 keys:
 - `startFrame` never decreases along `titles`.
 - Titles of one speaker never overlap.
 - Titles of different speakers may overlap.
-- Unassigned titles may overlap each other. They are stacked (step 4 below).
+- Unassigned titles may overlap each other. They are stacked (step 4 below), as are
+  speakers' titles that a layout mode moves onto the same `x`.
 - The `style` colours are the unassigned colours: grey `#E4E4E4` over `#C8C8C8`.
 
 The builder writes each title's lane base position unstacked:
@@ -573,7 +659,7 @@ floor:
    - **Version 1 faces**: the version 1 rule for every title. That is, `faceCount == 1` and
      `score >= minScore`.
    - **Version 2 faces, title with a speaker `s`**:
-     - Lane centres are `cx = W/2 + laneX`.
+     - Lane centres are `cx = W/2 + (faceLaneX ?? laneX)`.
      - The speakers sorted by `laneX` split the canvas into bands at the midpoints between
        neighbouring centres. The outer bands are open-ended. A midpoint belongs to the right
        band.
@@ -588,16 +674,27 @@ floor:
    - From there `inside`, `held`, `face` and `plan` work as in version 1.
 3. **Each title's `placed`** is computed with its options, including `offsetY` and the canvas
    clamp, as in version 1.
-4. **Stacking.** This step applies to unassigned titles in a version 2 plan only. Take them in
-   plan order:
-   - `base = placed + box` and `height = box`.
-   - `active` is the unassigned titles already stacked whose `endFrame > startFrame`.
-   - The candidates are `{base} ∪ {other.top − 12 for other in active}`, sorted descending.
-   - The chosen `bottom` is the first candidate `c` that, for every `other` in `active`,
-     meets `c <= other.top − 12` or `c − height >= other.bottom + 12`. If no candidate
-     meets that, the last candidate is used.
-   - Then `placed = bottom − box`, with no clamp afterwards. This is
-     `speaker_subtitles._LaneStack`.
+4. **Stacking.** This step applies to a version 2 plan only. Titles stack within a group:
+   - Unassigned titles form one group.
+   - A speaker's titles, when that speaker's `mode` is not `plan`, share a group with every
+     other such title at the same plan `x`. In `plan` mode a speaker's titles do not stack.
+
+   Take the titles of a group in plan order:
+   - The title's icon reach: the `iconSpans` entry of its speaker whose frames hold the title's
+     `startFrame` reaches `above = max(0, top − span.y)` and
+     `below = max(0, span.y + span.height − top − box)` beyond the title's plan box, where `top`
+     is the plan box's top. Without such a span both are 0. A span moves with its title, so this
+     keeps the icons, and the names under them, apart too.
+   - `own = placed + box + below` and `height = box + above + below`.
+   - `active` is the group's titles already stacked whose `endFrame > startFrame`.
+   - The candidates are `{own} ∪ {other.top − 12} ∪ {other.bottom + 12 + height}` over
+     `active`.
+   - A candidate `c` is clear when, for every `other` in `active`, `c <= other.top − 12` or
+     `c − height >= other.bottom + 12`. It is shown when `height <= c <= H`.
+   - The chosen `bottom` is the clear, shown candidate nearest `own`; on a tie, the higher
+     one (the smaller `c`). With no shown candidate it is the highest clear one.
+   - Then `placed = bottom − below − box`, with no clamp afterwards. The stacked extent is
+     `bottom − height` to `bottom`.
    - The title's `basis` is unchanged.
 5. **Result.** `y = H/2 − (placed + 24 + 1.16·size)`, and
    `x = clamp(title.x + offsetX, −W/2, W/2)`.
@@ -617,8 +714,46 @@ is drawn.
   - At 1920x1080 this gives an 86 px icon with a 2 px ring, 22 px above the bottom edge,
     centred on the lane. It sits below the bottom-lane captions, whose box ends `margin`
     (120) above the edge.
+- **Own box (`iconBox`).** A speaker with `iconBox` has its icon file drawn as it is, scaled
+  into that box: no disc and no ring are added (the file carries its own shape and any name).
+  Its placement has `ring: 0` and a `height`. `replay.multi_speaker_still` uses it for rows of
+  captions: each row's icon, a disc ringed in the speaker's colour, at the left of that
+  speaker's left-aligned captions; the box keeps room below the disc for the name, which the
+  edits' `label` draws live (see "Caption edits").
+- **Logo.** The edits' `logo` is drawn as one more placement (key `#logo`) in its own box, after
+  the icons, and their `banner` (a text logo) with the captions' renderer. Neither icons, names
+  nor logos are ever drawn into the delivery or its still; `caption-burn` draws them unless
+  `--no-nameplate` is given, and the Viewer's and web viewer's アイコン表示 switch shows them.
 - **When.** The icon shows for the whole movie, like the nameplate. It does not follow the
   layout: icons stay at the bottom edge whatever `mode` the captions use.
+  - The exception is the optional version 2 key `iconsHidden`: `[[startFrame, endFrame], ...]`,
+    in order, inside the movie.
+  - On those frames no speaker icon or name is drawn, for example over a clip's footage taken
+    from another movie. The nameplate, the title logo and the text logo still are.
+  - `caption_plan.hide_icons(plan, spans)` writes the key and centres every title wholly inside
+    a span (`x` 0, no `alignment`), using the room the icons left.
+  - Every renderer follows it:
+    - The web viewer: `showsIcons`.
+    - The Viewer and `caption-burn`: `CaptionPlan.showsIcons(at:)`. They draw a second
+      underlay without the icons (`CaptionExport.export(iconless:)`).
+- **Spans (`iconSpans`).** The optional version 2 key `iconSpans`:
+  `[{"speaker": ID, "box": [x, y, width, height], "startFrame": F, "endFrame": E}, ...]`.
+  - A plan with it draws its speakers' icons only there and then: each span draws its speaker's
+    icon file in `box` as an `iconBox` icon does (with the live name under it), on frames
+    `startFrame` to `endFrame` (exclusive). The speakers' own icons are not drawn.
+  - `replay.face_columns_clip` writes one span per run of a speaker's titles in one caption
+    slot, so an icon shows only while its speaker's captions do (user, 2026-11-14).
+    A multi-speaker still does not do that: speakers who talk at once keep overlapping titles.
+  - A span follows its titles: where a layout, a caption edit or `aboveFace` moves a title, the
+    span's piece over that title moves by the same amount in the Viewer, its export and
+    `caption-burn` (`CaptionIconSpan.following`). The web viewer still draws the plan's boxes.
+    `replay.face_columns_clip` also writes `<stem>.faces.json` (version 2) and each column
+    speaker's `faceLaneX`, so `aboveFace` works on its clips.
+  - The speaker has an `icon`; the box is whole pixels, width and height at least 1; the frames
+    are inside the movie. `iconsHidden` does not hide spans.
+  - Every renderer follows it: the web viewer (`spanIcons`), the Viewer, its export and
+    `caption-burn` (`CaptionSpeakerIcons.spanIcons`, drawn with the captions by
+    `CaptionOverlay.spanIcons`).
 - **Hiding.**
   - A hidden speaker (`--hide-speaker`, or not among `--speaker`) has its icon hidden too.
   - `--no-nameplate` turns off the nameplate and every speaker icon at once.
@@ -630,11 +765,93 @@ is drawn.
 - **Files.** Each icon file sits beside the plan and is refused unless its SHA-256 matches
   `iconSha256`.
 - **In Swift:**
-  - `CaptionSpeakerIcons.placements(plan)` returns the squares.
+  - `CaptionSpeakerIcons.placements(plan)` returns the squares (an `iconBox` placement has a
+    `height`).
   - `CaptionSpeakerIcons.bitmap(plan, icons:showing:)` draws the full-canvas layer.
   - `CaptionUnderlay.bitmap(nameplate:icons:…)` combines the nameplate and the icons.
   - `CaptionOverlay(…, underlay:)` takes the combined layer, and `CaptionExport.export` takes
     it through its `nameplate` parameter.
+
+### Caption edits (`<stem>.caption-edits.json`, TranscriptViewer's 字幕を編集)
+
+The Mac viewer's 字幕を編集 button saves any plan's edits beside it (one speaker or several;
+a plan without speakers takes the title text, text logo and margins, and its block moves by the
+captions' own 位置 instead of `offsetX`/`offsetY`); the plan itself is never rewritten. `CaptionEdits` (CaptionRender) applies them whenever the plan is read
+(TranscriptViewer, caption-burn), and the web catalog inlines them as the plan's `edits`, which
+`public/captions.js` applies the same way. TranscriptViewer flushes a
+`<stem>.caption-edits.recovery.json` to the device before replacing the edits file. The next read
+restores that copy when the edits file is missing, unreadable, or older. Do not delete the
+recovery file as a leftover. Lengths are canvas pixels, y down.
+
+```json
+{"version": 1, "offsetX": 0, "offsetY": 0, "spacing": 0,
+ "titles": [{"startFrame": 10, "speaker": "left", "text": "こんにちは",
+             "newText": "やあ", "newSpeaker": "right"}],
+ "icons": {"left": {"dx": 0, "dy": 0, "scale": 1}},
+ "logo": {"image": "movie.logo-0123456789ab.png", "imageSha256": "…", "box": [142, 48, 796, 400]},
+ "label": {"share": 0.18},
+ "banner": {"text": "お泊りオフコラボ", "x": 0, "top": 48, "style": {"fontName": "…", "fontSize": 104, "…": "…"}},
+ "safeLeftPercent": 5, "safeRightPercent": 5}
+```
+
+- A title edit names its plan title by `startFrame`, `speaker` (absent for unassigned) and
+  `text`; one the plan does not have is ignored. `removed: true` hides that title. `newText` replaces the text (onsets as for a
+  part, below); `newSpeaker` moves it to that speaker's lane x and usual y. `dx`/`dy` (whole
+  pixels, y down) move that one title from its place (the Viewer's 字幕の左右/字幕の上下), and
+  caption-burn draws the move too.
+- A title edit's `parts` (`[{"text", "speaker", "startFrame", "endFrame", "dx", "dy"}]`)
+  replace the title with captions of their own, ignoring `newText`/`newSpeaker` (the Viewer's
+  再生位置で分割 splits after a chosen grapheme at the playhead). `added` lists captions
+  inserted where nothing was recognised (再生位置に字幕を挿入, two seconds or until the
+  speaker's next title). Each such caption has text and a start before its end, shows until
+  before `endFrame`, and sits at its title's place when its speaker stays, else at the place of
+  that speaker's title nearest in time, moved by `dx`/`dy` (pixels, y down). Edited text never
+  has its onsets spread evenly: a run of its title's text keeps the title's onsets, else the
+  unchanged first and last graphemes keep theirs, and any other grapheme follows the one before
+  at the title's own pace (none when it shows whole; an inserted caption takes that of the
+  speaker's typing title nearest in time, else none), never past the next kept one; the whole is
+  moved so its first grapheme shows at its start (a moved start moves every onset) and none after
+  its end. Titles are ordered by start frame, then plan order (inserted ones last), then part
+  order; one speaker's captions still never overlap. If an edit would make them overlap, the
+earlier caption ends where the later one starts (a caption left with no frames is dropped).
+- `typeOn` (字幕アニメーション, per movie): `false` shows every caption whole from its start;
+  absent keeps the plan's onsets. Two-speaker stills write `false`.
+- `offsetX`/`offsetY` move every title and `iconBox` (the whole block of rows); `spacing` is
+  added between one speaker's row and the next, in the table's order.
+- `icons` moves (`dx`, `dy`) and scales (`scale`, 0 to 4, from the box's top left) a speaker's
+  `iconBox`; the name drawn in the icon file scales with it.
+- `icons[id].image` with `imageSha256` replaces a speaker's icon file (a file beside the plan,
+  refused when its SHA-256 differs). The Viewer copies a chosen image beside the movie as
+  `<stem>.<role>-<sha12>.<ext>`.
+- `logo` is `{"image", "imageSha256", "box": [x, y, w, h]}`: a picture beside the plan drawn in
+  that box (Viewer 画像を選ぶ…, x/y/幅). None is set by default; `replay.multi_speaker_still
+  render` writes one from the config's `captions.logo`.
+- `banner` is a text logo shown for the whole movie: `text` drawn by the captions' renderer in
+  `style` (a whole plan style, so every reader draws it as a caption), its block centred `x`
+  from the canvas centre with its top at `top`. The Viewer edits its text, font, size (outlines
+  and shadow scale with it), colours, outlines, shadow and place with the same controls as the
+  names. `replay.multi_speaker_still render` writes it from the config's `captions.banner` and
+  starts the rows below it, as near the centre as they fit above the characters.
+- `safeLeftPercent`/`safeRightPercent` (both or neither, 0 to 40, as the native app's
+  `safe_left_percent`) replace the plan's `safeLeft`/`safeRight`; left-aligned titles and icon
+  boxes move with the left margin. Line breaks are made when the plan is written (paging at the
+  width the margins leave), so a changed margin moves the text but breaks lines anew only when
+  the delivery's plan is written again. The Viewer's 字幕 panel sets them (セーフゾーン) and
+  shows them as bands over the movie (帯を表示, never exported); 左右を連動 (on by default)
+  moves both sides together.
+- `safeTopPercent`/`safeBottomPercent` (each on its own, 0 to 40, in percent of the height) are
+  top and bottom guide bands drawn with the side ones in the Viewer; they never move captions and
+  never reach the plan file. A movie without them shows the Viewer's default, 5.4 % top and 0 %
+  bottom (the top band reaches the middle of the top caption of youtube-rFIx2h_yonE-probe-d);
+  its 既定値で設定 also sets the sides to 7.5 %.
+- `label` draws each boxed icon's speaker name under the disc, live:
+  `{"share": 0.18, "fontName", "colorTop", "colorBottom", "keyline", "whiteBorder", "rim",
+  "shadowOpacity"}` (all but `share` optional). `share` is the name's size as a part of the
+  icon's width; every length of the caption style scales with it, and colours default to the
+  speaker's. The web viewer draws names in the caption font.
+- Edits that would break the plan (two titles of one speaker at once) are refused on save; a
+  bad font name or a file that is not an image is refused too. 編集をすべて消す keeps the logos,
+  label and margins.
 
 ### Viewer, caption-burn and colours
 
@@ -688,7 +905,9 @@ version 1. Its inputs are:
   - The multi-speaker cues already grow a text stage by stage, as in こん → こんば → こんばんは.
   - A speaker's cue that starts exactly where the previous cue of that speaker ends, and leads
     with that cue's whole text, extends the same title.
-  - Each grapheme appears on the first frame of the stage that shows it.
+  - A stage reveals the graphemes it adds across its own speech, from its first frame up to the
+    first frame of the stage that follows: a word of several characters is not one instant (the
+    burned path spreads a token's graphemes the same way).
   - A cue shows from frame `ceil(start·rate)` up to, but not including, frame `ceil(end·rate)`,
     as libass shows it.
   - A title that no frame shows is left out, and the CLI reports how many were left out.

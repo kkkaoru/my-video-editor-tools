@@ -23,6 +23,7 @@
 | Acquisition and completion records | `acquire.py`, `jobs.py` | corresponding `test_*.py` |
 | Requested YouTube intake, disk relief, watcher and step progress | `youtube_intake.py`, `disk_relief.py`, `recording_queue.py`, `recording_watch.py`, `recording_progress.py` | corresponding `test_*.py`, `test_youtube_requests.py` |
 | Per-recording edit config and required-stage gate | `edit_completion.py`, `delivery.py` | `test_edit_completion.py`, `test_delivery.py` |
+| Per-recording caption density and audio analysis | `media_analysis.py`, `recording_steps.py` (`analysis`) | `test_media_analysis.py` |
 | Scoped storage and media transfer | `core.py`, `download.py`, `media.py` | corresponding tests and `test_ffmpeg.py` |
 | Optional capture/import | `addon.py`, `api.py`, `android_log.py` | corresponding `test_*.py` |
 | Setup and publication policy | `scripts/`, `.gitleaks.toml`, `pyproject.toml` | `test_bootstrap.py`, `test_publication.py` |

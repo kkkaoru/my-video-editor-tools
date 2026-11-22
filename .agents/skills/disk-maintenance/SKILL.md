@@ -75,6 +75,12 @@ that conflict. Hold only the affected action and continue independent work.
 4. Measure volume free space afterwards and report attempted/succeeded/held items.
    Distinguish removed logical allocation from the observed free-space increase;
    hardlinks, APFS clones/snapshots and concurrent jobs can change the result.
+5. A step's intermediate can be the *chosen* input of a later step even when a sibling looks
+   like the default: the de-esser trials (`voice-deesser-v1`, `-4db`, `-2db`) are all referenced
+   by the `cut-plan` lineage of whichever depth won, so a deleted trial breaks `cut-plan` with a
+   missing-path error (2026-11-11). Read the consuming step's config/receipt before deleting
+   trials, and regenerate them by re-running the producer (`voice-repair`) — it recreates the
+   missing variants and writes its receipt again.
 
 `python -m replay.disk_relief --apply --watch` is the standing deletion the user ordered on
 2026-11-05 (autonomous, nobody reviews it, new kept over old, R2 is the backup). It removes old

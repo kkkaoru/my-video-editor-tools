@@ -187,7 +187,7 @@ MP4の埋込み字幕は同時表示する字幕の集合を元のSRT境界で�
 ASR区間は推定値であり、選択・全編デコードの成功だけで表記や話者の正しさが
 証明されるわけではありません。
 
-話者分離は Nemotron 3.5 Transcribe の話者部分を使います。16kHzモノラルPCM WAVを `uv run --locked python -m replay.speaker_turns input.wav diarization.json` で解析します（文字起こしアプリのパッチ済み `nemo-speech serve`、`edits/models/nemotron-3.5-speaker/` の201MBエンコーダー、アプリのゼロ重みデコーダー代用）。話者時刻を推定しますが、話者番号と画面内の人物の対応や重なった声の文字起こしを自動で確定するモデルではありません。画面上の位置まで検証された `start,end,speaker,text` CSV（`speaker` は `left` / `middle` / `right`、判定不能な箇所は `unassigned` として灰色表示）に対して `uv run --locked python -m replay.speaker_subtitles cues.csv captions.ass --srt captions.srt` で、1920×1080向けの紫・緑・水色＋白縁取りのASSと、TranscriptViewer向けの重複発話を保持したSRTを作れます。検証できない語は `replay.diarized_words` が推測で話者に割り当てません。SRTと同名のMP4を編集ライブラリに配置した場合に限りTranscriptViewerが読み込みます。字幕焼き込みには libass 対応の `ffmpeg-full` が必要です。
+話者分離は Nemotron 3.5 Transcribe の話者部分を使います。16kHzモノラルPCM WAVを `uv run --locked python -m replay.speaker_turns input.wav diarization.json` で解析します（文字起こしアプリのパッチ済み `nemo-speech serve`、`edits/models/nemotron-3.5-speaker/` の201MBエンコーダー、アプリのゼロ重みデコーダー代用。手順は [operations](docs/operations.md#two-speakers-over-a-fixed-still-multi-speaker-configjson)）。話者時刻を推定しますが、話者番号と画面内の人物の対応や重なった声の文字起こしを自動で確定するモデルではありません。画面上の位置まで検証された `start,end,speaker,text` CSV（`speaker` は `left` / `middle` / `right`、判定不能な箇所は `unassigned` として灰色表示）に対して `uv run --locked python -m replay.speaker_subtitles cues.csv captions.ass --srt captions.srt` で、1920×1080向けの紫・緑・水色＋白縁取りのASSと、TranscriptViewer向けの重複発話を保持したSRTを作れます。検証できない語は `replay.diarized_words` が推測で話者に割り当てません。SRTと同名のMP4を編集ライブラリに配置した場合に限りTranscriptViewerが読み込みます。字幕焼き込みには libass 対応の `ffmpeg-full` が必要です。
 
 ### TikTok縦動画の字幕位置と色
 
@@ -307,9 +307,18 @@ uv run replay refresh-session --login
   文字起こしのある区間だけ表示し、境界をまたぐ発話は開始時刻の区間に含めます。
   区間時刻をクリックすると、その10分区間の先頭から再生します。
 - 左の動画一覧を右クリック → **Reveal Finder** で、その動画をFinder内で選択表示します。
+- 左の動画一覧は上部の切り替えで **配信日** か **ファイル作成日**（動画ファイルの作成日時）の
+  **新しい順／古い順** に並べ替えます。選んだ並び順は次回起動時も維持し、日時の分からない動画
+  （R2にだけある動画の作成日など）は常に末尾です。「新しい順にすべて要約」の処理順は変わりません。
+- 「検索」は既定で **すべての動画** の発話を探します。「この動画」に絞り込めます。
 - 動画プレーヤーは画面上部に固定され、下の内容をスクロールしても隠れません。プレーヤーの
   **ピクチャ・イン・ピクチャ**ボタンで、動画を独立した常に手前のウインドウに出せます。
-- 下部は「要約」「認識結果」「切り抜き」のタブで切り替えます。切り抜きは既定でループ再生します。
+- 下部は「要約」「認識結果」「切り抜き」「書き出し」のタブで切り替えます。切り抜きは既定でループ再生します。
+  「要約」と「認識結果」は見出し横のボタンで別ウィンドウに開けます。要約を別ウィンドウで開いている間、
+  タブには要約を出さず（要約の生成を二重に走らせないため）、ウィンドウを閉じると戻ります。
+- 再生位置（msまで）は再生速度の左に表示し、クリックするとその時刻をコピーします。タイムラインには
+  動画の音量と文字認識の密度を表示し、クリックでその位置へ移動します。書き出す範囲をドラッグで
+  選ぶ帯は「書き出し」タブにだけ表示します。
 
 AI要約には **macOS 26以降・Apple Intelligence対応Mac・Apple Intelligenceの有効化と
 日本語対応モデルの準備完了**が必要です。利用できない理由や生成失敗は画面に表示し、
