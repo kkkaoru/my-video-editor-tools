@@ -7,6 +7,8 @@ Rules mirror TranscriptCatalog/CandidateSelection (subset, fail-closed):
  2. Otherwise a canonical `<stamp>_JST_<folder>-review.mp4` under a `delivery`
     directory with a same-stem .srt/.csv beside it; superseded deliveries
     (evidence/superseded/*.json path+size match) are excluded.
+ 3. A folder holding a `web-local-only` file (a local verification movie the Mac viewer
+    still lists) is never published.
 Outputs data/catalog.json plus data/<id>.json (cues + saved summary) and, for a delivery with
 a caption plan, data/<id>.captions.json.
 Stdlib only. Never writes outside the given output dir.
@@ -319,6 +321,18 @@ def caption_plan(transcript_path, movie_name, vid, out, issues):
         tops = caption_face_tops(stem, plan, layout)
         if layout is not None:
             plan["layout"] = layout
+        # The viewers' edits beside the plan (CaptionEdits), applied by public/captions.js.
+        edits = Path(os.path.dirname(p), Path(plan["movie"]).stem + ".caption-edits.json")
+        if edits.is_file():
+            plan["edits"] = json.loads(edits.read_text(encoding="utf-8"))
+            # Its replaced icons and title logo, inlined once checked like the plan's icons.
+            images = list(plan["edits"].get("icons", {}).values()) + [plan["edits"].get("logo")]
+            for owner in filter(lambda item: item and "image" in item, images):
+                image = Path(os.path.dirname(p), owner["image"]).read_bytes()
+                if hashlib.sha256(image).hexdigest() != owner["imageSha256"]:
+                    raise ValueError(f"{owner['image']} does not have its recorded SHA-256")
+                kind = "jpeg" if owner["image"].lower().endswith((".jpg", ".jpeg")) else "png"
+                owner["imageData"] = f"data:image/{kind};base64," + base64.b64encode(image).decode()
         if tops is not None:
             plan["faceTops"] = tops
     except (OSError, ValueError, KeyError, TypeError) as e:
@@ -359,6 +373,9 @@ def candidate_selection(folder, library):
     if digest != rec["transcriptSha256"]:
         raise ValueError("candidate-selection: transcript hash mismatch")
     return target, transcript, True
+
+
+LOCAL_ONLY = "web-local-only"  # marker: the folder stays off the web catalog
 
 
 def canonical_deliveries(folder, name, roots=()):
@@ -445,10 +462,14 @@ def find_original(folder, name, youtube_originals, roots=()):
     if name.startswith("youtube-") and youtube_originals:
         import glob as g
 
-        hits = g.glob(os.path.join(youtube_originals, f"*_youtube-{name[8:]}/*"))
-        media = [h for h in hits if h.lower().endswith((".mp4", ".mkv"))]
-        if len(media) == 1:
-            return media[0]
+        # A variant folder (`youtube-<id>-columns`, `-burned`, `-clip-…`) belongs to the same
+        # original: its id is the longest one an originals folder names.
+        parts = name[8:].split("-")
+        for cut in range(len(parts), 0, -1):
+            hits = g.glob(os.path.join(youtube_originals, f"*_youtube-{'-'.join(parts[:cut])}/*"))
+            media = [h for h in hits if h.lower().endswith((".mp4", ".mkv"))]
+            if len(media) == 1:
+                return media[0]
     return None
 
 
@@ -498,6 +519,8 @@ def main():
         for name in sorted(os.listdir(root)):
             folder = os.path.join(root, name)
             if not os.path.isdir(folder) or not name.startswith(("replay-", "youtube-")):
+                continue
+            if os.path.exists(os.path.join(folder, LOCAL_ONLY)):
                 continue
             try:
                 sel = candidate_selection(folder, root)

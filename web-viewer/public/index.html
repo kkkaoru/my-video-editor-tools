@@ -552,7 +552,7 @@ function syncCaptions() {
   $("#capSpeakers").hidden = !active || !plan.speakers;
   if (!active) { captions.overlay?.stop(); captions.overlay = null; player.controlsList?.remove("nofullscreen"); return; }
   const settings = module.readSettings(captionStore, v.id, plan);
-  $("#capShow").checked = settings.captions; $("#capIcon").checked = settings.icon; $("#capIconLabel").hidden = !plan.nameplate && module.speakerIcons(plan).length === 0;
+  $("#capShow").checked = settings.captions; $("#capIcon").checked = settings.icon; $("#capIconLabel").hidden = !plan.nameplate && !plan.banner && module.speakerIcons(plan).length === 0;
   $("#capGradient").checked = settings.gradient; $("#capTop").value = settings.top.toLowerCase(); $("#capBottom").value = settings.bottom.toLowerCase();
   $("#capBottomLabel").hidden = !settings.gradient;
   if (plan.speakers) renderSpeakerChips(plan, settings.hidden);

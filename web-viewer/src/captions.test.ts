@@ -6,6 +6,8 @@ import { expect, it, vi } from "vitest";
 import {
   anchor,
   applyFill,
+  bannerTitle,
+  checkStyle,
   compose,
   estimatedBlockWidth,
   fitRect,
@@ -15,15 +17,21 @@ import {
   graphemes,
   grow,
   insideSafeZone,
+  LOGO,
+  labelStyle,
+  labelTitle,
   layoutTitle,
   linePrefix,
   lineSpans,
   parsePlan,
   readSettings,
   resolveTitles,
+  retimed,
   runningMax,
   SETTING_KEYS,
   shadowed,
+  showsIcons,
+  spanIcons,
   speakerIcons,
   titlesAt,
   UNASSIGNED,
@@ -91,6 +99,20 @@ it("counts graphemes as Swift does, line breaks included", () => {
   expect(linePrefix(spans[0], 3)).toBe("なんか");
   expect(linePrefix(spans[1], 6)).toBe("");
   expect(linePrefix(spans[1], 9)).toBe("てな");
+});
+
+it("hides the speakers' icons over the plan's iconsHidden spans", () => {
+  const plan = { iconsHidden: [[0, 40]] };
+  expect([0, 39, 40].map((frame) => showsIcons(plan, frame))).toStrictEqual([false, false, true]);
+  expect(showsIcons({}, 0)).toBe(true);
+  expect(() => parsePlan({ ...fixture(), iconsHidden: [[0, 40]] })).toThrow(
+    "iconsHidden spans are inside the movie, in order",
+  );
+});
+
+it("shows a title on the movie's first frame whole", () => {
+  const title = { text: "あいう", startFrame: 0, endFrame: 9, graphemeFrames: [0, 3, 6] };
+  expect([0, 1, 3].map((f) => visibleAt(title, f))).toStrictEqual([3, 1, 2]);
 });
 
 it("reveals graphemes from their onset frames over the title's span", () => {
@@ -214,6 +236,34 @@ it("blends the face gradient between sRGB stops and the gradient-off fill uses t
   expect(both.gradientBottom).toBe("#0000FF");
   expect(applyFill(style, null)).toBe(style);
   expect(() => applyFill(style, { top: "red", bottom: "#0000FF", gradient: true })).toThrow();
+});
+
+it("draws the outlines in a style's own colours and refuses a bad one", () => {
+  const base = parsePlan(fixture()).style;
+  const style = checkStyle({
+    ...base,
+    shadowOpacity: 0,
+    whiteBorderColor: "#FF0000",
+    rimColor: "#0000FF",
+  });
+  const coverage = Float32Array.from({ length: 1600 }, (_, i) =>
+    Math.abs((i % 40) - 19.5) < 2 && Math.abs(Math.floor(i / 40) - 19.5) < 2 ? 1 : 0,
+  );
+  const rgba = compose({
+    coverage,
+    width: 40,
+    height: 40,
+    originY: 0,
+    style,
+    boxTop: 0,
+    boxHeight: 40,
+  });
+  const pixel = (x: number, y: number) =>
+    Array.from(rgba.slice((y * 40 + x) * 4, (y * 40 + x) * 4 + 4));
+  expect(pixel(18 - 11, 20)).toStrictEqual([0, 0, 255, 255]);
+  expect(pixel(18 - 5, 20)).toStrictEqual([255, 0, 0, 255]);
+  expect(() => checkStyle({ ...base, rimColor: "blue" })).toThrow();
+  expect(() => checkStyle({ ...base, extra: 1 })).toThrow();
 });
 
 it("composites the layers back to front into the burned movie's code values", () => {
@@ -428,6 +478,32 @@ interface LayoutCase {
   mode: string;
 }
 
+it("stacks speakers sharing an x where a mode moves them", () => {
+  const plan = planV2();
+  const shared = parsePlan({
+    ...plan,
+    titles: plan.titles.slice(0, 3).map((title: object) => ({ ...title, x: 0 })),
+  });
+  const top = resolveTitles(shared, { version: 1, mode: "top" }, null);
+  expect(top.map((item: { y: number }) => Math.round(item.y * 10) / 10)).toStrictEqual([349.6, 265.3, 180.9]);
+  const kept = resolveTitles(shared, { version: 1, mode: "plan" }, null);
+  expect(kept.map((item: { y: number }) => Math.round(item.y * 10) / 10)).toStrictEqual([-430, -430, -372.2]);
+});
+
+it("keeps stacked titles' icons clear of each other", () => {
+  const plan = planV2();
+  const titles = [plan.titles[0], plan.titles[2]].map((title: object) => ({ ...title, x: 0 }));
+  const bare = resolveTitles(parsePlan({ ...plan, titles }), { version: 1, mode: "top" }, null);
+  expect(bare.map((item: { y: number }) => Math.round(item.y * 10) / 10)).toStrictEqual([349.6, 265.3]);
+  const iconSpans = [{ speaker: "left", box: [100, 880, 80, 190], startFrame: 10, endFrame: 60 }];
+  const moved = resolveTitles(
+    parsePlan({ ...plan, titles, iconSpans }),
+    { version: 1, mode: "top" },
+    null,
+  );
+  expect(moved.map((item: { y: number }) => Math.round(item.y * 10) / 10)).toStrictEqual([349.6, 167.2]);
+});
+
 it("resolves multi-speaker positions as the shared version 2 expectations do", () => {
   const expected = fixtureJson("caption-layout-expected-v2.json");
   const plan = parsePlan(planV2());
@@ -501,6 +577,41 @@ it("keeps the viewer's position over each speaker's and remembers hidden speaker
   warn.mockRestore();
 });
 
+it("draws a speaker icon in its own box, refusing a malformed box", () => {
+  const plan = parsePlan(planV2());
+  const boxed = {
+    ...plan,
+    speakers: [
+      { ...plan.speakers[0], iconBox: [10, 20, 100, 120] },
+      plan.speakers[1],
+      plan.speakers[2],
+    ],
+  };
+  expect(speakerIcons(boxed)[0]).toStrictEqual({
+    id: "left",
+    x: 10,
+    y: 20,
+    size: 100,
+    ring: 0,
+    height: 120,
+  });
+  expect(parsePlan(boxed).speakers[0].iconBox).toStrictEqual([10, 20, 100, 120]);
+  const malformed = {
+    ...boxed,
+    speakers: [
+      { ...boxed.speakers[0], iconBox: [10, 20, 0, 120] },
+      plan.speakers[1],
+      plan.speakers[2],
+    ],
+  };
+  expect(() => parsePlan(malformed)).toThrow();
+  const iconless = {
+    ...plan,
+    speakers: [plan.speakers[0], { ...plan.speakers[1], iconBox: [1, 2, 3, 4] }, plan.speakers[2]],
+  };
+  expect(() => parsePlan(iconless)).toThrow();
+});
+
 it("places speaker icons at the bottom edge of their lanes, as the shared expectation does", () => {
   const plan = parsePlan(planV2());
   expect(speakerIcons(plan)).toStrictEqual(fixtureJson("caption-layout-expected-v2.json").icons);
@@ -567,4 +678,367 @@ it("refuses margins that come alone or leave no width", () => {
   expect(() => parsePlan({ ...plan, safeLeft: plan.width, safeRight: 0 })).toThrow();
   expect(() => parsePlan({ ...plan, safeLeft: -1, safeRight: 2 })).toThrow();
   expect(parsePlan({ ...plan, safeLeft: 54, safeRight: 54 }).safeLeft).toBe(54);
+});
+
+it("keeps the edits' logo, replaced icons and names' look for the icon layer", () => {
+  const plan = planV2();
+  plan.speakers[0].iconBox = [10, 20, 100, 120];
+  const edits = {
+    version: 1,
+    titles: [],
+    offsetX: 0,
+    offsetY: 0,
+    spacing: 0,
+    icons: {
+      left: { dx: 0, dy: 0, scale: 1, image: "a.png", imageSha256: "b", imageData: "data:c" },
+    },
+    logo: { image: "l.png", imageSha256: "d", box: [500, 10, 40, 30], imageData: "data:l" },
+    label: { share: 0.3, colorTop: "#112233" },
+  };
+  const edited = parsePlan({ ...plan, edits });
+  expect([edited.speakers[0].icon, edited.speakers[0].iconData]).toStrictEqual(["a.png", "data:c"]);
+  expect(edited.label).toStrictEqual({ share: 0.3, colorTop: "#112233" });
+  expect(speakerIcons(edited).at(-1)).toStrictEqual({
+    id: LOGO,
+    x: 500,
+    y: 10,
+    size: 40,
+    ring: 0,
+    height: 30,
+  });
+  const style = labelStyle(edited.label, edited.speakers[0], 100, edited.style);
+  expect([style.fontSize, style.gradientTop, style.gradientBottom]).toStrictEqual([
+    30,
+    "#112233",
+    "#112233",
+  ]);
+  expect(style.keyline).toBeCloseTo((edited.style.keyline * 30) / edited.style.fontSize);
+  const title = labelTitle(edited.speakers[0], { x: 10, y: 20, size: 100 }, style, 26, edited);
+  expect([title.text, title.x, title.y, title.graphemeFrames.length]).toStrictEqual([
+    edited.speakers[0].name,
+    60 - edited.width / 2,
+    edited.height / 2 - (20 + 100 + 6 / 1.6 + style.keyline + 26),
+    graphemes(edited.speakers[0].name).length,
+  ]);
+  // Without image data (an older catalog) the plan's icon stays and no logo is drawn.
+  const bare = parsePlan({
+    ...planV2(),
+    edits: { ...edits, icons: { left: { image: "a.png" } }, logo: { box: [0, 0, 1, 1] } },
+  });
+  expect([bare.speakers[0].icon === "a.png", bare.logo]).toStrictEqual([false, undefined]);
+});
+
+it("applies edits, a text logo and safe zones to a plan without speakers", () => {
+  const plan = fixture();
+  const banner = { text: "お泊り", x: 0, top: 30, style: plan.style };
+  const edits = {
+    version: 1,
+    titles: [{ startFrame: 14, text: "ふぅ", newText: "ふう" }],
+    offsetX: 0,
+    offsetY: 0,
+    spacing: 0,
+    icons: {},
+    banner,
+    safeLeftPercent: 5,
+    safeRightPercent: 10,
+  };
+  const edited = parsePlan({ ...plan, edits });
+  expect([edited.titles[0].text, edited.titles[0].x, edited.speakers]).toStrictEqual([
+    "ふう",
+    -460,
+    undefined,
+  ]);
+  expect([edited.safeLeft, edited.safeRight, edited.banner]).toStrictEqual([96, 192, banner]);
+  expect(readSettings(new Map(), "v", edited).icon).toBe(true);
+  const title = bannerTitle(banner, 50, edited);
+  expect([title.text, title.x, title.y, title.graphemeFrames]).toStrictEqual([
+    "お泊り",
+    0,
+    edited.height / 2 - (30 + plan.style.rim + 50),
+    [0, 0, 0],
+  ]);
+  // With margins in the plan, left-aligned titles move with the left one.
+  const moved = parsePlan({
+    ...plan,
+    safeLeft: 50,
+    safeRight: 50,
+    edits: { ...edits, banner: undefined, safeLeftPercent: 10, safeRightPercent: 2 },
+  });
+  expect([moved.titles[0].x, moved.safeLeft, moved.safeRight]).toStrictEqual([-318, 192, 38]);
+  expect(() =>
+    parsePlan({
+      ...plan,
+      edits: { ...edits, banner: { ...banner, style: { ...plan.style, fontSize: 0 } } },
+    }),
+  ).toThrow();
+});
+
+it("keeps an edited title's own onsets as the native reader does", () => {
+  const title = { text: "すかあります", graphemeFrames: [100, 104, 110, 111, 120, 121] };
+  expect(retimed("どうすかあります", 100, 200, title, [21, 5])).toStrictEqual([
+    100, 100, 100, 104, 110, 111, 120, 121,
+  ]);
+  expect(retimed("すかないます", 100, 200, title, [21, 5])).toStrictEqual([
+    100, 104, 108, 112, 120, 121,
+  ]);
+  expect(retimed("あります", 150, 162, title, [21, 5])).toStrictEqual([150, 151, 160, 161]);
+  expect(retimed("ここ", 5, 50, null, [0, 1])).toStrictEqual([5, 5]);
+});
+
+it("applies an edit to its title line breaks aside, as the native reader does", () => {
+  const base = { version: 1, titles: [], offsetX: 0, offsetY: 0, spacing: 0, icons: {} };
+  const edit = (text: string, speaker = "left", startFrame = 10) => ({
+    ...base,
+    titles: [{ startFrame, speaker, text, newText: "どうも" }],
+  });
+  expect(parsePlan({ ...planV2(), edits: edit("こん\nにちは") }).titles[0].text).toBe("どうも");
+  const rewrapped = planV2();
+  rewrapped.titles[0].text = "こんに\nちは";
+  rewrapped.titles[0].graphemeFrames = [10, 13, 16, 19, 19, 22];
+  expect(parsePlan({ ...rewrapped, edits: edit("こん\nにちは") }).titles[0].text).toBe("どうも");
+  expect(parsePlan({ ...planV2(), edits: edit("こんばんは") }).titles[0].text).toBe("こんにちは");
+  expect(parsePlan({ ...planV2(), edits: edit("こんにちは", "right") }).titles[0].text).toBe(
+    "こんにちは",
+  );
+  expect(parsePlan({ ...planV2(), edits: edit("こんにちは", "left", 11) }).titles[0].text).toBe(
+    "こんにちは",
+  );
+});
+
+it("shows every caption whole when typing is off, and keeps a whole title whole", () => {
+  const base = { version: 1, titles: [], offsetX: 0, offsetY: 0, spacing: 0, icons: {} };
+  const off = parsePlan({ ...planV2(), edits: { ...base, typeOn: false } });
+  expect(off.titles[0].graphemeFrames).toStrictEqual([10, 10, 10, 10, 10]);
+  const whole = planV2();
+  whole.titles[0].graphemeFrames = [10, 10, 10, 10, 10]; // the speaker's later title types on
+  const edits = {
+    ...base,
+    titles: [{ startFrame: 10, speaker: "left", text: "こんにちは", newText: "どうもこんにちは" }],
+  };
+  expect(parsePlan({ ...whole, edits }).titles[0].graphemeFrames).toStrictEqual([
+    10, 10, 10, 10, 10, 10, 10, 10,
+  ]);
+});
+
+it("draws a caption given to another speaker with that speaker's look, as the native reader does", () => {
+  const plan = planV2();
+  plan.titles[2].style = { ...plan.style, keyline: 2 };
+  const edits = {
+    version: 1,
+    titles: [
+      {
+        startFrame: 10,
+        speaker: "left",
+        text: "こんにちは",
+        parts: [
+          { text: "こん", speaker: "left", startFrame: 10, endFrame: 15, dx: 0, dy: 0 },
+          { text: "にちは", speaker: "right", startFrame: 15, endFrame: 45, dx: 0, dy: 0 },
+        ],
+      },
+      { startFrame: 50, speaker: "right", text: "よろしく\nね", newSpeaker: "left" },
+      { startFrame: 160, speaker: "left", text: "またね", newSpeaker: "right" },
+    ],
+    offsetX: 0,
+    offsetY: 0,
+    spacing: 0,
+  };
+  const looks = parsePlan({ ...plan, edits }).titles.map(
+    (title: { text: string; speaker?: string; style?: { keyline: number } }) =>
+      `${title.text}|${title.speaker ?? "-"}|${title.style?.keyline ?? 0}`,
+  );
+  expect(looks).toStrictEqual([
+    "こん|left|0",
+    "にちは|right|2",
+    "やっほー|middle|0",
+    "よろしく\nね|left|0",
+    "わいわい|-|0",
+    "がやがや|-|0",
+    "おわり|-|0",
+    "またね|right|2",
+  ]);
+});
+
+it("splits a title between speakers and inserts one as the native reader does", () => {
+  const edits = {
+    version: 1,
+    titles: [
+      {
+        startFrame: 10,
+        speaker: "left",
+        text: "こんにちは",
+        newText: "無視",
+        parts: [
+          { text: "こん", speaker: "left", startFrame: 10, endFrame: 15, dx: 0, dy: 0 },
+          { text: "にちは", speaker: "right", startFrame: 15, endFrame: 45, dx: 2, dy: 3 },
+        ],
+      },
+    ],
+    added: [{ text: "ここ", speaker: "middle", startFrame: 95, endFrame: 120, dx: 0, dy: 10 }],
+    offsetX: 0,
+    offsetY: 0,
+    spacing: 0,
+    icons: {},
+  };
+  const edited = parsePlan({ ...planV2(), edits });
+  expect(edited.titles.map((title: { text: string }) => title.text)).toStrictEqual([
+    "こん",
+    "にちは",
+    "やっほー",
+    "よろしく\nね",
+    "わいわい",
+    "がやがや",
+    "ここ",
+    "おわり",
+    "またね",
+  ]);
+  const pick = ({
+    text,
+    startFrame,
+    endFrame,
+    x,
+    y,
+    graphemeFrames,
+    speaker,
+  }: Record<string, unknown>) => ({
+    text,
+    startFrame,
+    endFrame,
+    x,
+    y,
+    graphemeFrames,
+    speaker,
+  });
+  expect(pick(edited.titles[0])).toStrictEqual({
+    text: "こん",
+    startFrame: 10,
+    endFrame: 15,
+    x: -310,
+    y: -430,
+    graphemeFrames: [10, 13],
+    speaker: "left",
+  });
+  expect(pick(edited.titles[1])).toStrictEqual({
+    text: "にちは",
+    startFrame: 15,
+    endFrame: 45,
+    x: 692,
+    y: -433,
+    graphemeFrames: [15, 18, 21],
+    speaker: "right",
+  });
+  expect(pick(edited.titles[6])).toStrictEqual({
+    text: "ここ",
+    startFrame: 95,
+    endFrame: 120,
+    x: 180,
+    y: -440,
+    graphemeFrames: [95, 98],
+    speaker: "middle",
+  });
+  const clash = structuredClone(edits);
+  clash.titles[0].parts[1].endFrame = 60;
+  const yielded = parsePlan({ ...planV2(), edits: clash });
+  expect(yielded.titles.find((title: { text: string }) => title.text === "にちは")?.endFrame).toBe(
+    50,
+  );
+  const empty = { ...edits, added: [{ text: " ", startFrame: 1, endFrame: 5 }] };
+  expect(() => parsePlan({ ...planV2(), edits: empty })).toThrow("an edited caption has no text");
+  const backward = { ...edits, added: [{ text: "こ", startFrame: 9, endFrame: 9 }] };
+  expect(() => parsePlan({ ...planV2(), edits: backward })).toThrow("こ must start before it ends");
+  const half = { ...edits, added: [{ text: "こ", startFrame: 1, endFrame: 5, dx: 0.5 }] };
+  expect(() => parsePlan({ ...planV2(), edits: half })).toThrow("こ moves by whole pixels");
+  expect(() => parsePlan({ ...planV2(), edits: { ...edits, added: {} } })).toThrow(
+    "added must be a list",
+  );
+  const notList = { ...edits, titles: [{ ...edits.titles[0], parts: {} }] };
+  expect(() => parsePlan({ ...planV2(), edits: notList })).toThrow("parts must be a list");
+  const bare = { ...planV2(), titles: [] };
+  expect(() => parsePlan({ ...bare, edits: { ...edits, titles: [] } })).toThrow(
+    "no caption to place ここ by",
+  );
+});
+
+it("applies the viewers' caption edits as the native reader does", () => {
+  const plan = planV2();
+  plan.speakers[0].iconBox = [10, 20, 100, 120];
+  const edits = {
+    version: 1,
+    titles: [
+      { startFrame: 10, speaker: "left", text: "こんにちは", newText: "やあ" },
+      { startFrame: 140, text: "おわり", newSpeaker: "middle" },
+      { startFrame: 999, text: "ない", newText: "x" },
+    ],
+    offsetX: 5,
+    offsetY: 10,
+    spacing: 100,
+    icons: { left: { dx: 1, dy: 2, scale: 0.5 } },
+  };
+  const edited = parsePlan({ ...plan, edits });
+  expect([
+    edited.titles[0].text,
+    edited.titles[0].graphemeFrames,
+    edited.titles[0].x,
+    edited.titles[0].y,
+  ]).toStrictEqual(["やあ", [10, 13], -305, -440]);
+  expect([edited.titles[5].speaker, edited.titles[5].x, edited.titles[5].y]).toStrictEqual([
+    "middle",
+    185,
+    -540,
+  ]);
+  expect(edited.titles[2].y).toBe(-640);
+  expect(edited.speakers[0].iconBox).toStrictEqual([16, 32, 50, 60]);
+  const clash = {
+    ...edits,
+    titles: [{ startFrame: 30, speaker: "middle", text: "やっほー", newSpeaker: "left" }],
+  };
+  const yielded = parsePlan({ ...planV2(), edits: clash });
+  expect(yielded.titles[0].endFrame).toBe(30);
+  expect(yielded.titles[1].speaker).toBe("left");
+  expect(() => parsePlan({ ...planV2(), edits: { version: 2 } })).toThrow(
+    "unsupported caption edits",
+  );
+});
+
+it("moves one edited title by its own dx and dy", () => {
+  const plan = planV2();
+  const [first] = plan.titles;
+  const edits = {
+    version: 1,
+    offsetX: 0,
+    offsetY: 0,
+    spacing: 0,
+    titles: [
+      { startFrame: first.startFrame, speaker: first.speaker, text: first.text, dx: 12, dy: -8 },
+    ],
+  };
+  const edited = parsePlan({ ...plan, edits });
+  expect([edited.titles[0].x, edited.titles[0].y]).toStrictEqual([first.x + 12, first.y + 8]);
+  expect(edited.titles[1]).toStrictEqual(parsePlan(plan).titles[1]);
+  const half = { ...edits, titles: [{ ...edits.titles[0], dx: 0.5 }] };
+  expect(() => parsePlan({ ...plan, edits: half })).toThrow("moves by whole pixels");
+});
+
+it("draws a plan's spanned icons only on their frames, not the speakers' own", () => {
+  const spans = [
+    { speaker: "left", box: [81, 1646, 160, 224], startFrame: 0, endFrame: 40 },
+    { speaker: "right", box: [81, 1222, 160, 224], startFrame: 40, endFrame: 80 },
+  ];
+  const plan = parsePlan({ ...planV2(), iconSpans: spans });
+  expect(speakerIcons(plan)).toStrictEqual([]);
+  expect(spanIcons(plan)).toStrictEqual([
+    { id: "left", x: 81, y: 1646, size: 160, ring: 0, height: 224, startFrame: 0, endFrame: 40 },
+    { id: "right", x: 81, y: 1222, size: 160, ring: 0, height: 224, startFrame: 40, endFrame: 80 },
+  ]);
+  expect(spanIcons(planV2())).toStrictEqual([]);
+  const message = "icon spans name a speaker with an icon, a box and frames inside the movie";
+  expect(() => parsePlan({ ...planV2(), iconSpans: [{ ...spans[0], speaker: "middle" }] })).toThrow(
+    message,
+  );
+  expect(() => parsePlan({ ...planV2(), iconSpans: [{ ...spans[0], endFrame: 100000 }] })).toThrow(
+    message,
+  );
+  expect(() => parsePlan({ ...planV2(), iconSpans: [{ ...spans[0], box: [1, 2, 0, 4] }] })).toThrow(
+    message,
+  );
+  expect(() => parsePlan({ ...fixture(), iconSpans: spans })).toThrow(message);
 });

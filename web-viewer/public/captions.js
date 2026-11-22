@@ -17,6 +17,8 @@ const STYLE_KEYS = [
   "shadowOffsetY", "shadowSigma", "gradientTop", "gradientBottom", "topLocation", "bottomLocation",
   "outputGamma",
 ];
+// Optional keys a style may add (a text logo's): its inner and outer outline colours.
+const OUTLINE_COLOURS = ["whiteBorderColor", "rimColor"];
 // 14/30 s × 30 is 13.999…: a time on a frame boundary belongs to that frame.
 const FRAME_EPSILON = 1e-4;
 
@@ -25,6 +27,7 @@ const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 export const graphemes = (text) => Array.from(segmenter.segment(text), (part) => part.segment);
 
 const finite = (value) => typeof value === "number" && Number.isFinite(value);
+const unbroken = (text) => text.replaceAll("\n", "");
 const fail = (message) => {
   throw new Error(`caption plan: ${message}`);
 };
@@ -32,7 +35,7 @@ const fail = (message) => {
 // MotionCaptionStyle.validate().
 export function checkStyle(style) {
   if (!style || typeof style !== "object") fail("style is missing");
-  const keys = Object.keys(style).sort();
+  const keys = Object.keys(style).filter((key) => !OUTLINE_COLOURS.includes(key)).sort();
   if (keys.join() !== [...STYLE_KEYS].sort().join()) fail("style must have exactly its 14 fields");
   const lengths = ["fontSize", "faceGrow", "keyline", "whiteBorder", "rim", "shadowOffsetY", "shadowSigma", "outputGamma"];
   const ok =
@@ -43,7 +46,8 @@ export function checkStyle(style) {
     finite(style.shadowOpacity) && style.shadowOpacity >= 0 && style.shadowOpacity <= 1 &&
     finite(style.topLocation) && style.topLocation >= 0 && style.topLocation <= 1 &&
     finite(style.bottomLocation) && style.bottomLocation >= style.topLocation && style.bottomLocation <= 1 &&
-    HEX.test(style.gradientTop) && HEX.test(style.gradientBottom);
+    HEX.test(style.gradientTop) && HEX.test(style.gradientBottom) &&
+    OUTLINE_COLOURS.every((key) => style[key] === undefined || HEX.test(style[key]));
   if (!ok) fail("invalid style");
   return style;
 }
@@ -66,8 +70,11 @@ export function checkTitle(title) {
 
 // Version 2's speaker table (docs/caption-plan.md "Multiple speakers"), in lane order.
 // iconData is the checked icon the catalog build inlines for the browser.
-const SPEAKER_KEYS = new Set(["id", "name", "colorTop", "colorBottom", "laneX", "icon", "iconSha256", "iconData"]);
+const SPEAKER_KEYS = new Set(["id", "name", "colorTop", "colorBottom", "laneX", "icon", "iconSha256", "iconData", "iconBox", "faceLaneX"]);
 export const UNASSIGNED = "unassigned";
+// [x, y, width, height] canvas pixels where a speaker's icon file is drawn as it is.
+const iconBoxValid = (box) =>
+  Array.isArray(box) && box.length === 4 && box.every((value) => Number.isInteger(value) && value >= 0) && box[2] >= 1 && box[3] >= 1;
 function checkSpeakers(speakers) {
   if (!Array.isArray(speakers) || speakers.length < 2) fail("version 2 needs at least two speakers");
   const ids = new Set();
@@ -77,7 +84,9 @@ function checkSpeakers(speakers) {
       typeof speaker.id === "string" && speaker.id.length > 0 && speaker.id !== UNASSIGNED && !ids.has(speaker.id) &&
       typeof speaker.name === "string" && speaker.name.length > 0 &&
       HEX.test(speaker.colorTop) && HEX.test(speaker.colorBottom) && finite(speaker.laneX) &&
-      (speaker.icon === undefined) === (speaker.iconSha256 === undefined);
+      (speaker.faceLaneX === undefined || finite(speaker.faceLaneX)) &&
+      (speaker.icon === undefined) === (speaker.iconSha256 === undefined) &&
+      (speaker.iconBox === undefined || (speaker.icon !== undefined && iconBoxValid(speaker.iconBox)));
     if (!ok) fail(`invalid speaker ${speaker?.id}`);
     ids.add(speaker.id);
   }
@@ -107,23 +116,243 @@ export function parsePlan(plan) {
   for (const key of ["width", "height", "rate", "frames"]) {
     if (!Number.isInteger(plan[key]) || plan[key] <= 0) fail(`${key} must be a positive integer`);
   }
-  const { safeLeft, safeRight } = plan;
+  const { safeLeft, safeRight, safeTop, safeBottom } = plan;
   if ((safeLeft === undefined) !== (safeRight === undefined)) fail("safeLeft and safeRight come together");
   if (safeLeft !== undefined && !(Number.isInteger(safeLeft) && Number.isInteger(safeRight) && safeLeft >= 0 && safeRight >= 0 && safeLeft + safeRight < plan.width)) {
     fail("safeLeft and safeRight must leave part of the width");
+  }
+  if ((safeTop === undefined) !== (safeBottom === undefined)) fail("safeTop and safeBottom come together");
+  if (safeTop !== undefined && !(Number.isInteger(safeTop) && Number.isInteger(safeBottom) && safeTop >= 0 && safeBottom >= 0 && safeTop + safeBottom < plan.height)) {
+    fail("safeTop and safeBottom must leave part of the height");
   }
   checkStyle(plan.style);
   if (!Array.isArray(plan.titles)) fail("titles must be a list");
   plan.titles.forEach(checkTitle);
   checkOrder(plan, plan.version === 2 ? checkSpeakers(plan.speakers) : new Set());
-  return plan;
+  const hidden = plan.iconsHidden ?? [];
+  if (
+    !Array.isArray(hidden) ||
+    (hidden.length && plan.version !== 2) ||
+    !hidden.every(
+      (span, index) =>
+        Array.isArray(span) && span.length === 2 && span.every(Number.isInteger) &&
+        (index ? hidden[index - 1][1] : 0) <= span[0] && span[0] < span[1] && span[1] <= plan.frames,
+    )
+  ) {
+    fail("iconsHidden spans are inside the movie, in order");
+  }
+  const iconic = new Set((plan.speakers ?? []).filter((speaker) => speaker.icon !== undefined).map((speaker) => speaker.id));
+  const spans = plan.iconSpans ?? [];
+  if (
+    !Array.isArray(spans) ||
+    (spans.length && plan.version !== 2) ||
+    !spans.every(
+      (span) =>
+        iconic.has(span?.speaker) && iconBoxValid(span.box) && Number.isInteger(span.startFrame) &&
+        Number.isInteger(span.endFrame) && 0 <= span.startFrame && span.startFrame < span.endFrame && span.endFrame <= plan.frames,
+    )
+  ) {
+    fail("icon spans name a speaker with an icon, a box and frames inside the movie");
+  }
+  if (plan.edits === undefined) return plan;
+  const edited = applyEdits(plan, plan.edits);
+  edited.titles.forEach(checkTitle);
+  checkOrder(edited, edited.version === 2 ? checkSpeakers(edited.speakers) : new Set());
+  return edited;
+}
+
+// The viewers' caption edits (<stem>.caption-edits.json, inlined by the catalog as `edits`),
+// applied as the native CaptionEdits does: titles retyped, reassigned or split into parts, captions
+// inserted (`added`), the rows block moved, rows spaced, icons moved, scaled or replaced (`imageData`, inlined by the catalog), the side
+// margins set in percent (left-aligned titles and icon boxes move with the left one), and the
+// title logo, the names' look and the text logo kept on the plan as `logo`, `label` and `banner`
+// for the icon layer. Any plan takes them; one without speakers keeps none. Lengths are canvas
+// pixels, y down.
+// Onsets for edited text kept from the title's (CaptionEdits.retimed): a run of its text keeps
+// its onsets, else its unchanged first and last graphemes do; others follow the one before at the
+// pace, never past the next kept one; all moved so the first shows at the start, none after the end.
+export function retimed(text, start, end, title, [frames, count]) {
+  const fresh = graphemes(text);
+  const old = graphemes(title?.text ?? "");
+  const onsetsOf = title?.graphemeFrames ?? [];
+  const kept = fresh.map(() => null);
+  if (fresh.length && onsetsOf.length === old.length) {
+    let at = -1;
+    for (let index = 0; at < 0 && index + fresh.length <= old.length; index++) {
+      if (old.slice(index, index + fresh.length).join("") === fresh.join("")) at = index;
+    }
+    if (at >= 0) fresh.forEach((_, index) => (kept[index] = onsetsOf[at + index]));
+    else {
+      const shorter = Math.min(fresh.length, old.length);
+      let head = 0;
+      for (; head < shorter && fresh[head] === old[head]; head++) kept[head] = onsetsOf[head];
+      for (let tail = 0; tail < shorter - head && fresh.at(-1 - tail) === old.at(-1 - tail); tail++) kept[fresh.length - 1 - tail] = onsetsOf[old.length - 1 - tail];
+    }
+  }
+  const onsets = [];
+  let anchor = [0, start];
+  kept.forEach((frame, index) => {
+    let onset = frame;
+    if (frame === null) {
+      onset = anchor[1] + Math.floor(((index - anchor[0]) * frames) / count);
+      const next = kept.slice(index).find((item) => item !== null);
+      if (next !== undefined) onset = Math.min(onset, next);
+    } else anchor = [index, frame];
+    onsets.push(Math.max(onset, onsets.at(-1) ?? onset));
+  });
+  const shift = start - (onsets[0] ?? start);
+  return onsets.map((onset) => Math.min(onset + shift, end - 1));
+}
+
+// A part or inserted caption of the edits: text, integer frames with the start first, dx/dy.
+function checkPiece(item) {
+  if (typeof item?.text !== "string" || !item.text.trim()) fail("an edited caption has no text");
+  if (!Number.isInteger(item.startFrame) || !Number.isInteger(item.endFrame) || item.startFrame < 0 || item.startFrame >= item.endFrame) fail(`${item.text} must start before it ends`);
+  if (![item.dx ?? 0, item.dy ?? 0].every(Number.isInteger)) fail(`${item.text} moves by whole pixels`);
+}
+
+// The earlier caption of one speaker ends where a later one starts. Unassigned captions stay.
+function yieldSameSpeaker(titles) {
+  const result = [];
+  const ends = new Map();
+  for (const title of titles) {
+    const speaker = title.speaker ?? null;
+    if (speaker === null) {
+      result.push(title);
+      continue;
+    }
+    const end = ends.get(speaker);
+    if (end !== undefined && title.startFrame < end) {
+      let index = -1;
+      for (let cursor = result.length - 1; cursor >= 0; cursor -= 1) {
+        if (result[cursor].speaker === speaker) {
+          index = cursor;
+          break;
+        }
+      }
+      const previous = result[index];
+      if (previous && title.startFrame > previous.startFrame) {
+        const endFrame = title.startFrame;
+        result[index] = {
+          ...previous,
+          endFrame,
+          graphemeFrames: previous.graphemeFrames.map((onset) => Math.min(Math.max(onset, previous.startFrame), endFrame - 1)),
+        };
+        ends.set(speaker, endFrame);
+      } else if (index >= 0) {
+        result.splice(index, 1);
+      }
+    }
+    result.push(title);
+    ends.set(speaker, Math.max(ends.get(speaker) ?? 0, title.endFrame));
+  }
+  return result;
+}
+
+export function applyEdits(plan, edits) {
+  if (edits?.version !== 1 || !Array.isArray(edits.titles)) fail("unsupported caption edits");
+  const speakers = plan.speakers ?? [];
+  const { safeLeftPercent: leftPercent, safeRightPercent: rightPercent } = edits;
+  const pixels = (percent) => Math.round((percent * plan.width) / 100);
+  const margins = leftPercent === undefined ? {} : { safeLeft: pixels(leftPercent), safeRight: pixels(rightPercent) };
+  const shift = margins.safeLeft !== undefined && plan.safeLeft !== undefined ? margins.safeLeft - plan.safeLeft : 0;
+  const order = new Map(speakers.map((item, index) => [item.id, index]));
+  const lanes = new Map(speakers.map((item) => [item.id, item.laneX]));
+  const counts = new Map();
+  for (const { speaker, y } of plan.titles) {
+    if (speaker == null) continue;
+    const row = counts.get(speaker) ?? new Map();
+    counts.set(speaker, row.set(y, (row.get(y) ?? 0) + 1));
+  }
+  const rows = new Map([...counts].map(([speaker, ys]) => [speaker, [...ys].sort((a, b) => b[1] - a[1])[0][0]]));
+  const place = (title, source, speaker) => {
+    const row = order.get(speaker) ?? 0;
+    const moved = { ...title, x: title.x + edits.offsetX + (source.alignment === "left" ? shift : 0), y: title.y - (edits.offsetY + row * edits.spacing) };
+    // A caption drawn for another speaker than its source's takes that speaker's look (its
+    // keyline), never the other's; one with no titles of its own takes the plan's (CaptionEdits).
+    const look = (source.speaker ?? null) === speaker ? source : (plan.titles.filter((other) => (other.speaker ?? null) === speaker).reduce((best, other) => (best === null || Math.abs(other.startFrame - title.startFrame) < Math.abs(best.startFrame - title.startFrame) ? other : best), null) ?? {});
+    for (const [key, from] of [["style", look], ["alignment", source]]) {
+      if (from[key] === undefined) delete moved[key];
+      else moved[key] = from[key];
+    }
+    if (speaker === null) delete moved.speaker;
+    else moved.speaker = speaker;
+    if (edits.typeOn === false) moved.graphemeFrames = moved.graphemeFrames.map(() => moved.startFrame);
+    return moved;
+  };
+  const typing = (title) => title.graphemeFrames.length >= 2 && title.graphemeFrames.at(-1) > title.graphemeFrames[0];
+  // Frames per grapheme: the title's own pace (0 when shown whole), else, for a caption without
+  // one, that of the speaker's typing title nearest `frame`, else 0, as CaptionEdits.pace.
+  const pace = (own, speaker, frame) => {
+    const near = plan.titles.filter((other) => (other.speaker ?? null) === speaker && typing(other)).reduce((best, other) => (best === null || Math.abs(other.startFrame - frame) < Math.abs(best.startFrame - frame) ? other : best), null);
+    const source = own?.graphemeFrames.length >= 2 ? own : near;
+    return source ? [source.graphemeFrames.at(-1) - source.graphemeFrames[0], source.graphemeFrames.length - 1] : [0, 1];
+  };
+  // A piece (a part of a split title, or an inserted caption) keeps its title's place when its
+  // speaker stays, else takes the row of that speaker's title nearest in time.
+  const piece = (item, title) => {
+    checkPiece(item);
+    const speaker = item.speaker ?? null;
+    const own = plan.titles.filter((other) => (other.speaker ?? null) === speaker);
+    const near = (own.length ? own : plan.titles).reduce((best, other) => (best === null || Math.abs(other.startFrame - item.startFrame) < Math.abs(best.startFrame - item.startFrame) ? other : best), null);
+    const source = title && (title.speaker ?? null) === speaker ? title : near;
+    if (!source) fail(`no caption to place ${item.text} by`);
+    const graphemeFrames = retimed(item.text, item.startFrame, item.endFrame, title, pace(title, speaker, item.startFrame));
+    const built = { text: item.text, startFrame: item.startFrame, endFrame: item.endFrame, x: source.x + (item.dx ?? 0), y: source.y - (item.dy ?? 0), graphemeFrames };
+    return place(built, source, speaker);
+  };
+  const keyed = [];
+  plan.titles.forEach((title, index) => {
+    // Line breaks aside: a plan paged again (another size or wrap) keeps its edits.
+    const edit = edits.titles.find((item) => item.startFrame === title.startFrame && (item.speaker ?? null) === (title.speaker ?? null) && unbroken(item.text) === unbroken(title.text));
+    if (edit?.removed) return;
+    if (edit?.parts) {
+      if (!Array.isArray(edit.parts)) fail("parts must be a list");
+      edit.parts.forEach((item, part) => keyed.push([[item.startFrame, index, part], piece(item, title)]));
+      return;
+    }
+    let { text, speaker = null, x, y } = title;
+    if (edit?.newText) text = edit.newText;
+    if (edit?.newSpeaker && edit.newSpeaker !== speaker && lanes.has(edit.newSpeaker)) {
+      speaker = edit.newSpeaker;
+      x = lanes.get(speaker);
+      y = rows.get(speaker) ?? y;
+    }
+    if (![edit?.dx ?? 0, edit?.dy ?? 0].every(Number.isInteger)) fail(`${title.text} moves by whole pixels`);
+    x += edit?.dx ?? 0;
+    y -= edit?.dy ?? 0;
+    const graphemeFrames = text === title.text ? title.graphemeFrames : retimed(text, title.startFrame, title.endFrame, title, pace(title, title.speaker ?? null, title.startFrame));
+    keyed.push([[title.startFrame, index, 0], place({ ...title, text, x, y, graphemeFrames }, title, speaker)]);
+  });
+  if (edits.added !== undefined && !Array.isArray(edits.added)) fail("added must be a list");
+  (edits.added ?? []).forEach((item, number) => keyed.push([[item.startFrame, plan.titles.length, number], piece(item, null)]));
+  const byKey = ([a], [b]) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+  const titles = yieldSameSpeaker(keyed.sort(byKey).map(([, title]) => title));
+  const moved = plan.speakers?.map((item, index) => {
+    if (!item.iconBox) return item;
+    const { dx = 0, dy = 0, scale = 1, image, imageSha256, imageData } = edits.icons?.[item.id] ?? {};
+    const [x, y, width, height] = item.iconBox;
+    const replaced = image && imageData ? { icon: image, iconSha256: imageSha256, iconData: imageData } : {};
+    return { ...item, ...replaced, iconBox: [Math.max(0, x + dx + edits.offsetX + shift), Math.max(0, y + dy + edits.offsetY + index * edits.spacing), Math.max(1, Math.round(width * scale)), Math.max(1, Math.round(height * scale))] };
+  });
+  const decor = {};
+  if (edits.logo?.imageData) decor.logo = edits.logo;
+  if (edits.label) decor.label = edits.label;
+  if (edits.banner) {
+    checkStyle(edits.banner.style);
+    decor.banner = edits.banner;
+  }
+  if (moved) decor.speakers = moved;
+  return { ...plan, ...margins, titles, ...decor };
 }
 
 export const frameAt = (seconds, rate) => Math.floor(seconds * rate + FRAME_EPSILON);
 
-// Graphemes shown on `frame`: Type On End shows each from its onset onward.
+// Graphemes shown on `frame`: Type On End shows each from its onset onward; the movie's first
+// frame (its thumbnail) shows each title on it whole (user, 2026-11-12).
 export function visibleAt(title, frame) {
   if (frame < title.startFrame || frame >= title.endFrame) return 0;
+  if (frame === 0) return title.graphemeFrames.length;
   return title.graphemeFrames.filter((onset) => onset <= frame).length;
 }
 
@@ -280,8 +509,8 @@ export function shadowed(coverage, width, height, style) {
 
 const byte = (value) => Math.floor(Math.min(Math.max(value, 0), 1) * 255 + 0.5);
 
-// Straight-alpha RGBA8 of the title from its glyph coverage: shadow, black rim, white band, black
-// keyline and the gradient face, "over" back to front in linear light, then encoded with the
+// Straight-alpha RGBA8 of the title from its glyph coverage: shadow, rim, band (black and white
+// unless the style colours them), black keyline and the gradient face, "over" back to front in linear light, then encoded with the
 // output gamma (the burned movie's code values).
 export function compose({ coverage, width, height, originY, style, boxTop, boxHeight }) {
   const fill = grow(coverage, width, height, style.faceGrow);
@@ -290,17 +519,23 @@ export function compose({ coverage, width, height, originY, style, boxTop, boxHe
   const rim = grow(coverage, width, height, style.rim);
   const shadow = shadowed(coverage, width, height, style);
   const exponent = 1 / style.outputGamma;
+  const outlineColour = (hex, grey) => (hex ? parseHex(hex).map(linear) : [grey, grey, grey]);
+  const outer = outlineColour(style.rimColor, 0);
+  const inner = outlineColour(style.whiteBorderColor, 1);
   const rgba = new Uint8ClampedArray(width * height * 4);
   for (let row = 0; row < height; row++) {
     const colour = gradientAt(style, originY + row + 0.5, boxTop, boxHeight);
     for (let column = 0; column < width; column++) {
       const pixel = row * width + column;
       let alpha = shadow[pixel];
+      let red = rim[pixel] * outer[0];
+      let green = rim[pixel] * outer[1];
+      let blue = rim[pixel] * outer[2];
       alpha = rim[pixel] + (1 - rim[pixel]) * alpha;
       const band = white[pixel];
-      let red = band;
-      let green = band;
-      let blue = band;
+      red = band * inner[0] + (1 - band) * red;
+      green = band * inner[1] + (1 - band) * green;
+      blue = band * inner[2] + (1 - band) * blue;
       alpha = band + (1 - band) * alpha;
       const line = keyline[pixel];
       red *= 1 - line;
@@ -387,20 +622,44 @@ function storedLayout(text) {
 const optionsFor = (layout, title) => ({ ...LAYOUT_DEFAULTS, ...layout, ...(layout.speakers?.[title.speaker ?? ""] ?? {}) });
 const STACK_GAP = 12;
 
-// Version 2's unassigned titles, in plan order, move up over the earlier ones they overlap in time
-// (speaker_subtitles._LaneStack); `placed` is their box top. Not clamped afterwards.
-function stacked(titles, placements) {
+// caption_layout_file.stack_group: unassigned titles stack together; a speaker's title moved off
+// the plan by a mode stacks with the other speakers' titles at its plan x; null: none.
+const stackGroup = (title, mode) => {
+  if (!title.speaker) return "";
+  return mode === "plan" ? null : `x${title.x}`;
+};
+
+// caption_layout_file.icon_reach: how far the icon span over a title's start reaches above and
+// below the title's plan box, so that stacking keeps the icons and their names clear too.
+const iconReach = (plan, title, top, box) => {
+  const span = (plan.iconSpans ?? []).find(
+    (item) => item.speaker === title.speaker && item.startFrame <= title.startFrame && title.startFrame < item.endFrame,
+  );
+  if (!span) return [0, 0];
+  const [, y, , h] = span.box;
+  return [Math.max(0, top - y), Math.max(0, y + h - top - box)];
+};
+
+// Version 2's titles, in plan order, move clear of the earlier ones of their group (stackGroup) they
+// overlap in time (caption_layout_file.stacked); `placed` is their box top. Not clamped afterwards.
+function stacked(titles, placements, canvas) {
   const done = [];
   return placements.map((item, index) => {
-    if (!item.stack) return item.placed;
+    if (item.stack === null) return item.placed;
     const { startFrame } = titles[index];
-    const active = done.filter((other) => other.endFrame > startFrame);
-    const height = item.box;
-    const candidates = [item.placed + item.box, ...active.map((other) => other.top - STACK_GAP)].sort((a, b) => b - a);
+    const active = done.filter((other) => other.endFrame > startFrame && other.group === item.stack);
+    const [above, below] = item.reach;
+    const height = item.box + above + below;
+    const own = item.placed + item.box + below;
+    const candidates = [own, ...active.map((other) => other.top - STACK_GAP), ...active.map((other) => other.bottom + STACK_GAP + height)];
     const fits = (bottom) => active.every((other) => bottom <= other.top - STACK_GAP || bottom - height >= other.bottom + STACK_GAP);
-    const bottom = candidates.find(fits) ?? candidates.at(-1);
-    done.push({ endFrame: titles[index].endFrame, top: bottom - item.box, bottom });
-    return bottom - item.box;
+    const clear = candidates.filter(fits);
+    // The nearest to its own that stays on the canvas (the higher on a tie), else the highest clear one.
+    const shown = clear.filter((bottom) => height <= bottom && bottom <= canvas);
+    const nearer = (a, b) => Math.abs(a - own) - Math.abs(b - own) || a - b;
+    const bottom = shown.length ? shown.sort(nearer)[0] : Math.min(...clear);
+    done.push({ endFrame: titles[index].endFrame, top: bottom - height, bottom, group: item.stack });
+    return bottom - below - item.box;
   });
 }
 
@@ -432,8 +691,15 @@ export function insideSafeZone(x, title, plan) {
 // `faceTops` (one per title, from the catalog build) is [top, "face"|"held"] or null: the face top
 // replay.caption_layout_file reads with that title's minScore and maxDrift (and, in version 2, its
 // speaker's lane).
+// caption_safe_zone.safe_vertical: a tenth of the height each, where the plan has none.
+const verticalMargins = (plan) => {
+  const fallback = Math.round(plan.height / 10);
+  return [plan.safeTop ?? fallback, plan.safeBottom ?? fallback];
+};
+
 export function resolveTitles(plan, layout, faceTops) {
   const { height, width } = plan;
+  const [topMargin, bottomMargin] = verticalMargins(plan);
   const placements = plan.titles.map((title, index) => {
     const options = optionsFor(layout, title);
     const size = (title.style ?? plan.style).fontSize;
@@ -452,15 +718,16 @@ export function resolveTitles(plan, layout, faceTops) {
     };
     const [placed, basis] = modes[options.mode];
     return {
-      placed: Math.max(0, Math.min(placed + options.offsetY, height - box)),
+      placed: Math.max(topMargin, Math.min(placed + options.offsetY, height - bottomMargin - box)),
       box,
       size,
       basis,
       x: insideSafeZone(Math.max(-width / 2, Math.min(title.x + options.offsetX, width / 2)), title, plan),
-      stack: plan.version === 2 && !title.speaker,
+      stack: plan.version === 2 ? stackGroup(title, options.mode) : null,
+      reach: iconReach(plan, title, top, box),
     };
   });
-  return stacked(plan.titles, placements).map((placed, index) => ({
+  return stacked(plan.titles, placements, height).map((placed, index) => ({
     x: placements[index].x,
     y: height / 2 - (placed + PADDING + EM_ASCENT * placements[index].size),
     basis: placements[index].basis,
@@ -512,7 +779,7 @@ export function readSettings(storage, id, plan) {
     // Speaker icons are never burned, so a plan with them shows icons by default.
     icon: flag(
       read(storage, SETTING_KEYS.icon(id)),
-      speakerIcons(plan).length > 0 || (plan.nameplate ? !plan.nameplate.burned : false),
+      speakerIcons(plan).length > 0 || spanIcons(plan).length > 0 || Boolean(plan.banner) || (plan.nameplate ? !plan.nameplate.burned : false),
     ),
     gradient,
     top,
@@ -660,21 +927,95 @@ function drawIconDisc(ctx, { image, x, y, size, ring, colour }) {
 }
 
 // Version 2 speaker icons (docs/caption-plan.md "Speaker icons"): integer squares at the bottom
-// edge centred on each lane, whatever the captions' layout.
+// edge centred on each lane, whatever the captions' layout, or a speaker's own iconBox.
 const roundHalfUp = (value) => Math.floor(value + 0.5);
+export const LOGO = "#logo";
+// Whether the speakers' icons are drawn on `frame`: not inside the plan's `iconsHidden` spans (a
+// clip's footage from another movie); the title logo and nameplate always are.
+export const showsIcons = (plan, frame) => !(plan.iconsHidden ?? []).some(([start, end]) => start <= frame && frame < end);
+
+// The edits' title logo (applyEdits) is placed last, drawn as it is into its box.
 export function speakerIcons(plan) {
   const size = roundHalfUp(0.08 * plan.height);
   const ring = Math.max(2, roundHalfUp((size * 4) / 150));
   const y = plan.height - roundHalfUp(0.02 * plan.height) - size;
-  return (plan.speakers ?? [])
+  // A plan with icon spans draws its speakers' icons only there (spanIcons).
+  return (plan.iconSpans ? [] : (plan.speakers ?? []))
     .filter((speaker) => speaker.icon !== undefined)
-    .map((speaker) => ({
-      id: speaker.id,
-      x: Math.min(Math.max(roundHalfUp(plan.width / 2 + speaker.laneX - size / 2), 0), plan.width - size),
-      y,
-      size,
-      ring,
-    }));
+    .map((speaker) =>
+      speaker.iconBox
+        ? { id: speaker.id, x: speaker.iconBox[0], y: speaker.iconBox[1], size: speaker.iconBox[2], ring: 0, height: speaker.iconBox[3] }
+        : {
+            id: speaker.id,
+            x: Math.min(Math.max(roundHalfUp(plan.width / 2 + speaker.laneX - size / 2), 0), plan.width - size),
+            y,
+            size,
+            ring,
+          },
+    )
+    .concat(plan.logo ? [{ id: LOGO, x: plan.logo.box[0], y: plan.logo.box[1], size: plan.logo.box[2], ring: 0, height: plan.logo.box[3] }] : []);
+}
+
+// The plan's iconSpans as iconBox places that show on frames [startFrame, endFrame).
+export const spanIcons = (plan) =>
+  (plan.iconSpans ?? []).map(({ speaker, box, startFrame, endFrame }) => ({
+    id: speaker,
+    x: box[0],
+    y: box[1],
+    size: box[2],
+    ring: 0,
+    height: box[3],
+    startFrame,
+    endFrame,
+  }));
+
+const LABEL_GAP = 6 / 160; // between an icon and its name, of the icon's width
+
+// The plan style for a speaker's live name, as the native CaptionSpeakerIcons.labelStyle: the
+// label's share of the icon's width, every length scaled with it, its colours or the speaker's.
+// Browsers draw the one caption font, so a label's other font falls back to it.
+export function labelStyle(label, speaker, iconWidth, base) {
+  const fontSize = Math.max(1, label.share * iconWidth);
+  const factor = fontSize / base.fontSize;
+  return {
+    ...base,
+    fontSize,
+    faceGrow: base.faceGrow * factor,
+    keyline: (label.keyline ?? base.keyline) * factor,
+    whiteBorder: (label.whiteBorder ?? base.whiteBorder) * factor,
+    rim: (label.rim ?? base.rim) * factor,
+    shadowOpacity: label.shadowOpacity ?? base.shadowOpacity,
+    shadowOffsetY: base.shadowOffsetY * factor,
+    shadowSigma: base.shadowSigma * factor,
+    gradientTop: label.colorTop ?? speaker.colorTop,
+    gradientBottom: label.colorBottom ?? label.colorTop ?? speaker.colorBottom,
+  };
+}
+
+// A speaker's name centred under its icon's top square, as a title of the plan's canvas.
+export function labelTitle(speaker, place, style, ascent, plan) {
+  const baseline = place.y + place.size + LABEL_GAP * place.size + style.keyline + ascent;
+  return {
+    text: speaker.name,
+    startFrame: 0,
+    endFrame: 1,
+    x: place.x + place.size / 2 - plan.width / 2,
+    y: plan.height / 2 - baseline,
+    graphemeFrames: graphemes(speaker.name).map(() => 0),
+  };
+}
+
+// The edits' text logo as a title of the plan's canvas: its block centred `x` from the canvas
+// centre, its top at `top` (native CaptionSpeakerIcons.bannerBitmap).
+export function bannerTitle(banner, ascent, plan) {
+  return {
+    text: banner.text,
+    startFrame: 0,
+    endFrame: 1,
+    x: banner.x,
+    y: plan.height / 2 - (banner.top + banner.style.rim + ascent),
+    graphemeFrames: graphemes(banner.text).map(() => 0),
+  };
 }
 
 export async function nameplateCanvas(plate, width, height) {
@@ -745,6 +1086,19 @@ export function overlay({ video, canvas, plan, settings, window }) {
     const titles = new Set(states.map((item) => item.index));
     for (const index of state.renderers.keys()) if (!titles.has(index)) state.renderers.delete(index);
   };
+  // With the edits' `label`, each boxed icon's name is drawn under it in the captions' style.
+  const nameBitmap = (place) => {
+    const speaker = speakers.get(place.id);
+    if (!plan.label || !speaker || place.height === undefined) return null;
+    const style = labelStyle(plan.label, speaker, place.size, { ...plan.style });
+    const named = titleRenderer(labelTitle(speaker, place, style, fontOf(style).ascent, plan), style, plan);
+    return { canvas: named.bitmap(Infinity), x: named.layout.originX, y: named.layout.originY };
+  };
+  const bannerBitmap = () => {
+    const { style } = plan.banner;
+    const drawn = titleRenderer(bannerTitle(plan.banner, fontOf(style).ascent, plan), style, plan);
+    return { canvas: drawn.bitmap(Infinity), x: drawn.layout.originX, y: drawn.layout.originY };
+  };
   const plateReady = plan.nameplate?.iconData
     ? nameplateCanvas(plan.nameplate, plan.width, plan.height).then((plate) => {
         state.plate = plate;
@@ -752,10 +1106,27 @@ export function overlay({ video, canvas, plan, settings, window }) {
       }, (error) => console.warn(`captions: nameplate failed: ${error}`))
     : null;
   const iconSources = new Map((plan.speakers ?? []).map((speaker) => [speaker.id, speaker.iconData]));
-  Promise.all(
-    speakerIcons(plan).map(async (place) => ({ ...place, image: await loadImage(iconSources.get(place.id)) })),
-  ).then((icons) => {
+  if (plan.logo) iconSources.set(LOGO, plan.logo.imageData);
+  const images = new Map();
+  Promise.all([
+    ...new Set(spanIcons(plan).map((place) => place.id)),
+  ].map(async (id) => images.set(id, await loadImage(iconSources.get(id)))))
+    .then(() =>
+      Promise.all(
+        speakerIcons(plan).map(async (place) => ({ ...place, image: await loadImage(iconSources.get(place.id)), label: nameBitmap(place) })),
+      ),
+    )
+    .then((icons) => {
     state.speakerIcons = icons;
+    // One image and live name per speaker and box, however many spans share them.
+    const drawnOnce = new Map();
+    const once = (place) => {
+      const key = `${place.id}|${place.x},${place.y},${place.size},${place.height}`;
+      if (!drawnOnce.has(key)) drawnOnce.set(key, { image: images.get(place.id), label: nameBitmap(place) });
+      return drawnOnce.get(key);
+    };
+    state.spanIcons = spanIcons(plan).map((place) => ({ ...place, ...once(place) }));
+    state.banner = plan.banner ? bannerBitmap() : null;
     state.drawn = "";
   }, (error) => console.warn(`captions: speaker icons failed: ${error}`));
   const draw = () => {
@@ -770,8 +1141,17 @@ export function overlay({ video, canvas, plan, settings, window }) {
           .filter((item) => item.visible > 0)
       : [];
     const icon = state.settings.icon && state.plate;
-    const icons = state.settings.icon ? (state.speakerIcons ?? []).filter((item) => !state.settings.hidden.has(item.id)) : [];
-    const key = `${boxWidth}x${boxHeight}@${ratio}:${showing.map((item) => `${item.index}.${item.visible}`).join()}:${Boolean(icon)}:${icons.map((item) => item.id).join()}`;
+    const iconsShown = showsIcons(plan, frame);
+    const spanned = (state.spanIcons ?? []).filter(
+      (item) => item.startFrame <= frame && frame < item.endFrame && !state.settings.hidden.has(item.id),
+    );
+    const icons = state.settings.icon
+      ? [
+          ...(state.speakerIcons ?? []).filter((item) => item.id === LOGO || (iconsShown && !state.settings.hidden.has(item.id))),
+          ...spanned,
+        ]
+      : [];
+    const key = `${boxWidth}x${boxHeight}@${ratio}:${showing.map((item) => `${item.index}.${item.visible}`).join()}:${Boolean(icon)}:${Boolean(state.settings.icon && state.banner)}:${icons.map((item) => `${item.id}@${item.x},${item.y}`).join()}`;
     if (key === state.drawn) return;
     state.drawn = key;
     const shown = showing.map((item) => ({ ...item, bitmap: bitmap(item.index, item.visible) }));
@@ -793,7 +1173,15 @@ export function overlay({ video, canvas, plan, settings, window }) {
     ctx.setTransform(fit.scale, 0, 0, fit.scale, fit.x, fit.y);
     ctx.imageSmoothingQuality = "high";
     if (icon) ctx.drawImage(state.plate, 0, 0);
-    for (const item of icons) drawIconDisc(ctx, { ...item, colour: "#FFFFFF" });
+    if (state.settings.icon && state.banner) ctx.drawImage(state.banner.canvas, state.banner.x, state.banner.y);
+    for (const item of icons) {
+      // An iconBox icon is drawn as it is: the whole box, or its top square with a live name.
+      if (item.label) {
+        ctx.drawImage(item.image, item.x, item.y, item.size, item.size);
+        ctx.drawImage(item.label.canvas, item.label.x, item.label.y);
+      } else if (item.height !== undefined) ctx.drawImage(item.image, item.x, item.y, item.size, item.height);
+      else drawIconDisc(ctx, { ...item, colour: "#FFFFFF" });
+    }
     for (const item of shown) ctx.drawImage(item.bitmap, renderer(item.index).layout.originX, renderer(item.index).layout.originY);
   };
   const tick = () => {
