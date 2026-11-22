@@ -9,10 +9,12 @@ let package = Package(
   products: [
     .library(name: "CaptionRender", targets: ["CaptionRender"]),
     .executable(name: "caption-burn", targets: ["CaptionBurn"]),
+    .executable(name: "caption-harness", targets: ["CaptionHarness"]),
   ],
   targets: [
     .target(name: "CaptionRender"),
     .executableTarget(name: "CaptionBurn", dependencies: ["CaptionRender"]),
+    .executableTarget(name: "CaptionHarness", dependencies: ["CaptionRender"]),
     .testTarget(name: "CaptionRenderTests", dependencies: ["CaptionRender"]),
   ],
   swiftLanguageModes: [.v6]

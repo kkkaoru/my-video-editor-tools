@@ -7,43 +7,270 @@ import Foundation
 public struct CaptionExportMusic: Equatable, Sendable {
   public let file: URL
   public let gain: Float
+  /// Ducks the BGM whenever speech crosses the compressor threshold (default on).
+  public let compressorEnabled: Bool
+  /// The loop a join of exports shares, so its bed carries on across their pieces (nil: each
+  /// export's own length chooses the loop).
+  public let fit: CaptionExportMusicFit?
+  /// Where in that loop this export starts, in seconds: a join's elapsed time, so the bed keeps
+  /// its place across a piece switch instead of beginning the loop again.
+  public let from: Double
 
-  public init(file: URL, gain: Float) {
+  public init(
+    file: URL, gain: Float, compressorEnabled: Bool = true, fit: CaptionExportMusicFit? = nil,
+    from: Double = 0
+  ) {
     self.file = file
     self.gain = gain
+    self.compressorEnabled = compressorEnabled
+    self.fit = fit
+    self.from = from
+  }
+
+  /// The same music with the loop `seconds` of it must wrap within: one fit for a whole join.
+  public func fitted(seconds: Double) async throws -> CaptionExportMusic {
+    guard fit == nil else { return self }
+    return CaptionExportMusic(
+      file: file, gain: gain, compressorEnabled: compressorEnabled,
+      fit: try await MusicLoopFit.fit(self, seconds: seconds), from: from)
+  }
+
+  /// The same music starting `seconds` into its loop.
+  public func starting(at seconds: Double) -> CaptionExportMusic {
+    CaptionExportMusic(
+      file: file, gain: gain, compressorEnabled: compressorEnabled, fit: fit, from: seconds)
   }
 }
 
-/// The part of a BGM chosen to wrap: `length` seconds of it from `start`, played at the movie's
-/// length. `similarity` compares what follows it with its start (1: the same sound).
+/// Margin-aware sidechain compressor that keeps the BGM rock-steady during normal speech and
+/// pauses, and gently attenuates only where the voice-to-BGM volume difference becomes minimal.
+/// Uses an RMS envelope, hold time, and slow musical release so BGM never pumps or sounds choppy.
+public enum CaptionBGMCompressor {
+  /// Minimum desired separation (dB) between active voice and BGM. No compression occurs above this.
+  public static let minimumMarginDB = 18.0
+  /// Soft knee width (dB) around `minimumMarginDB` for transparent onset.
+  public static let kneeDB = 4.0
+  /// Below this voice level (dBFS), the speaker is pausing/silent; BGM is never ducked.
+  public static let voiceFloorDB = -42.0
+  public static let ratio = 2.5
+  public static let maxReductionDB = 9.0
+  public static let rmsWindowSeconds = 0.15
+  public static let attackSeconds = 0.12
+  public static let holdSeconds = 0.30
+  public static let releaseSeconds = 0.90
+  /// The longest bed the compressor ducks: it holds the bed and the voice in memory, so a
+  /// four-hour export would need several gigabytes. A longer bed plays at its constant gain.
+  // shortcut: the ducking is not streamed yet; stream it when a whole delivery must duck.
+  public static let longestDuckedSeconds = 1_800.0
+
+  /// Attenuation in dB (>= 0) for active `voiceDB` vs effective `bgmDB` (after `music.gain`).
+  /// Constant compression is avoided: returns 0 when voice is silent or already well above BGM.
+  public static func gainReductionDB(voiceDB: Double, bgmDB: Double) -> Double {
+    guard voiceDB.isFinite, bgmDB.isFinite, voiceDB > voiceFloorDB else { return 0 }
+    let margin = voiceDB - bgmDB
+    let deficit = minimumMarginDB - margin
+    let halfKnee = kneeDB / 2
+    guard deficit > -halfKnee else { return 0 }
+    let slope = 1.0 - 1.0 / ratio
+    let raw: Double
+    if deficit < halfKnee {
+      let x = deficit + halfKnee
+      raw = slope * (x * x) / (2.0 * kneeDB)
+    } else {
+      raw = slope * deficit
+    }
+    return min(maxReductionDB, max(0, raw))
+  }
+
+  /// Linear multiplier (<= 1) to apply to the BGM for `voiceDB` vs `bgmDB`.
+  public static func gainMultiplier(voiceDB: Double, bgmDB: Double) -> Float {
+    Float(pow(10, -gainReductionDB(voiceDB: voiceDB, bgmDB: bgmDB) / 20))
+  }
+
+  /// Applies smooth, margin-aware sidechain gain reduction to interleaved `bgm` samples driven by
+  /// `voice` (`bgm` should already be scaled by `music.gain`). Uses 150 ms RMS windows, hold,
+  /// attack, and slow musical release so BGM never sounds choppy across syllables or brief gaps.
+  public static func duck(
+    bgm: inout [Float], voice: [Float], sampleRate: Double, channels: Int
+  ) {
+    guard sampleRate > 0, channels > 0 else { return }
+    let frames = min(bgm.count, voice.count) / channels
+    guard frames > 0 else { return }
+
+    // 10 ms control blocks over a 150 ms sliding RMS window avoid syllable-by-syllable pumping.
+    let blockSize = max(1, Int((0.01 * sampleRate).rounded()))
+    let rmsWindowBlocks = max(1, Int((rmsWindowSeconds / 0.01).rounded()))
+    let blockCount = (frames + blockSize - 1) / blockSize
+    var voiceBlockPower = [Double](repeating: 0, count: blockCount)
+    var bgmBlockPower = [Double](repeating: 0, count: blockCount)
+    for block in 0..<blockCount {
+      let start = block * blockSize
+      let end = min(frames, start + blockSize)
+      var vSum = 0.0
+      var bSum = 0.0
+      for frame in start..<end {
+        let base = frame * channels
+        for channel in 0..<channels {
+          let v = Double(voice[base + channel])
+          let b = Double(bgm[base + channel])
+          vSum += v * v
+          bSum += b * b
+        }
+      }
+      let denom = Double((end - start) * channels)
+      voiceBlockPower[block] = vSum / denom
+      bgmBlockPower[block] = bSum / denom
+    }
+
+    let blockDuration = Double(blockSize) / sampleRate
+    let attackCoeff = exp(-blockDuration / attackSeconds)
+    let releaseCoeff = exp(-blockDuration / releaseSeconds)
+    let holdBlocks = max(0, Int((holdSeconds / blockDuration).rounded()))
+
+    var blockScales = [Float](repeating: 1.0, count: blockCount)
+    var currentReductionDB = 0.0
+    var holdRemaining = 0
+    var voiceWindowSum = 0.0
+    var bgmWindowSum = 0.0
+
+    for block in 0..<blockCount {
+      voiceWindowSum += voiceBlockPower[block]
+      bgmWindowSum += bgmBlockPower[block]
+      if block >= rmsWindowBlocks {
+        voiceWindowSum -= voiceBlockPower[block - rmsWindowBlocks]
+        bgmWindowSum -= bgmBlockPower[block - rmsWindowBlocks]
+      }
+      let windowLen = Double(min(block + 1, rmsWindowBlocks))
+      let voiceRMS = sqrt(max(0, voiceWindowSum / windowLen))
+      let bgmRMS = sqrt(max(0, bgmWindowSum / windowLen))
+      let voiceDB = voiceRMS > 1e-6 ? 20 * log10(voiceRMS) : -120.0
+      let bgmDB = bgmRMS > 1e-6 ? 20 * log10(bgmRMS) : -120.0
+      let targetReduction = gainReductionDB(voiceDB: voiceDB, bgmDB: bgmDB)
+
+      if targetReduction > currentReductionDB {
+        currentReductionDB =
+          attackCoeff * currentReductionDB + (1 - attackCoeff) * targetReduction
+        holdRemaining = holdBlocks
+      } else if holdRemaining > 0 {
+        holdRemaining -= 1
+      } else {
+        currentReductionDB =
+          releaseCoeff * currentReductionDB + (1 - releaseCoeff) * targetReduction
+      }
+      blockScales[block] = Float(pow(10, -currentReductionDB / 20))
+    }
+
+    // Interpolate gain smoothly sample-by-sample between control blocks so there are zero steps.
+    for block in 0..<blockCount {
+      let start = block * blockSize
+      let end = min(frames, start + blockSize)
+      let s0 = blockScales[block]
+      let s1 = block + 1 < blockCount ? blockScales[block + 1] : s0
+      let span = max(1, end - start)
+      for offset in 0..<(end - start) {
+        let t = Float(offset) / Float(span)
+        let scale = s0 + (s1 - s0) * t
+        let base = (start + offset) * channels
+        for channel in 0..<channels {
+          bgm[base + channel] *= scale
+        }
+      }
+    }
+  }
+
+  /// Reads the composed `voiceTrack` from `composition` and ducks `bgmFile` in place.
+  static func duck(
+    bgmFile: URL, byVoiceTrack voiceTrack: AVMutableCompositionTrack,
+    in composition: AVMutableComposition
+  ) async throws {
+    let reader = try AVAssetReader(asset: composition)
+    let output = AVAssetReaderTrackOutput(
+      track: voiceTrack, outputSettings: CaptionExport.pcmSettings)
+    reader.add(output)
+    guard reader.startReading() else {
+      throw CaptionExport.failure("Cannot read the voice track for BGM compression", reader.error)
+    }
+    var voiceSamples: [Float] = []
+    while let sample = output.copyNextSampleBuffer() {
+      try Task.checkCancellation()
+      voiceSamples += try MusicLoopFit.floats(of: sample)
+    }
+    try CaptionExport.readerFinished(reader)
+
+    let audioFile = try AVAudioFile(forReading: bgmFile)
+    let format = audioFile.processingFormat
+    let frameCount = AVAudioFrameCount(audioFile.length)
+    guard frameCount > 0,
+      let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount),
+      let rows = buffer.floatChannelData
+    else { return }
+    try audioFile.read(into: buffer)
+    let count = Int(buffer.frameLength)
+    let channels = Int(format.channelCount)
+    var interleaved = [Float](repeating: 0, count: count * channels)
+    for frame in 0..<count {
+      for channel in 0..<channels {
+        interleaved[frame * channels + channel] = rows[channel][frame]
+      }
+    }
+    duck(
+      bgm: &interleaved, voice: voiceSamples, sampleRate: format.sampleRate, channels: channels)
+    for frame in 0..<count {
+      for channel in 0..<channels {
+        rows[channel][frame] = interleaved[frame * channels + channel]
+      }
+    }
+    let outFile = try AVAudioFile(
+      forWriting: bgmFile,
+      settings: [
+        AVFormatIDKey: kAudioFormatLinearPCM,
+        AVSampleRateKey: format.sampleRate,
+        AVNumberOfChannelsKey: channels,
+        AVLinearPCMBitDepthKey: 32,
+        AVLinearPCMIsFloatKey: true,
+      ])
+    try outFile.write(from: buffer)
+  }
+}
+
+/// The part of a BGM chosen to loop: `length` seconds of it from `start`, repeated under the movie.
+/// `similarity` compares what follows it with its start (1: the same sound).
 public struct CaptionExportMusicFit: Codable, Equatable, Sendable {
   public let start: Double
   public let length: Double
   public let similarity: Double
 }
 
-/// Finds where a BGM sounds alike a loop's length apart, and renders it there as one stream folded
-/// over: the movie's start blends what follows the chosen part into the part's own start, so its
-/// last sample runs on into its first, sample for sample. Comparing log-band spectra rather than
-/// waveforms matches chords and onsets, which is what a wrap is heard by; the phase of a mix never
-/// repeats.
+/// Finds where a BGM sounds alike a loop's length apart, and renders it there as a loop folded at
+/// its seam: its first moments blend what follows the chosen part into the part's own start, so its
+/// last sample runs on into its first, sample for sample, and the loop is repeated to fill a movie
+/// of any length. Comparing log-band spectra rather than waveforms matches chords and onsets, which
+/// is what a wrap is heard by; the phase of a mix never repeats.
 enum MusicLoopFit {
   static let rate = 8_000
   static let frame = 1_024
   static let hop = 160
   static let bands = 32
-  /// Output seconds over which the wrap blends, and of the sound compared at it.
-  static let crossfade = 2.0
+  /// Seconds of the sound compared at the seam.
   static let compared = 4.0
-  /// A time stretch this small keeps the pitch and is not heard; it lets a loop of any length
-  /// land on a length the music repeats at.
-  static let maximumStretch = 0.025
-  /// Similarity given up per unit of stretch: an equally good unstretched part wins.
-  static let stretchPenalty = 5.0
+  /// Output seconds the loop's end blends into its start over: long enough for no step, short
+  /// enough that two musical moments are never heard at once. Two seconds of them is a dissonance.
+  static let seam = 0.05
+  /// Similarity a loop may give up against the best match and still be taken: the fit takes the
+  /// longest such stretch, so the music's phrase wins over the bar inside it.
+  static let alikeMargin = 0.02
+  /// Weight of the movie ending on a whole number of loops, against taking the longest loop: an
+  /// equally well repeating stretch a few percent shorter wins when the movie ends on it, so the
+  /// movie's own wrap lands on the loop's seam.
+  static let wrapPenalty = 0.25
+  /// The longest loop taken from a track. A track shorter than the movie is repeated, not
+  /// stretched: stretching a bed by a whole movie's length is a different pitch and a hard limit.
+  static let maximumLoop = 60.0
+  /// A track at most this long is looped whole rather than as a fitted part of it: the music is
+  /// heard as it was written, and the whole loop still fits in memory.
+  static let wholeTrackLoop = 300.0
   /// Output seconds the speech fades over on each side of a join of separate ranges.
   static let joinFade = 0.015
-  /// Output seconds of stream rendered on each side and dropped: a stretch settles at its start.
-  static let settling = 0.5
   /// Shorter movies have no room for the fold.
   static let shortestLoop = 1.0
 
@@ -105,13 +332,16 @@ enum MusicLoopFit {
     let step = Double(hop) / Double(rate)
     let frames = features.count / bands
     let window = Int(compared / step)
-    let shortest = Int((seconds * (1 - maximumStretch) / step).rounded(.up))
-    let longest = Int((seconds * (1 + maximumStretch) / step).rounded(.down))
-    var best: (score: Double, start: Int, lag: Int, similarity: Double)?
-    guard shortest >= 1, longest >= shortest else { return nil }
+    let shortest = max(1, Int((shortestLoop / step).rounded(.up)))
+    let longest = min(
+      frames - window - 1, Int((min(seconds, maximumLoop) / step).rounded(.down)))
+    guard frames > window, longest >= shortest else { return nil }
+    var starts = [Int](repeating: 0, count: longest + 1)
+    var similarities = [Double](repeating: -.infinity, count: longest + 1)
     var alike = [Float](repeating: 0, count: frames)
+    var best = 0.0
     features.withUnsafeBufferPointer { values in
-      for lag in shortest...longest where frames - lag > window {
+      for lag in shortest...longest {
         let count = frames - lag
         for index in 0..<count {
           vDSP_dotpr(
@@ -120,20 +350,33 @@ enum MusicLoopFit {
         }
         var sum = 0.0
         for index in 0..<window { sum += Double(alike[index]) }
-        let penalty = stretchPenalty * abs(Double(lag) * step / seconds - 1)
         for start in 0..<(count - window) {
           let similarity = sum / Double(window)
-          if similarity - penalty > best?.score ?? -.infinity {
-            best = (similarity - penalty, start, lag, similarity)
+          if similarity > similarities[lag] {
+            similarities[lag] = similarity
+            starts[lag] = start
           }
           sum += Double(alike[start + window]) - Double(alike[start])
         }
+        best = max(best, similarities[lag])
       }
     }
-    return best.map {
-      CaptionExportMusicFit(
-        start: Double($0.start) * step, length: Double($0.lag) * step, similarity: $0.similarity)
+    var chosen = 0
+    var score = -Double.infinity
+    for lag in shortest...longest where similarities[lag] >= best - alikeMargin {
+      let length = Double(lag) * step
+      let remainder = seconds.truncatingRemainder(dividingBy: length)
+      let offSeam = min(remainder, length - remainder) / length
+      let value = Double(lag) / Double(longest) - wrapPenalty * offSeam
+      if value > score {
+        score = value
+        chosen = lag
+      }
     }
+    guard chosen >= shortest else { return nil }
+    return CaptionExportMusicFit(
+      start: Double(starts[chosen]) * step, length: Double(chosen) * step,
+      similarity: similarities[chosen])
   }
 
   /// A file's audio as mono samples at `rate` (the analysis rate unless given), of `range` only
@@ -178,21 +421,37 @@ enum MusicLoopFit {
   static func fit(_ music: CaptionExportMusic, seconds: Double) async throws
     -> CaptionExportMusicFit
   {
-    guard seconds >= shortestLoop,
-      let found = fit(features: features(try await samples(music.file)), seconds: seconds)
-    else {
+    guard seconds >= shortestLoop else {
+      throw CaptionRenderError.invalid(
+        "\(music.file.lastPathComponent) is too short to loop under \(seconds) seconds")
+    }
+    let samples = try await samples(music.file)
+    let track = Double(samples.count) / Double(rate)
+    // A track that covers the movie plays through once: no seam, and no part of it heard again
+    // and again, which is what a loop shorter than the movie sounds like (user, 2026-11-21).
+    if track >= seconds {
+      return CaptionExportMusicFit(start: 0, length: seconds, similarity: 1)
+    }
+    // A track the movie outlasts repeats whole, so one phrase of it is not what the movie hears.
+    if track <= wholeTrackLoop {
+      return CaptionExportMusicFit(start: 0, length: track, similarity: 1)
+    }
+    guard let found = fit(features: features(samples), seconds: seconds) else {
       throw CaptionRenderError.invalid(
         "\(music.file.lastPathComponent) is too short to loop under \(seconds) seconds")
     }
     return found
   }
 
-  /// Renders the loop to `file` at the music's gain: one stream of the part and what follows it,
-  /// stretched to the movie's length, with its end folded over its start.
-  // shortcut: the whole stream is held in memory (about 1.4 GB per hour), fine for clips; stream
-  // the fold if whole-stream exports ever take a BGM.
+  /// Renders the BGM under `seconds` to `file` at the music's gain: the fitted part, whose first
+  /// `seam` seconds blend the sound just past its end into its own start, repeated as one loop
+  /// until the movie ends. A track shorter than the movie is repeated this way, never stretched:
+  /// the pitch stays the track's own and any movie length is covered.
+  // shortcut: one loop of at most `maximumLoop` seconds is held in memory; the loop is written
+  // again per repetition, so a four-hour export costs no more than a clip.
   static func render(
-    _ music: CaptionExportMusic, _ fit: CaptionExportMusicFit, seconds: Double, to file: URL
+    _ music: CaptionExportMusic, _ fit: CaptionExportMusicFit, seconds: Double, from: Double = 0,
+    to file: URL
   ) async throws {
     let asset = AVURLAsset(url: music.file)
     let composition = AVMutableComposition()
@@ -203,20 +462,25 @@ enum MusicLoopFit {
       let track = composition.addMutableTrack(
         withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
     else { throw CaptionRenderError.unavailable("Cannot compose the BGM") }
-    let stretch = fit.length / seconds
-    let blend = min(crossfade, seconds / 2)
-    let lead = min(settling, fit.start / stretch)
-    // A stretch also ends a little short; the fit compares `compared` seconds, so this much exists.
-    let total = lead + seconds + blend + settling
+    let channels = CaptionExport.audioChannels
+    let count = Int((fit.length * Double(scale)).rounded())
+    let folded = Int((seam * Double(scale)).rounded())
+    guard count > folded * 2 else {
+      throw CaptionRenderError.invalid(
+        "\(music.file.lastPathComponent) has no loop of \(fit.length) seconds")
+    }
+    // A loop that runs to the track's own end has nothing after it to fold into its start, so it
+    // repeats as written: a whole-track loop and a track played through once both end there
+    // (user, 2026-11-21).
+    let available = (try? await asset.load(.duration).seconds).map { $0 - fit.start } ?? .infinity
+    let foldable = available >= fit.length + seam + 0.05
+    // The part and the sound just past it: the fold's second half, and what the loop runs on into.
+    let total = foldable ? fit.length + seam + 0.05 : fit.length
     try track.insertTimeRange(
-      CMTimeRange(start: time(fit.start - lead * stretch), duration: time(total * stretch)),
-      of: source, at: .zero)
-    track.scaleTimeRange(
-      CMTimeRange(start: .zero, duration: time(total * stretch)), toDuration: time(total))
+      CMTimeRange(start: time(fit.start), duration: time(total)), of: source, at: .zero)
     let reader = try AVAssetReader(asset: composition)
     let output = AVAssetReaderAudioMixOutput(
       audioTracks: [track], audioSettings: CaptionExport.pcmSettings)
-    output.audioTimePitchAlgorithm = .spectral
     reader.add(output)
     guard reader.startReading() else {
       throw CaptionExport.failure("Cannot read the BGM", reader.error)
@@ -227,28 +491,25 @@ enum MusicLoopFit {
       stream += try floats(of: sample)
     }
     try CaptionExport.readerFinished(reader)
-    let channels = CaptionExport.audioChannels
-    let first = Int((lead * Double(scale)).rounded())
-    let count = Int((seconds * Double(scale)).rounded())
-    let folded = Int((blend * Double(scale)).rounded())
-    guard stream.count >= (first + count + folded) * channels else {
+    guard stream.count >= (count + (foldable ? folded : 0)) * channels else {
       throw CaptionRenderError.unavailable(
-        "The BGM ended before the loop: \(stream.count / channels) of \(first + count + folded)")
+        "The BGM ended before the loop: \(stream.count / channels) of \(count + folded)")
     }
     guard
       let format = AVAudioFormat(
         standardFormatWithSampleRate: Double(scale), channels: AVAudioChannelCount(channels)),
-      let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)),
-      let rows = buffer.floatChannelData
+      let loop = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)),
+      let rows = loop.floatChannelData
     else { throw CaptionRenderError.unavailable("Cannot hold the BGM") }
-    buffer.frameLength = AVAudioFrameCount(count)
+    loop.frameLength = AVAudioFrameCount(count)
     for index in 0..<count {
       // Equal power, as the two parts are alike but not in phase; at its start the fold is wholly
-      // the sample after the loop's last, so the wrap has no step.
-      let angle = index < folded ? Float(index) / Float(folded) * .pi / 2 : .pi / 2
+      // the sample after the loop's last, so the loop has no step.
+      let blended = foldable && index < folded
+      let angle = blended ? Float(index) / Float(folded) * .pi / 2 : .pi / 2
       for channel in 0..<channels {
-        let own = stream[(first + index) * channels + channel]
-        let after = index < folded ? stream[(first + count + index) * channels + channel] : 0
+        let own = stream[index * channels + channel]
+        let after = blended ? stream[(count + index) * channels + channel] : 0
         rows[channel][index] = music.gain * (own * sin(angle) + after * cos(angle))
       }
     }
@@ -258,7 +519,27 @@ enum MusicLoopFit {
         AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: scale,
         AVNumberOfChannelsKey: channels, AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true,
       ])
-    try written.write(from: buffer)
+    var remaining = Int((seconds * Double(scale)).rounded())
+    // A joined piece begins where the join has got to in the loop, so the bed carries on across
+    // the switch instead of sounding the loop's start again (user, 2026-11-21).
+    var cursor = Int((from * Double(scale)).rounded()) % count
+    if cursor < 0 { cursor += count }
+    while remaining > 0 {
+      try Task.checkCancellation()
+      let take = min(remaining, count - cursor)
+      guard
+        let chunk = AVAudioPCMBuffer(
+          pcmFormat: format, frameCapacity: AVAudioFrameCount(take)),
+        let chunkRows = chunk.floatChannelData
+      else { throw CaptionRenderError.unavailable("Cannot hold the BGM") }
+      chunk.frameLength = AVAudioFrameCount(take)
+      for channel in 0..<channels {
+        for index in 0..<take { chunkRows[channel][index] = rows[channel][cursor + index] }
+      }
+      try written.write(from: chunk)
+      remaining -= take
+      cursor = 0
+    }
   }
 
   static func floats(of sample: CMSampleBuffer) throws -> [Float] {

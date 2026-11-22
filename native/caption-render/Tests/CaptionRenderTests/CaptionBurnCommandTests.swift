@@ -26,6 +26,31 @@ struct CaptionBurnCommandTests {
     #expect((command.top, command.bottom, command.codec) == ("#FF0000", "#00FF00", .hevc))
   }
 
+  @Test func parsesShadowOptionsAndKeepsThePlansShadowOtherwise() throws {
+    let styled = try CaptionBurnCommand(
+      arguments: [
+        "a.mp4", "a.json", "b.mp4", "--shadow-colour", "#102030", "--shadow-offset-y", "12",
+        "--shadow-blur", "4", "--shadow-opacity", "0.5",
+      ], directory: Self.here)
+    #expect(
+      styled.shadow == CaptionShadow(colour: "#102030", offsetY: 12, sigma: 4, opacity: 0.5))
+    let plain = try CaptionBurnCommand(
+      arguments: ["a.mp4", "a.json", "b.mp4"], directory: Self.here)
+    #expect(plain.shadow == nil)
+    let hidden = try CaptionBurnCommand(
+      arguments: ["a.mp4", "a.json", "b.mp4", "--no-shadow"], directory: Self.here)
+    #expect(hidden.shadow == CaptionShadow(opacity: 0))
+    #expect(throws: CaptionRenderError.self) {
+      try CaptionBurnCommand(
+        arguments: ["a.mp4", "a.json", "b.mp4", "--shadow-colour", "red"],
+        directory: Self.here)
+    }
+    #expect(throws: CaptionRenderError.self) {
+      try CaptionBurnCommand(
+        arguments: ["a.mp4", "a.json", "b.mp4", "--shadow-opacity", "2"], directory: Self.here)
+    }
+  }
+
   @Test func defaultsToTheWholeMovieAndThePlansColours() throws {
     let command = try CaptionBurnCommand(
       arguments: ["a.mp4", "a.json", "b.mp4"], directory: Self.here)
@@ -40,6 +65,11 @@ struct CaptionBurnCommandTests {
     let top = try CaptionBurnCommand(
       arguments: ["a.mp4", "a.json", "b.mp4", "--top", "#000000"], directory: Self.here)
     #expect(top.fill(for: style) == CaptionFill(top: "#000000", bottom: "#2FB0EE", gradient: true))
+    let border = try CaptionBurnCommand(
+      arguments: ["a.mp4", "a.json", "b.mp4", "--border", "#2DB84B"], directory: Self.here)
+    #expect(
+      border.fill(for: style)
+        == CaptionFill(top: "#97D8F7", bottom: "#2FB0EE", gradient: true, border: "#2DB84B"))
   }
 
   @Test(arguments: [

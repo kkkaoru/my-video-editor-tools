@@ -1,4 +1,6 @@
 import AVFoundation
+import Accelerate
+import CoreGraphics
 import CoreVideo
 import Darwin
 import Foundation
@@ -40,6 +42,48 @@ public struct CaptionExportReport: Codable, Equatable, Sendable {
   public let loopAudio: LoopAudioReport?
 }
 
+/// A stand-in image drawn in the caption column when no caption is on screen.
+public struct CaptionExportStandIn: @unchecked Sendable {
+  public let image: CGImage
+  public let slot: CGRect
+  public let windows: [(start: Int, end: Int)]
+  /// Windows where caption titles are hidden while the stand-in is shown (speaker underlay stays).
+  public let hiddenCaptionWindows: [(start: Int, end: Int)]
+  public let fadeSeconds: Double
+
+  public init(
+    image: CGImage, slot: CGRect, windows: [(start: Int, end: Int)] = [],
+    hiddenCaptionWindows: [(start: Int, end: Int)] = [],
+    fadeSeconds: Double = 0.35
+  ) {
+    self.image = image
+    self.slot = slot
+    self.windows = windows
+    self.hiddenCaptionWindows = hiddenCaptionWindows
+    self.fadeSeconds = fadeSeconds
+  }
+}
+
+/// Timed images drawn over their delivery-frame window (with an optional canvas box).
+public struct CaptionExportCountdown: @unchecked Sendable {
+  public let images: [CGImage]
+  public let startFrame: Int
+  public let endFrame: Int
+  public let box: [Int]?
+  public let fadeSeconds: Double
+
+  public init(
+    images: [CGImage], startFrame: Int, endFrame: Int, box: [Int]? = nil,
+    fadeSeconds: Double = 0.35
+  ) {
+    self.images = images
+    self.startFrame = startFrame
+    self.endFrame = endFrame
+    self.box = box
+    self.fadeSeconds = fadeSeconds
+  }
+}
+
 /// The exported movie's video codec.
 public enum CaptionVideoCodec: String, Codable, Sendable {
   case h264
@@ -52,8 +96,12 @@ public enum CaptionVideoCodec: String, Codable, Sendable {
 /// AAC. The movie is written beside `output` under a hidden staging name, checked (frame count,
 /// tracks) and only then renamed onto `output`, which must not exist (never overwritten).
 public enum CaptionExport {
-  /// Bits per pixel per frame of the video's average bit rate (about 9 Mbit/s at 1080p30).
-  static let bitsPerPixel = 0.15
+  /// Bits per pixel per frame of the video's average bit rate (~7.7 Mbit/s at 720p30, ~17 Mbit/s
+  /// at 1080p30) so sharp subtitle outlines and gradients encode without compression smear.
+  static let bitsPerPixel = 0.28
+  /// Captions are drawn at this multiple of the output canvas and downsampled: a keyline thinner
+  /// than a pixel (0.93 px at 720p) would otherwise become a soft grey halo instead of an edge.
+  static let captionSupersample = 2
   static let audioRate = 48_000
   static let audioChannels = 2
   static let audioBitRate = 256_000
@@ -73,38 +121,120 @@ public enum CaptionExport {
   ///   - layout: places the captions (nil keeps the plan's positions); `faces` is needed by
   ///     `aboveFace`.
   ///   - fill: replaces every caption's face colours (nil keeps the plan's).
+  ///   - shadow: replaces every caption's shadow colour, offset, blur and opacity (nil keeps
+  ///     the plan's).
   ///   - speakerFills: a speaker's own face colours, over `fill` for that speaker's titles.
   ///   - nameplate: drawn under the captions on every frame (`CaptionNameplateRenderer.bitmap`).
+  ///   - iconless: drawn instead of `nameplate` on the plan's `iconsHidden` frames (the layer
+  ///     without the speakers' icons; nil draws nothing there).
+  ///   - spanIcons: the plan's speaker icons drawn only on their own frames (`iconSpans`).
   ///   - allowBurned: export a plan whose movie already has these captions burned in.
   ///   - music: a BGM mixed under the movie so that it wraps with it (the movie needs audio).
   ///   - progress: called with (frames written, frames in total) after each frame.
   public static func export(
     movie: URL, plan: CaptionPlan?, ranges: [CaptionExportRange]?, layout: CaptionLayout? = nil,
-    faces: CaptionFaces? = nil, fill: CaptionFill? = nil,
+    faces: CaptionFaces? = nil, fill: CaptionFill? = nil, shadow: CaptionShadow? = nil,
     speakerFills: [String: CaptionFill] = [:],
-    nameplate: MotionCaptionBitmap? = nil, output: URL, codec: CaptionVideoCodec = .h264,
-    allowBurned: Bool = false, music: CaptionExportMusic? = nil,
+    nameplate: MotionCaptionBitmap? = nil, iconless: MotionCaptionBitmap? = nil,
+    spanIcons: [CaptionSpanIcon] = [],
+    standIn: CaptionExportStandIn? = nil, countdown: CaptionExportCountdown? = nil,
+    output: URL,
+    codec: CaptionVideoCodec = .h264, allowBurned: Bool = false, music: CaptionExportMusic? = nil,
+    maxShortEdge: Int? = nil, crop: CaptionCropRect? = nil,
     progress: (@Sendable (Int, Int) -> Void)? = nil
   ) async throws -> CaptionExportReport {
+    let staging = try staging(for: output)
+    let asset = AVURLAsset(url: movie)
+    let (source, canvas) = try await tracks(asset, expected: plan.map(Canvas.init))
+    // The written picture is the window, so its canvas is the window's: the same 9:16 shape the
+    // source is cropped to (user, 2026-11-21).
+    if let crop, !crop.fits(width: canvas.width, height: canvas.height) {
+      throw CaptionRenderError.invalid("The crop window is outside the movie's picture")
+    }
+    // shortcut: a crop writes the picture alone; captions, nameplates, stand-ins and countdowns
+    // are laid out on the full frame, so combining them needs a portrait caption layout.
+    if crop != nil, plan != nil || nameplate != nil || iconless != nil || standIn != nil
+      || countdown != nil || !spanIcons.isEmpty
+    {
+      throw CaptionRenderError.invalid(
+        "A crop writes the picture alone; this export also draws captions")
+    }
+    let framed =
+      crop.map {
+        Canvas(width: $0.width, height: $0.height, rate: canvas.rate, frames: canvas.frames)
+      } ?? canvas
+    let outputCanvas = scaledCanvas(framed, maxShortEdge: maxShortEdge)
+    // Supersample only when downscaling: the plan's own renderer already antialiases its outlines
+    // at full size, and drawing a full-size export twice as large would only cost time.
+    let captionCanvas = outputCanvas == framed ? framed : supersampled(outputCanvas)
+    let factor = Double(captionCanvas.width) / Double(framed.width)
     var captions: Captions?
     if let plan {
       try plan.validate()
       guard allowBurned || !plan.burned else {
         throw CaptionRenderError.invalid("The plan's movie already has its captions burned in")
       }
-      if let nameplate {
-        guard (nameplate.width, nameplate.height) == (plan.width, plan.height) else {
+      for layer in [nameplate, iconless].compactMap({ $0 }) {
+        guard (layer.width, layer.height) == (plan.width, plan.height) else {
           throw CaptionRenderError.invalid("The nameplate is not on the plan's canvas")
         }
       }
+      let resolved = try layout.map {
+        try CaptionPlacement.resolve(plan: plan, layout: $0, faces: faces)
+      } ?? plan
+      let targetPlan =
+        captionCanvas == canvas
+        ? resolved
+        : try resolved.scaled(toWidth: captionCanvas.width, height: captionCanvas.height)
+      let targetShadow = captionCanvas == canvas ? shadow : shadow?.scaled(by: factor)
+      var overlay = try CaptionOverlay(
+        plan: targetPlan, layout: nil, faces: nil, fill: fill, shadow: targetShadow,
+        speakerFills: speakerFills)
+      overlay.spanIcons =
+        captionCanvas == canvas
+        ? spanIcons
+        : try spanIcons.map { span in
+          let scaled = try scaledBitmap(span.layer.bitmap, by: factor)
+          return CaptionSpanIcon(
+            startFrame: span.startFrame, endFrame: span.endFrame,
+            layer: CaptionLayer(bitmap: scaled, image: try scaled.image()))
+        }
+      let scaledNameplate = try nameplate.map {
+        captionCanvas == canvas
+          ? $0 : try scaledBitmap($0, toWidth: captionCanvas.width, height: captionCanvas.height)
+      }
+      let scaledIconless = try iconless.map {
+        captionCanvas == canvas
+          ? $0 : try scaledBitmap($0, toWidth: captionCanvas.width, height: captionCanvas.height)
+      }
       captions = Captions(
-        overlay: try CaptionOverlay(
-          plan: plan, layout: layout, faces: faces, fill: fill, speakerFills: speakerFills),
-        titles: plan.titles, nameplate: nameplate)
+        overlay: overlay,
+        titles: targetPlan.titles, nameplate: scaledNameplate, iconless: scaledIconless,
+        iconsShown: targetPlan)
     }
-    let staging = try staging(for: output)
-    let asset = AVURLAsset(url: movie)
-    let (source, canvas) = try await tracks(asset, expected: plan.map(Canvas.init))
+    // The stand-in and countdown are burned straight into the output frame, not resampled with
+    // the captions, so they are laid out on the output canvas: on the supersampled caption canvas
+    // they would be drawn `captionSupersample` times too large.
+    let overlayFactor = Double(outputCanvas.width) / Double(canvas.width)
+    let scaledStandIn = standIn.map { item in
+      outputCanvas == canvas
+        ? item
+        : CaptionExportStandIn(
+          image: item.image,
+          slot: CGRect(
+            x: item.slot.origin.x * overlayFactor, y: item.slot.origin.y * overlayFactor,
+            width: item.slot.width * overlayFactor, height: item.slot.height * overlayFactor),
+          windows: item.windows, hiddenCaptionWindows: item.hiddenCaptionWindows,
+          fadeSeconds: item.fadeSeconds)
+    }
+    let scaledCountdown = countdown.map { item in
+      outputCanvas == canvas
+        ? item
+        : CaptionExportCountdown(
+          images: item.images, startFrame: item.startFrame, endFrame: item.endFrame,
+          box: item.box?.map { Int((Double($0) * overlayFactor).rounded()) },
+          fadeSeconds: item.fadeSeconds)
+    }
     let segments = try segments(ranges, canvas: canvas)
     do {
       if music != nil, source.audio == nil {
@@ -112,10 +242,13 @@ public enum CaptionExport {
       }
       let seconds =
         Double(segments.reduce(0) { $0 + $1.endFrame - $1.startFrame }) / Double(canvas.rate)
-      var fit: CaptionExportMusicFit?
-      if let music { fit = try await MusicLoopFit.fit(music, seconds: seconds) }
+      var fit = music?.fit
+      if let music, fit == nil { fit = try await MusicLoopFit.fit(music, seconds: seconds) }
       let frames = try await write(
-        source, segments: segments, canvas: canvas, captions: &captions, to: staging,
+        source, segments: segments, sourceCanvas: canvas, outputCanvas: outputCanvas,
+        captionCanvas: captionCanvas, crop: crop,
+        captions: &captions, standIn: scaledStandIn, countdown: scaledCountdown,
+        to: staging,
         codec: codec, music: music.flatMap { chosen in fit.map { (chosen, $0) } },
         progress: progress)
       try await verify(staging, frames: frames, audio: source.audio != nil)
@@ -255,6 +388,9 @@ public enum CaptionExport {
     var overlay: CaptionOverlay
     let titles: [MotionCaptionTitle]
     let nameplate: MotionCaptionBitmap?
+    let iconless: MotionCaptionBitmap?
+    /// The plan whose `iconsHidden` says on which frames `iconless` is drawn instead.
+    let iconsShown: CaptionPlan
   }
 
   /// The movie's tracks and canvas, refused unless it is `expected` (the plan's) when given.
@@ -300,9 +436,15 @@ public enum CaptionExport {
   }
 
   /// Writes the joined, captioned ranges to `staging` and returns the frames written.
+  /// Video frames are scaled to `outputCanvas` before burning; captions, icons and stand-ins are
+  /// drawn on `captionCanvas` (a supersampled multiple of it) and downsampled, so sub-pixel
+  /// outlines stay crisp at any output size.
   static func write(
-    _ source: Source, segments: [CaptionExportSegment], canvas plan: Canvas,
-    captions: inout Captions?, to staging: URL,
+    _ source: Source, segments: [CaptionExportSegment], sourceCanvas plan: Canvas,
+    outputCanvas: Canvas, captionCanvas: Canvas, crop: CaptionCropRect? = nil,
+    captions: inout Captions?,
+    standIn: CaptionExportStandIn?,
+    countdown: CaptionExportCountdown?, to staging: URL,
     codec: CaptionVideoCodec, music: (CaptionExportMusic, CaptionExportMusicFit)?,
     progress: (@Sendable (Int, Int) -> Void)?
   ) async throws -> Int {
@@ -343,7 +485,13 @@ public enum CaptionExport {
       var mix: (tracks: [AVCompositionTrack], audioMix: AVAudioMix)?
       if let (chosen, fit) = music {
         try await MusicLoopFit.render(
-          chosen, fit, seconds: Double(total) / Double(plan.rate), to: looped)
+          chosen, fit, seconds: Double(total) / Double(plan.rate), from: chosen.from, to: looped)
+        if chosen.compressorEnabled,
+          Double(total) / Double(plan.rate) <= CaptionBGMCompressor.longestDuckedSeconds
+        {
+          try await CaptionBGMCompressor.duck(
+            bgmFile: looped, byVoiceTrack: audio, in: composition)
+        }
         let asset = AVURLAsset(url: looped)
         loop = asset
         mix = try await MusicLoopFit.mix(
@@ -359,10 +507,15 @@ public enum CaptionExport {
     let writer = try AVAssetWriter(outputURL: staging, fileType: .mp4)
     writer.shouldOptimizeForNetworkUse = true
     let picture = AVAssetWriterInput(
-      mediaType: .video, outputSettings: videoSettings(plan: plan, codec: codec))
+      mediaType: .video, outputSettings: videoSettings(plan: outputCanvas, codec: codec))
     picture.expectsMediaDataInRealTime = false
     let adaptor = AVAssetWriterInputPixelBufferAdaptor(
-      assetWriterInput: picture, sourcePixelBufferAttributes: nil)
+      assetWriterInput: picture,
+      sourcePixelBufferAttributes: [
+        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+        kCVPixelBufferWidthKey as String: outputCanvas.width,
+        kCVPixelBufferHeightKey as String: outputCanvas.height,
+      ])
     guard writer.canAdd(picture) else {
       throw CaptionRenderError.unavailable("The encoder rejected \(codec.rawValue)")
     }
@@ -395,8 +548,30 @@ public enum CaptionExport {
     var videoDone = false
     var audioDone = voice == nil
     var shown: [Int: Int]? = nil
+    var shownIcons: Bool? = nil
+    var shownSpans: [Int]? = nil
     let silent = speechless(captions?.titles ?? [], in: segments).map { Set($0) }
     var drawn: [UInt8] = []
+    var drawnOutput: [UInt8] = []
+    let standInBitmap = try standIn.map {
+      try bitmap(of: $0.image, in: $0.slot, aspectFill: false, canvas: outputCanvas)
+    }
+    let countdownRect: CGRect = {
+      if let box = countdown?.box, box.count == 4 {
+        return CGRect(x: box[0], y: box[1], width: box[2], height: box[3])
+      }
+      let side = Double(captionCanvas.width) * 0.34
+      return CGRect(
+        x: Double(captionCanvas.width) / 2 - side / 2,
+        y: Double(captionCanvas.height) / 2 - side / 2,
+        width: side, height: side)
+    }()
+    let countdownFill = countdown?.box?.count == 4
+    let countdownBitmaps = try (countdown?.images ?? []).map {
+      try bitmap(of: $0, in: countdownRect, aspectFill: countdownFill, canvas: outputCanvas)
+    }
+    var standInOpacity = 0.0
+    var countdownOpacity = 0.0
     do {
       while !videoDone || !audioDone {
         try Task.checkCancellation()
@@ -410,20 +585,85 @@ public enum CaptionExport {
               let delivery = deliveryFrame(frame, in: segments)
             else { throw CaptionRenderError.unavailable("The movie gave an unexpected frame") }
             if var current = captions {
+              let hidesTitles =
+                standIn?.hiddenCaptionWindows.contains {
+                  delivery >= $0.start && delivery < $0.end
+                } ?? false
               let hidden = silent[segmentIndex(frame, in: segments)]
-              let state = visible(current.titles, at: delivery).filter { !hidden.contains($0.key) }
-              if state != shown {
-                let bitmaps = try current.overlay.layers(at: delivery, hiding: hidden).map(\.bitmap)
-                let layers = (current.nameplate.map { [$0] } ?? []) + bitmaps
+              let state =
+                hidesTitles
+                ? [:] : visible(current.titles, at: delivery).filter { !hidden.contains($0.key) }
+              let icons = current.iconsShown.showsIcons(at: delivery)
+              let spans =
+                hidesTitles
+                ? []
+                : current.overlay.spanIcons.indices.filter {
+                  current.overlay.spanIcons[$0].shows(at: delivery)
+                }
+              if state != shown || icons != shownIcons || spans != shownSpans {
+                let bitmaps =
+                  hidesTitles
+                  ? [] : try current.overlay.layers(at: delivery, hiding: hidden).map(\.bitmap)
+                let under = icons ? current.nameplate : current.iconless
+                let layers = (under.map { [$0] } ?? []) + bitmaps
                 drawn =
                   layers.isEmpty
-                  ? [] : CaptionFrame.composite(layers, width: plan.width, height: plan.height)
+                  ? []
+                  : CaptionFrame.composite(
+                    layers, width: captionCanvas.width, height: captionCanvas.height)
+                drawnOutput =
+                  captionCanvas == outputCanvas
+                  ? drawn
+                  : try resampleCanvas(
+                    drawn, width: captionCanvas.width, height: captionCanvas.height,
+                    toWidth: outputCanvas.width, height: outputCanvas.height)
                 shown = state
+                shownIcons = icons
+                shownSpans = spans
                 captions = current
               }
             }
-            if !drawn.isEmpty { try CaptionFrame.burn(drawn, into: buffer) }
-            guard adaptor.append(buffer, withPresentationTime: pts) else {
+            let outputBuffer: CVPixelBuffer =
+              outputCanvas == plan
+              ? buffer
+              : try scale(buffer, crop: crop, to: outputCanvas, pool: adaptor.pixelBufferPool)
+            // The stand-in is the caption column's backdrop: it stays for its whole window and
+            // the captions are burned over it. Hiding it whenever a caption appeared made it
+            // blink in and out through a talking stretch (user, 2026-11-18).
+            if let standIn, let standInBitmap {
+              let inWindow =
+                standIn.windows.isEmpty
+                || standIn.windows.contains { delivery >= $0.start && delivery < $0.end }
+              let step =
+                standIn.fadeSeconds > 0
+                ? 1.0 / (standIn.fadeSeconds * Double(plan.rate)) : 1.0
+              standInOpacity =
+                inWindow
+                ? min(1, standInOpacity + step) : max(0, standInOpacity - step)
+              if standInOpacity > 0.001 {
+                try burnOverlay(standInBitmap, opacity: Float(standInOpacity), into: outputBuffer)
+              }
+            }
+            if !drawnOutput.isEmpty { try CaptionFrame.burn(drawnOutput, into: outputBuffer) }
+            if let countdown, !countdownBitmaps.isEmpty {
+              let active = (countdown.startFrame..<countdown.endFrame).contains(delivery)
+              let step =
+                countdown.fadeSeconds > 0
+                ? 1.0 / (countdown.fadeSeconds * Double(plan.rate)) : 1.0
+              countdownOpacity =
+                active
+                ? min(1, countdownOpacity + step) : max(0, countdownOpacity - step)
+              if countdownOpacity > 0.001 {
+                let share =
+                  Double(countdown.endFrame - countdown.startFrame)
+                  / Double(countdownBitmaps.count)
+                let rawIndex = Int(Double(delivery - countdown.startFrame) / share)
+                let index = min(max(rawIndex, 0), countdownBitmaps.count - 1)
+                try burnOverlay(
+                  countdownBitmaps[index], opacity: Float(countdownOpacity), into: outputBuffer)
+              }
+            }
+            guard adaptor.append(outputBuffer, withPresentationTime: pts) else {
               throw failure("The encoder rejected a frame", writer.error)
             }
             written += 1
@@ -502,15 +742,305 @@ public enum CaptionExport {
     return result
   }
 
+  /// The caption canvas at `captionSupersample` times `canvas`.
+  static func supersampled(_ canvas: Canvas) -> Canvas {
+    guard captionSupersample > 1 else { return canvas }
+    return Canvas(
+      width: canvas.width * captionSupersample, height: canvas.height * captionSupersample,
+      rate: canvas.rate, frames: canvas.frames)
+  }
+
+  /// A straight-alpha RGBA canvas resampled to another size, in premultiplied space so no dark
+  /// fringe appears on partly transparent edges.
+  static func resampleCanvas(
+    _ straight: [UInt8], width: Int, height: Int, toWidth: Int, height targetHeight: Int
+  ) throws -> [UInt8] {
+    var canvas = straight
+    guard width > 0, height > 0, toWidth > 0, targetHeight > 0,
+      straight.count == width * height * 4
+    else { return [] }
+    guard
+      let space = MotionCaptionBitmap.videoColorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
+      let source = CGContext(
+        data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+        space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+      let target = CGContext(
+        data: nil, width: toWidth, height: targetHeight, bitsPerComponent: 8,
+        bytesPerRow: toWidth * 4, space: space,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+    else { throw CaptionRenderError.unavailable("Cannot resample a caption canvas") }
+    // Premultiply the straight-alpha source once, then let CoreGraphics filter it.
+    canvas.withUnsafeMutableBytes { raw in
+      let pixels = raw.bindMemory(to: UInt8.self)
+      for index in stride(from: 0, to: width * height * 4, by: 4) {
+        let alpha = Float(pixels[index + 3]) / 255
+        for channel in 0..<3 {
+          pixels[index + channel] = UInt8(min(255, Float(pixels[index + channel]) * alpha + 0.5))
+        }
+      }
+      source.data?.copyMemory(from: raw.baseAddress!, byteCount: width * height * 4)
+    }
+    guard let image = source.makeImage() else {
+      throw CaptionRenderError.unavailable("Cannot read a caption canvas")
+    }
+    target.clear(CGRect(x: 0, y: 0, width: toWidth, height: targetHeight))
+    target.interpolationQuality = .high
+    target.draw(image, in: CGRect(x: 0, y: 0, width: toWidth, height: targetHeight))
+    guard let data = target.data else {
+      throw CaptionRenderError.unavailable("Cannot read the resampled canvas")
+    }
+    let count = toWidth * targetHeight * 4
+    var result = [UInt8](repeating: 0, count: count)
+    let sourcePointer = data.bindMemory(to: UInt8.self, capacity: count)
+    for index in stride(from: 0, to: count, by: 4) {
+      let alpha = sourcePointer[index + 3]
+      guard alpha > 0 else { continue }
+      if alpha == 255 {
+        result[index] = sourcePointer[index]
+        result[index + 1] = sourcePointer[index + 1]
+        result[index + 2] = sourcePointer[index + 2]
+        result[index + 3] = 255
+      } else {
+        let inverse = 255.0 / Float(alpha)
+        for channel in 0..<3 {
+          result[index + channel] = UInt8(
+            min(255, Float(sourcePointer[index + channel]) * inverse + 0.5))
+        }
+        result[index + 3] = alpha
+      }
+    }
+    return result
+  }
+
+  /// Target canvas scaled so its short edge is at most `maxShortEdge` (even dimensions).
+  static func scaledCanvas(_ plan: Canvas, maxShortEdge: Int?) -> Canvas {
+    guard let maxShortEdge, maxShortEdge > 0, min(plan.width, plan.height) > maxShortEdge else {
+      return plan
+    }
+    let width: Int
+    let height: Int
+    if plan.width <= plan.height {
+      width = maxShortEdge & ~1
+      height = max(2, Int((Double(plan.height) * Double(width) / Double(plan.width) / 2).rounded()) * 2)
+    } else {
+      height = maxShortEdge & ~1
+      width = max(2, Int((Double(plan.width) * Double(height) / Double(plan.height) / 2).rounded()) * 2)
+    }
+    return Canvas(width: width, height: height, rate: plan.rate, frames: plan.frames)
+  }
+
+  /// Renders `image` into `rect` on `canvas` (top-left origin), aspect-fill cropped or aspect-fit.
+  static func bitmap(of image: CGImage, in rect: CGRect, aspectFill: Bool, canvas: Canvas) throws
+    -> MotionCaptionBitmap
+  {
+    let boxWidth = max(1, Int(rect.width.rounded()))
+    let boxHeight = max(1, Int(rect.height.rounded()))
+    let originX = Int(rect.minX.rounded())
+    let originY = Int(rect.minY.rounded())
+    guard
+      let space = CGColorSpace(name: CGColorSpace.sRGB),
+      let context = CGContext(
+        data: nil, width: boxWidth, height: boxHeight, bitsPerComponent: 8,
+        bytesPerRow: boxWidth * 4, space: space,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+    else { throw CaptionRenderError.unavailable("Cannot allocate overlay bitmap") }
+    context.clear(CGRect(x: 0, y: 0, width: boxWidth, height: boxHeight))
+    let srcW = Double(image.width)
+    let srcH = Double(image.height)
+    let scaleX = Double(boxWidth) / max(srcW, 1)
+    let scaleY = Double(boxHeight) / max(srcH, 1)
+    let factor = aspectFill ? max(scaleX, scaleY) : min(scaleX, scaleY)
+    let drawW = srcW * factor
+    let drawH = srcH * factor
+    let drawRect = CGRect(
+      x: (Double(boxWidth) - drawW) / 2, y: (Double(boxHeight) - drawH) / 2,
+      width: drawW, height: drawH)
+    context.interpolationQuality = .high
+    context.draw(image, in: drawRect)
+    guard let data = context.data else {
+      throw CaptionRenderError.unavailable("Cannot read overlay bitmap")
+    }
+    let count = boxWidth * boxHeight * 4
+    var rgba = [UInt8](repeating: 0, count: count)
+    let ptr = data.bindMemory(to: UInt8.self, capacity: count)
+    for i in stride(from: 0, to: count, by: 4) {
+      let a = ptr[i + 3]
+      if a == 0 { continue }
+      if a == 255 {
+        rgba[i] = ptr[i]
+        rgba[i + 1] = ptr[i + 1]
+        rgba[i + 2] = ptr[i + 2]
+        rgba[i + 3] = 255
+      } else {
+        let inv = 255.0 / Float(a)
+        rgba[i] = UInt8(min(255, Float(ptr[i]) * inv + 0.5))
+        rgba[i + 1] = UInt8(min(255, Float(ptr[i + 1]) * inv + 0.5))
+        rgba[i + 2] = UInt8(min(255, Float(ptr[i + 2]) * inv + 0.5))
+        rgba[i + 3] = a
+      }
+    }
+    return MotionCaptionBitmap(
+      originX: originX, originY: originY, width: boxWidth, height: boxHeight, rgba: rgba)
+  }
+
+  /// Composites `bitmap` scaled by `opacity` directly onto an opaque 32BGRA `frame`.
+  static func burnOverlay(_ bitmap: MotionCaptionBitmap, opacity: Float, into frame: CVPixelBuffer)
+    throws
+  {
+    let width = CVPixelBufferGetWidth(frame)
+    let height = CVPixelBufferGetHeight(frame)
+    guard CVPixelBufferGetPixelFormatType(frame) == kCVPixelFormatType_32BGRA,
+      CVPixelBufferLockBaseAddress(frame, []) == kCVReturnSuccess
+    else { throw CaptionRenderError.unavailable("Cannot lock a video frame for overlay") }
+    defer { CVPixelBufferUnlockBaseAddress(frame, []) }
+    guard let base = CVPixelBufferGetBaseAddress(frame) else {
+      throw CaptionRenderError.unavailable("Cannot address a video frame for overlay")
+    }
+    let rowBytes = CVPixelBufferGetBytesPerRow(frame)
+    let pixels = base.bindMemory(to: UInt8.self, capacity: rowBytes * height)
+    for row in 0..<bitmap.height {
+      let y = bitmap.originY + row
+      guard (0..<height).contains(y) else { continue }
+      for col in 0..<bitmap.width {
+        let x = bitmap.originX + col
+        guard (0..<width).contains(x) else { continue }
+        let src = (row * bitmap.width + col) * 4
+        let alpha = bitmap.rgba[src + 3]
+        guard alpha > 0 else { continue }
+        let top = (Float(alpha) / 255) * opacity
+        let under = 1 - top
+        let dst = y * rowBytes + x * 4
+        pixels[dst] = UInt8(min(max(Float(bitmap.rgba[src + 2]) * top + Float(pixels[dst]) * under, 0), 255) + 0.5)
+        pixels[dst + 1] = UInt8(min(max(Float(bitmap.rgba[src + 1]) * top + Float(pixels[dst + 1]) * under, 0), 255) + 0.5)
+        pixels[dst + 2] = UInt8(min(max(Float(bitmap.rgba[src]) * top + Float(pixels[dst + 2]) * under, 0), 255) + 0.5)
+      }
+    }
+  }
+
+  /// Scales a 32BGRA `CVPixelBuffer` to `target` using Accelerate vImage.
+  static func scale(
+    _ source: CVPixelBuffer, crop: CaptionCropRect? = nil, to target: Canvas,
+    pool: CVPixelBufferPool?
+  ) throws
+    -> CVPixelBuffer
+  {
+    var outBuffer: CVPixelBuffer?
+    let status: CVReturn
+    if let pool {
+      status = CVPixelBufferPoolCreatePixelBuffer(nil, pool, &outBuffer)
+    } else {
+      status = CVPixelBufferCreate(
+        nil, target.width, target.height, kCVPixelFormatType_32BGRA, nil, &outBuffer)
+    }
+    guard status == kCVReturnSuccess, let dest = outBuffer else {
+      throw CaptionRenderError.unavailable("Cannot allocate scaled video frame")
+    }
+    guard CVPixelBufferLockBaseAddress(source, .readOnly) == kCVReturnSuccess else {
+      throw CaptionRenderError.unavailable("Cannot lock source frame for scaling")
+    }
+    defer { CVPixelBufferUnlockBaseAddress(source, .readOnly) }
+    guard CVPixelBufferLockBaseAddress(dest, []) == kCVReturnSuccess else {
+      throw CaptionRenderError.unavailable("Cannot lock target frame for scaling")
+    }
+    defer { CVPixelBufferUnlockBaseAddress(dest, []) }
+    guard let srcBase = CVPixelBufferGetBaseAddress(source),
+      let dstBase = CVPixelBufferGetBaseAddress(dest)
+    else { throw CaptionRenderError.unavailable("Cannot address frames for scaling") }
+    let srcRowBytes = CVPixelBufferGetBytesPerRow(source)
+    // The window is read in place: its first pixel is the frame's, offset by the crop's origin.
+    let window = crop ?? CaptionCropRect(
+      x: 0, y: 0, width: CVPixelBufferGetWidth(source), height: CVPixelBufferGetHeight(source))
+    var srcImg = vImage_Buffer(
+      data: srcBase.advanced(by: window.y * srcRowBytes + window.x * 4),
+      height: vImagePixelCount(window.height),
+      width: vImagePixelCount(window.width),
+      rowBytes: srcRowBytes)
+    var dstImg = vImage_Buffer(
+      data: dstBase,
+      height: vImagePixelCount(target.height),
+      width: vImagePixelCount(target.width),
+      rowBytes: CVPixelBufferGetBytesPerRow(dest))
+    let err = vImageScale_ARGB8888(&srcImg, &dstImg, nil, vImage_Flags(kvImageHighQualityResampling))
+    guard err == kvImageNoError else {
+      throw CaptionRenderError.unavailable("Frame scaling failed (\(err))")
+    }
+    return dest
+  }
+
+  /// Scales a `MotionCaptionBitmap` cleanly via high-quality CoreGraphics resampling, keeping
+  /// its `videoColorSpace` code values untouched.
+  static func scaledBitmap(_ source: MotionCaptionBitmap, by factor: Double) throws
+    -> MotionCaptionBitmap
+  {
+    let targetW = max(1, Int((Double(source.width) * factor).rounded()))
+    let targetH = max(1, Int((Double(source.height) * factor).rounded()))
+    let resampled = try resampleVideoBitmap(source, toWidth: targetW, height: targetH)
+    return MotionCaptionBitmap(
+      originX: Int((Double(source.originX) * factor).rounded()),
+      originY: Int((Double(source.originY) * factor).rounded()),
+      width: targetW, height: targetH, rgba: resampled)
+  }
+
+  static func scaledBitmap(_ source: MotionCaptionBitmap, toWidth width: Int, height: Int) throws
+    -> MotionCaptionBitmap
+  {
+    let resampled = try resampleVideoBitmap(source, toWidth: width, height: height)
+    return MotionCaptionBitmap(
+      originX: 0, originY: 0, width: width, height: height, rgba: resampled)
+  }
+
+  private static func resampleVideoBitmap(
+    _ source: MotionCaptionBitmap, toWidth width: Int, height: Int
+  ) throws -> [UInt8] {
+    let cg = try source.image()
+    guard
+      let space = MotionCaptionBitmap.videoColorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
+      let context = CGContext(
+        data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+        space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+    else { throw CaptionRenderError.unavailable("Cannot allocate scaled bitmap") }
+    context.clear(CGRect(x: 0, y: 0, width: width, height: height))
+    context.interpolationQuality = .high
+    context.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+    guard let data = context.data else {
+      throw CaptionRenderError.unavailable("Cannot read scaled bitmap")
+    }
+    let count = width * height * 4
+    var rgba = [UInt8](repeating: 0, count: count)
+    let ptr = data.bindMemory(to: UInt8.self, capacity: count)
+    for i in stride(from: 0, to: count, by: 4) {
+      let a = ptr[i + 3]
+      if a == 0 { continue }
+      if a == 255 {
+        rgba[i] = ptr[i]
+        rgba[i + 1] = ptr[i + 1]
+        rgba[i + 2] = ptr[i + 2]
+        rgba[i + 3] = 255
+      } else {
+        let inv = 255.0 / Float(a)
+        rgba[i] = UInt8(min(255, Float(ptr[i]) * inv + 0.5))
+        rgba[i + 1] = UInt8(min(255, Float(ptr[i + 1]) * inv + 0.5))
+        rgba[i + 2] = UInt8(min(255, Float(ptr[i + 2]) * inv + 0.5))
+        rgba[i + 3] = a
+      }
+    }
+    return rgba
+  }
+
   /// The writer input's settings; `[String: Any]` is AVAssetWriterInput's own parameter type.
   static func videoSettings(plan: Canvas, codec: CaptionVideoCodec) -> [String: Any] {
-    [
+    var compression: [String: Any] = [
+      AVVideoAverageBitRateKey: Int(Double(plan.width * plan.height * plan.rate) * bitsPerPixel),
+      AVVideoExpectedSourceFrameRateKey: plan.rate,
+      AVVideoMaxKeyFrameIntervalKey: plan.rate * 2,
+    ]
+    if codec == .h264 {
+      compression[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel
+    }
+    return [
       AVVideoCodecKey: codec == .h264 ? AVVideoCodecType.h264 : AVVideoCodecType.hevc,
       AVVideoWidthKey: plan.width, AVVideoHeightKey: plan.height,
-      AVVideoCompressionPropertiesKey: [
-        AVVideoAverageBitRateKey: Int(
-          Double(plan.width * plan.height * plan.rate) * bitsPerPixel)
-      ],
+      AVVideoCompressionPropertiesKey: compression,
       AVVideoColorPropertiesKey: [
         AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
         AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,

@@ -83,7 +83,7 @@ struct CaptionPlacementTests {
     let plan = try PlacementFixture.plan()
     let resolved = try CaptionPlacement.resolve(
       plan: plan, layout: CaptionLayout(mode: .top, margin: 40), faces: nil)
-    #expect(resolved.titles.map(\.y) == [379.771270718232, 379.771270718232, 379.771270718232])
+    #expect(resolved.titles.map(\.y) == [311.771270718232, 311.771270718232, 311.771270718232])
     #expect(resolved.titles.map(\.text) == plan.titles.map(\.text))
     #expect(resolved.nameplate == plan.nameplate)
   }
@@ -197,6 +197,45 @@ struct CaptionPlacementTests {
     MotionCaptionTitle(
       text: text, startFrame: 0, endFrame: 1, x: 0, y: 0,
       graphemeFrames: Array(repeating: 0, count: text.count))
+  }
+
+  @Test func aCentredCaptionThatWouldReachItsIconStartsAfterIt() throws {
+    let plan = try Self.iconPlan()
+    let title = MotionCaptionTitle(
+      text: "足かたいの", startFrame: 0, endFrame: 30, x: -900, y: -230,
+      graphemeFrames: Array(repeating: 0, count: 5), speaker: "left")
+    // Centred on 960 - 900 = 60, its block starts left of the icon's 252 right edge.
+    #expect(CaptionPlacement.clearOfIcon(-900, title: title, plan: plan, top: 700, box: 72) > -900)
+    let placed = try CaptionPlacement.placements(
+      plan: plan, layout: CaptionLayout(mode: .plan), faces: nil)
+    let width = CaptionPlacement.estimatedBlockWidth(title, style: plan.style)
+    let left = Double(plan.width) / 2 + placed[0].x - width / 2
+    #expect(left >= 252 + CaptionPlacement.iconGap - 0.001)
+  }
+
+  @Test func aCaptionClearOfItsIconAndOneAboveItKeepTheirPlace() throws {
+    let plan = try Self.iconPlan()
+    let clear = MotionCaptionTitle(
+      text: "あ", startFrame: 0, endFrame: 30, x: 300, y: -230,
+      graphemeFrames: [0], speaker: "left")
+    #expect(CaptionPlacement.clearOfIcon(300, title: clear, plan: plan, top: 700, box: 72) == 300)
+    let above = MotionCaptionTitle(
+      text: "足かたいの", startFrame: 0, endFrame: 30, x: -900, y: -230,
+      graphemeFrames: Array(repeating: 0, count: 5), speaker: "left")
+    #expect(CaptionPlacement.clearOfIcon(-240, title: above, plan: plan, top: 100, box: 72) == -240)
+  }
+
+  /// A plan whose one speaker's icon span sits left of the caption row (a 160 x 224 icon).
+  static func iconPlan() throws -> CaptionPlan {
+    var plan = try SpeakerFixture.plan()
+    plan.iconSpans = [
+      CaptionIconSpan(speaker: "left", box: [92, 652, 160, 224], startFrame: 0, endFrame: 300)
+    ]
+    return try plan.replacing(titles: [
+      MotionCaptionTitle(
+        text: "足かたいの", startFrame: 0, endFrame: 30, x: -900, y: -230,
+        graphemeFrames: Array(repeating: 0, count: 5), speaker: "left")
+    ])
   }
 
   @Test func aBlockIsItsWidestLineWithTheRimOnBothSides() throws {

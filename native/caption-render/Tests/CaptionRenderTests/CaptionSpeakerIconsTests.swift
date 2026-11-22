@@ -47,6 +47,90 @@ struct CaptionSpeakerIconsTests {
     #expect(try CaptionSpeakerIcons.bitmap(PlacementFixture.plan(), icons: [:]) == nil)
   }
 
+  /// The fixture plan with the left speaker's icon in a box at the top left.
+  static func boxedPlan(_ box: String = "[10, 20, 100, 120]") throws -> Data {
+    let text = String(decoding: try SpeakerFixture.data("caption-plan-v2.json"), as: UTF8.self)
+    return Data(
+      text.replacingOccurrences(
+        of: #""icon": "synthetic-multi.speaker-left.png","#,
+        with: #""icon": "synthetic-multi.speaker-left.png", "iconBox": \#(box),"#
+      ).utf8)
+  }
+
+  /// The fixture plan with its icons drawn only over spans of frames.
+  static func spannedPlan(_ spans: String) throws -> Data {
+    let text = String(decoding: try SpeakerFixture.data("caption-plan-v2.json"), as: UTF8.self)
+    return Data(
+      text.replacingOccurrences(
+        of: #""version": 2,"#, with: #""version": 2, "iconSpans": \#(spans),"#
+      ).utf8)
+  }
+
+  static let spans = """
+    [{"speaker": "left", "box": [10, 20, 100, 120], "startFrame": 0, "endFrame": 40},
+     {"speaker": "right", "box": [200, 20, 100, 120], "startFrame": 40, "endFrame": 80},
+     {"speaker": "left", "box": [10, 20, 100, 120], "startFrame": 80, "endFrame": 90}]
+    """
+
+  @Test func drawsSpannedIconsOnlyOnTheirFrames() throws {
+    let plan = try CaptionPlan.decode(Self.spannedPlan(Self.spans))
+    #expect(CaptionSpeakerIcons.placements(plan).isEmpty)
+    #expect(try CaptionSpeakerIcons.bitmap(plan, icons: Self.icons()) == nil)
+    let spanned = try CaptionSpeakerIcons.spanIcons(plan, icons: Self.icons())
+    #expect(spanned.map { [$0.startFrame, $0.endFrame] } == [[0, 40], [40, 80], [80, 90]])
+    #expect(spanned[0].layer.rect == CGRect(x: 10, y: 20, width: 100, height: 120))
+    #expect(spanned[1].layer.rect == CGRect(x: 200, y: 20, width: 100, height: 120))
+    #expect(Self.pixel(spanned[0].layer.bitmap, 0, 0) == [220, 60, 60, 255])
+    #expect(spanned[2].layer.image === spanned[0].layer.image)
+    #expect([39, 40].map(spanned[0].shows(at:)) == [true, false])
+    let left = try CaptionSpeakerIcons.spanIcons(plan, icons: Self.icons(), showing: ["left"])
+    #expect(left.map(\.startFrame) == [0, 80])
+    var overlay = try CaptionOverlay(plan: plan, layout: .plan)
+    overlay.spanIcons = spanned
+    let rects = try overlay.layers(at: 45).map(\.rect)
+    #expect(rects.first == CGRect(x: 200, y: 20, width: 100, height: 120))
+  }
+
+  @Test func aHiddenTitleTakesItsIconWithIt() throws {
+    let plan = try CaptionPlan.decode(Self.spannedPlan(Self.spans))
+    var overlay = try CaptionOverlay(plan: plan, layout: .plan)
+    overlay.spanIcons = try CaptionSpeakerIcons.spanIcons(plan, icons: Self.icons())
+    let icon = CGRect(x: 10, y: 20, width: 100, height: 120)
+    let hidden = try #require(plan.titles.firstIndex { $0.startFrame <= 20 && 20 < $0.endFrame })
+    #expect(try overlay.layers(at: 20).contains { $0.rect == icon })
+    #expect(try !overlay.layers(at: 20, hiding: [hidden]).contains { $0.rect == icon })
+  }
+
+  @Test func refusesASpanWithoutAnIconOrOutsideTheMovie() throws {
+    let middle = #"[{"speaker": "middle", "box": [1, 2, 3, 4], "startFrame": 0, "endFrame": 4}]"#
+    #expect(throws: CaptionRenderError.self) {
+      try CaptionPlan.decode(Self.spannedPlan(middle))
+    }
+    let late = #"[{"speaker": "left", "box": [1, 2, 3, 4], "startFrame": 0, "endFrame": 9999}]"#
+    #expect(throws: CaptionRenderError.self) {
+      try CaptionPlan.decode(Self.spannedPlan(late))
+    }
+    let empty = MotionCaptionBitmap(
+      originX: 0, originY: 0, width: 2, height: 1, rgba: [0, 0, 0, 0, 0, 0, 0, 0])
+    #expect(empty.cropped() == nil)
+  }
+
+  @Test func drawsABoxedIconAsItIsInItsBox() throws {
+    let plan = try CaptionPlan.decode(Self.boxedPlan())
+    #expect(
+      CaptionSpeakerIcons.placements(plan).first
+        == .init(id: "left", x: 10, y: 20, size: 100, ring: 0, height: 120))
+    let all = try #require(try CaptionSpeakerIcons.bitmap(plan, icons: Self.icons()))
+    #expect(Self.pixel(all, 10, 20) == [220, 60, 60, 255])  // no ring: the file's own corner
+    #expect(Self.pixel(all, 109, 139) == [220, 60, 60, 255])
+    #expect(Self.pixel(all, 110, 140) == [0, 0, 0, 0])
+  }
+
+  @Test(arguments: ["[10, 20, 100]", "[10, -1, 100, 120]", "[10, 20, 0, 120]"])
+  func refusesAMalformedIconBox(_ box: String) {
+    #expect(throws: CaptionRenderError.self) { try CaptionPlan.decode(Self.boxedPlan(box)) }
+  }
+
   @Test func refusesMissingOrChangedIcons() throws {
     let plan = try SpeakerFixture.plan()
     #expect(throws: CaptionRenderError.invalid("No icon file for speaker right")) {

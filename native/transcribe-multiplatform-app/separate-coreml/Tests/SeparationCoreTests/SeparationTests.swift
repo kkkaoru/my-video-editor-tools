@@ -6,12 +6,13 @@ import Testing
 
 /// First track is the window, second its negative; `swapsSecondCall` swaps them on the second window.
 private final class FakeModel: WindowModel {
-  let windowSamples: Int
+  let windowSizes: [Int]
   var seenWindows: [[Float]] = []
   var swapsSecondCall = false
   var result: [[Float]]?
 
-  init(windowSamples: Int) { self.windowSamples = windowSamples }
+  init(windowSamples: Int) { windowSizes = [windowSamples] }
+  init(windowSizes: [Int]) { self.windowSizes = windowSizes }
 
   func tracks(of window: [Float]) throws -> [[Float]] {
     seenWindows.append(window)
@@ -84,6 +85,20 @@ private func withTemporaryFolder(_ body: (URL) throws -> Void) throws {
     #expect(tracks[1].count == 2)
   }
 
+  @Test func padsToTheShortestLengthThatHoldsTheClip() throws {
+    let model = FakeModel(windowSizes: [20_000, 24_000])
+    _ = try ClipSeparator(model: model).separate(Array(repeating: 0.5, count: 2))
+    _ = try ClipSeparator(model: model).separate(Array(repeating: 0.5, count: 21_000))
+    #expect(model.seenWindows.map(\.count) == [20_000, 24_000])
+  }
+
+  @Test func longClipTakesTheLongestLengthAndItsLastWindowTheShortestThatHoldsIt() throws {
+    let model = FakeModel(windowSizes: [20_000, 24_000])
+    let tracks = try ClipSeparator(model: model).separate((0..<26_000).map { Float($0 % 7) - 3 })
+    #expect(model.seenWindows.map(\.count) == [24_000, 20_000])
+    #expect(tracks[0].count == 26_000)
+  }
+
   @Test func restoresTheLevelOfTheInput() throws {
     let model = FakeModel(windowSamples: 20_000)
     model.result = [Array(repeating: 2, count: 20_000), Array(repeating: 4, count: 20_000)]
@@ -127,6 +142,12 @@ private func withTemporaryFolder(_ body: (URL) throws -> Void) throws {
   @Test func refusesAWindowShorterThanTheOverlap() {
     #expect(throws: SeparationError.invalidModel("a window of 100 samples is too short")) {
       try ClipSeparator(model: FakeModel(windowSamples: 100)).separate([1])
+    }
+  }
+
+  @Test func refusesAModelWithoutALength() {
+    #expect(throws: SeparationError.invalidModel("a window of 0 samples is too short")) {
+      try ClipSeparator(model: FakeModel(windowSizes: [])).separate([1])
     }
   }
 
@@ -207,6 +228,20 @@ private enum TinyModel {
   static let wrongInput = "CAQSKQoRCgR3YXZlGgkqBwoBIBCggARSFAoGdHJhY2tzGgoqCAoCAiAQoIAEoh9MCh4KBmV4cGFuZBIEd2F2ZRoIZXhwYW5kZWSqRgMKAQAKJgoFdHdpY2USCGV4cGFuZGVkEghleHBhbmRlZBoGdHJhY2tzoj0AKAEwAQ=="
   static let wrongOutput = "CAQSKgoSCgR3YXZlGgoqCAoCASAQoIAEUhQKBnRyYWNrcxoKKggKAgIgEKCABKIfJAoeCgV0d2ljZRIEd2F2ZRIEd2F2ZRoGdHJhY2tzoj0AKAEwAQ=="
   static let samples = 32
+  /// `make_fixtures.py`"s ML program with functions of 24 and 32 samples: Manifest.json, model.mlmodel.
+  static let lengths = ["ewogICAgImZpbGVGb3JtYXRWZXJzaW9uIjogIjEuMC4wIiwKICAgICJpdGVtSW5mb0VudHJpZXMiOiB7CiAgICAgICAgIjZBMEE2NTAyLTZENUMtNEE4My1BNjk5LTU3MkI2RkU3QUIzNCI6IHsKICAgICAgICAgICAgImF1dGhvciI6ICJjb20uYXBwbGUuQ29yZU1MIiwKICAgICAgICAgICAgImRlc2NyaXB0aW9uIjogIkNvcmVNTCBNb2RlbCBXZWlnaHRzIiwKICAgICAgICAgICAgIm5hbWUiOiAid2VpZ2h0cyIsCiAgICAgICAgICAgICJwYXRoIjogImNvbS5hcHBsZS5Db3JlTUwvd2VpZ2h0cyIKICAgICAgICB9LAogICAgICAgICJDOTJGOUExQy1FN0JCLTQ5NEYtQjM3RC1FMUFGOUJERDFGMjMiOiB7CiAgICAgICAgICAgICJhdXRob3IiOiAiY29tLmFwcGxlLkNvcmVNTCIsCiAgICAgICAgICAgICJkZXNjcmlwdGlvbiI6ICJDb3JlTUwgTW9kZWwgU3BlY2lmaWNhdGlvbiIsCiAgICAgICAgICAgICJuYW1lIjogIm1vZGVsLm1sbW9kZWwiLAogICAgICAgICAgICAicGF0aCI6ICJjb20uYXBwbGUuQ29yZU1ML21vZGVsLm1sbW9kZWwiCiAgICAgICAgfQogICAgfSwKICAgICJyb290TW9kZWxJZGVudGlmaWVyIjogIkM5MkY5QTFDLUU3QkItNDk0Ri1CMzdELUUxQUY5QkREMUYyMyIKfQo=", "CAkSaaIBLwoCczASEgoEd2F2ZRoKKggKAgEYEKCABBoVCgZ0cmFja3MaCyoJCgMCARgQoIAEogEvCgJzMRISCgR3YXZlGgoqCAoCASAQoIAEGhUKBnRyYWNrcxoLKgkKAwIBIBCggASqAQJzMLIfsg4IARKVBwoCczASjgcKGgoEd2F2ZRISChAICxACGgQKAggBGgQKAggYEgdDb3JlTUw4GuYGCgdDb3JlTUw4EtoGEgZ0cmFja3MaeQoFY29uc3QaJAoUZXhwYW5kX2RpbXNfMF9heGVzXzASDAoKCBcQARoECgIIASoeCgN2YWwSFxIMCgoIFxABGgQKAggBGgcKBRIDCgEAKioKBG5hbWUSIhIECgIIAhoaChgiFgoUZXhwYW5kX2RpbXNfMF9heGVzXzAajgEKC2V4cGFuZF9kaW1zEg0KAXgSCAoGCgR3YXZlEiAKBGF4ZXMSGAoWChRleHBhbmRfZGltc18wX2F4ZXNfMBopCg1leHBhbmRfZGltc18wEhgKFggLEAMaBAoCCAEaBAoCCAEaBAoCCBgqIwoEbmFtZRIbEgQKAggCGhMKESIPCg1leHBhbmRfZGltc18wGlYKBWNvbnN0GhEKCW11bF8wX3lfMBIECgIICyoZCgN2YWwSEhIECgIICxoKCggKBgoEAACAvyofCgRuYW1lEhcSBAoCCAIaDwoNIgsKCW11bF8wX3lfMBpxCgNtdWwSFgoBeBIRCg8KDWV4cGFuZF9kaW1zXzASEgoBeRINCgsKCW11bF8wX3lfMBohCgVtdWxfMBIYChYICxADGgQKAggBGgQKAggBGgQKAggYKhsKBG5hbWUSExIECgIIAhoLCgkiBwoFbXVsXzAaWwoFY29uc3QaFQoNdHJhY2tzX2F4aXNfMBIECgIIFyoWCgN2YWwSDxIECgIIFxoHCgUSAwoBACojCgRuYW1lEhsSBAoCCAIaEwoRIg8KDXRyYWNrc19heGlzXzAaZwoFY29uc3QaGwoTdHJhY2tzX2ludGVybGVhdmVfMBIECgIIASoWCgN2YWwSDxIECgIIARoHCgUaAwoBACopCgRuYW1lEiESBAoCCAIaGQoXIhUKE3RyYWNrc19pbnRlcmxlYXZlXzAasgEKBmNvbmNhdBIlCgppbnRlcmxlYXZlEhcKFQoTdHJhY2tzX2ludGVybGVhdmVfMBIZCgRheGlzEhEKDwoNdHJhY2tzX2F4aXNfMBIkCgZ2YWx1ZXMSGgoPCg1leHBhbmRfZGltc18wCgcKBW11bF8wGiIKBnRyYWNrcxIYChYICxADGgQKAggCGgQKAggBGgQKAggYKhwKBG5hbWUSFBIECgIIAhoMCgoiCAoGdHJhY2tzEpUHCgJzMRKOBwoaCgR3YXZlEhIKEAgLEAIaBAoCCAEaBAoCCCASB0NvcmVNTDga5gYKB0NvcmVNTDgS2gYSBnRyYWNrcxp5CgVjb25zdBokChRleHBhbmRfZGltc18wX2F4ZXNfMBIMCgoIFxABGgQKAggBKh4KA3ZhbBIXEgwKCggXEAEaBAoCCAEaBwoFEgMKAQAqKgoEbmFtZRIiEgQKAggCGhoKGCIWChRleHBhbmRfZGltc18wX2F4ZXNfMBqOAQoLZXhwYW5kX2RpbXMSDQoBeBIICgYKBHdhdmUSIAoEYXhlcxIYChYKFGV4cGFuZF9kaW1zXzBfYXhlc18wGikKDWV4cGFuZF9kaW1zXzASGAoWCAsQAxoECgIIARoECgIIARoECgIIICojCgRuYW1lEhsSBAoCCAIaEwoRIg8KDWV4cGFuZF9kaW1zXzAaVgoFY29uc3QaEQoJbXVsXzBfeV8wEgQKAggLKhkKA3ZhbBISEgQKAggLGgoKCAoGCgQAAIC/Kh8KBG5hbWUSFxIECgIIAhoPCg0iCwoJbXVsXzBfeV8wGnEKA211bBIWCgF4EhEKDwoNZXhwYW5kX2RpbXNfMBISCgF5Eg0KCwoJbXVsXzBfeV8wGiEKBW11bF8wEhgKFggLEAMaBAoCCAEaBAoCCAEaBAoCCCAqGwoEbmFtZRITEgQKAggCGgsKCSIHCgVtdWxfMBpbCgVjb25zdBoVCg10cmFja3NfYXhpc18wEgQKAggXKhYKA3ZhbBIPEgQKAggXGgcKBRIDCgEAKiMKBG5hbWUSGxIECgIIAhoTChEiDwoNdHJhY2tzX2F4aXNfMBpnCgVjb25zdBobChN0cmFja3NfaW50ZXJsZWF2ZV8wEgQKAggBKhYKA3ZhbBIPEgQKAggBGgcKBRoDCgEAKikKBG5hbWUSIRIECgIIAhoZChciFQoTdHJhY2tzX2ludGVybGVhdmVfMBqyAQoGY29uY2F0EiUKCmludGVybGVhdmUSFwoVChN0cmFja3NfaW50ZXJsZWF2ZV8wEhkKBGF4aXMSEQoPCg10cmFja3NfYXhpc18wEiQKBnZhbHVlcxIaCg8KDWV4cGFuZF9kaW1zXzAKBwoFbXVsXzAaIgoGdHJhY2tzEhgKFggLEAMaBAoCCAIaBAoCCAEaBAoCCCAqHAoEbmFtZRIUEgQKAggCGgwKCiIICgZ0cmFja3M="]
+  /// Two functions of 32 samples each.
+  static let sameLength = ["ewogICAgImZpbGVGb3JtYXRWZXJzaW9uIjogIjEuMC4wIiwKICAgICJpdGVtSW5mb0VudHJpZXMiOiB7CiAgICAgICAgIjhCNTc0QTY0LUEyQTYtNEZGRi1BQTUwLUQ4OTkyMkMyMEQ4QSI6IHsKICAgICAgICAgICAgImF1dGhvciI6ICJjb20uYXBwbGUuQ29yZU1MIiwKICAgICAgICAgICAgImRlc2NyaXB0aW9uIjogIkNvcmVNTCBNb2RlbCBTcGVjaWZpY2F0aW9uIiwKICAgICAgICAgICAgIm5hbWUiOiAibW9kZWwubWxtb2RlbCIsCiAgICAgICAgICAgICJwYXRoIjogImNvbS5hcHBsZS5Db3JlTUwvbW9kZWwubWxtb2RlbCIKICAgICAgICB9LAogICAgICAgICI5RDJFQTkxMC0zQjZGLTQwODQtQjJBQS04MDlFQjc3NzNEOTEiOiB7CiAgICAgICAgICAgICJhdXRob3IiOiAiY29tLmFwcGxlLkNvcmVNTCIsCiAgICAgICAgICAgICJkZXNjcmlwdGlvbiI6ICJDb3JlTUwgTW9kZWwgV2VpZ2h0cyIsCiAgICAgICAgICAgICJuYW1lIjogIndlaWdodHMiLAogICAgICAgICAgICAicGF0aCI6ICJjb20uYXBwbGUuQ29yZU1ML3dlaWdodHMiCiAgICAgICAgfQogICAgfSwKICAgICJyb290TW9kZWxJZGVudGlmaWVyIjogIjhCNTc0QTY0LUEyQTYtNEZGRi1BQTUwLUQ4OTkyMkMyMEQ4QSIKfQo=", "CAkSaaIBLwoCczASEgoEd2F2ZRoKKggKAgEgEKCABBoVCgZ0cmFja3MaCyoJCgMCASAQoIAEogEvCgJzMRISCgR3YXZlGgoqCAoCASAQoIAEGhUKBnRyYWNrcxoLKgkKAwIBIBCggASqAQJzMLIfsg4IARKVBwoCczASjgcKGgoEd2F2ZRISChAICxACGgQKAggBGgQKAgggEgdDb3JlTUw4GuYGCgdDb3JlTUw4EtoGEgZ0cmFja3MaeQoFY29uc3QaJAoUZXhwYW5kX2RpbXNfMF9heGVzXzASDAoKCBcQARoECgIIASoeCgN2YWwSFxIMCgoIFxABGgQKAggBGgcKBRIDCgEAKioKBG5hbWUSIhIECgIIAhoaChgiFgoUZXhwYW5kX2RpbXNfMF9heGVzXzAajgEKC2V4cGFuZF9kaW1zEg0KAXgSCAoGCgR3YXZlEiAKBGF4ZXMSGAoWChRleHBhbmRfZGltc18wX2F4ZXNfMBopCg1leHBhbmRfZGltc18wEhgKFggLEAMaBAoCCAEaBAoCCAEaBAoCCCAqIwoEbmFtZRIbEgQKAggCGhMKESIPCg1leHBhbmRfZGltc18wGlYKBWNvbnN0GhEKCW11bF8wX3lfMBIECgIICyoZCgN2YWwSEhIECgIICxoKCggKBgoEAACAvyofCgRuYW1lEhcSBAoCCAIaDwoNIgsKCW11bF8wX3lfMBpxCgNtdWwSFgoBeBIRCg8KDWV4cGFuZF9kaW1zXzASEgoBeRINCgsKCW11bF8wX3lfMBohCgVtdWxfMBIYChYICxADGgQKAggBGgQKAggBGgQKAgggKhsKBG5hbWUSExIECgIIAhoLCgkiBwoFbXVsXzAaWwoFY29uc3QaFQoNdHJhY2tzX2F4aXNfMBIECgIIFyoWCgN2YWwSDxIECgIIFxoHCgUSAwoBACojCgRuYW1lEhsSBAoCCAIaEwoRIg8KDXRyYWNrc19heGlzXzAaZwoFY29uc3QaGwoTdHJhY2tzX2ludGVybGVhdmVfMBIECgIIASoWCgN2YWwSDxIECgIIARoHCgUaAwoBACopCgRuYW1lEiESBAoCCAIaGQoXIhUKE3RyYWNrc19pbnRlcmxlYXZlXzAasgEKBmNvbmNhdBIlCgppbnRlcmxlYXZlEhcKFQoTdHJhY2tzX2ludGVybGVhdmVfMBIZCgRheGlzEhEKDwoNdHJhY2tzX2F4aXNfMBIkCgZ2YWx1ZXMSGgoPCg1leHBhbmRfZGltc18wCgcKBW11bF8wGiIKBnRyYWNrcxIYChYICxADGgQKAggCGgQKAggBGgQKAgggKhwKBG5hbWUSFBIECgIIAhoMCgoiCAoGdHJhY2tzEpUHCgJzMRKOBwoaCgR3YXZlEhIKEAgLEAIaBAoCCAEaBAoCCCASB0NvcmVNTDga5gYKB0NvcmVNTDgS2gYSBnRyYWNrcxp5CgVjb25zdBokChRleHBhbmRfZGltc18wX2F4ZXNfMBIMCgoIFxABGgQKAggBKh4KA3ZhbBIXEgwKCggXEAEaBAoCCAEaBwoFEgMKAQAqKgoEbmFtZRIiEgQKAggCGhoKGCIWChRleHBhbmRfZGltc18wX2F4ZXNfMBqOAQoLZXhwYW5kX2RpbXMSDQoBeBIICgYKBHdhdmUSIAoEYXhlcxIYChYKFGV4cGFuZF9kaW1zXzBfYXhlc18wGikKDWV4cGFuZF9kaW1zXzASGAoWCAsQAxoECgIIARoECgIIARoECgIIICojCgRuYW1lEhsSBAoCCAIaEwoRIg8KDWV4cGFuZF9kaW1zXzAaVgoFY29uc3QaEQoJbXVsXzBfeV8wEgQKAggLKhkKA3ZhbBISEgQKAggLGgoKCAoGCgQAAIC/Kh8KBG5hbWUSFxIECgIIAhoPCg0iCwoJbXVsXzBfeV8wGnEKA211bBIWCgF4EhEKDwoNZXhwYW5kX2RpbXNfMBISCgF5Eg0KCwoJbXVsXzBfeV8wGiEKBW11bF8wEhgKFggLEAMaBAoCCAEaBAoCCAEaBAoCCCAqGwoEbmFtZRITEgQKAggCGgsKCSIHCgVtdWxfMBpbCgVjb25zdBoVCg10cmFja3NfYXhpc18wEgQKAggXKhYKA3ZhbBIPEgQKAggXGgcKBRIDCgEAKiMKBG5hbWUSGxIECgIIAhoTChEiDwoNdHJhY2tzX2F4aXNfMBpnCgVjb25zdBobChN0cmFja3NfaW50ZXJsZWF2ZV8wEgQKAggBKhYKA3ZhbBIPEgQKAggBGgcKBRoDCgEAKikKBG5hbWUSIRIECgIIAhoZChciFQoTdHJhY2tzX2ludGVybGVhdmVfMBqyAQoGY29uY2F0EiUKCmludGVybGVhdmUSFwoVChN0cmFja3NfaW50ZXJsZWF2ZV8wEhkKBGF4aXMSEQoPCg10cmFja3NfYXhpc18wEiQKBnZhbHVlcxIaCg8KDWV4cGFuZF9kaW1zXzAKBwoFbXVsXzAaIgoGdHJhY2tzEhgKFggLEAMaBAoCCAIaBAoCCAEaBAoCCCAqHAoEbmFtZRIUEgQKAggCGgwKCiIICgZ0cmFja3M="]
+
+  static func package(_ files: [String], in folder: URL) throws -> URL {
+    let package = folder.appendingPathComponent("tiny.mlpackage")
+    let model = package.appendingPathComponent("Data/com.apple.CoreML")
+    // the manifest lists the (empty) weights folder too
+    try FileManager.default.createDirectory(at: model.appendingPathComponent("weights"), withIntermediateDirectories: true)
+    try #require(Data(base64Encoded: files[0])).write(to: package.appendingPathComponent("Manifest.json"))
+    try #require(Data(base64Encoded: files[1])).write(to: model.appendingPathComponent("model.mlmodel"))
+    return package
+  }
 
   static func file(_ base64: String, in folder: URL) throws -> URL {
     let file = folder.appendingPathComponent("tiny.mlmodel")
@@ -222,7 +257,7 @@ private enum TinyModel {
       let model = try CoreMLWindowModel(source: source, compilingIn: folder)
       let compiled = folder.appendingPathComponent("separation.mlmodelc")
       #expect(FileManager.default.fileExists(atPath: compiled.path))
-      #expect(model.windowSamples == TinyModel.samples)
+      #expect(model.windowSizes == [TinyModel.samples])
       let window = (0..<TinyModel.samples).map(Float.init)
       #expect(try model.tracks(of: window) == [window, window])
       try model.removeCompiled()
@@ -236,7 +271,7 @@ private enum TinyModel {
       let compiled = folder.appendingPathComponent("separation.mlmodelc")
       try FileManager.default.createDirectory(at: compiled, withIntermediateDirectories: true)
       let model = try CoreMLWindowModel(source: source, compilingIn: folder)
-      #expect(model.windowSamples == TinyModel.samples)
+      #expect(model.windowSizes == [TinyModel.samples])
     }
   }
 
@@ -247,6 +282,30 @@ private enum TinyModel {
       try model.removeCompiled()
       #expect(FileManager.default.fileExists(atPath: compiled.path))
       try FileManager.default.removeItem(at: compiled)
+    }
+  }
+
+  @Test func loadsEachFunctionOfAPackageAtItsLength() throws {
+    try withTemporaryFolder { folder in
+      let model = try CoreMLWindowModel(source: TinyModel.package(TinyModel.lengths, in: folder), compilingIn: folder)
+      #expect(model.windowSizes == [24, TinyModel.samples])
+      let short = (0..<24).map(Float.init)
+      #expect(try model.tracks(of: short) == [short, short.map { -$0 }])
+      let long = (0..<TinyModel.samples).map(Float.init)
+      #expect(try model.tracks(of: long) == [long, long.map { -$0 }])
+      #expect(throws: SeparationError.invalidModel("no function takes 10 samples")) {
+        try model.tracks(of: Array(repeating: 0, count: 10))
+      }
+      try model.removeCompiled()
+    }
+  }
+
+  @Test func refusesTwoFunctionsOfOneLength() throws {
+    try withTemporaryFolder { folder in
+      let source = try TinyModel.package(TinyModel.sameLength, in: folder)
+      #expect(throws: SeparationError.invalidModel("two functions take 32 samples")) {
+        try CoreMLWindowModel(source: source, compilingIn: folder)
+      }
     }
   }
 

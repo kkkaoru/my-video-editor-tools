@@ -223,6 +223,8 @@ public enum CaptionPlacement {
   static let defaultFaceGap = 60.0
   static let defaultMinScore = 0.5
   static let defaultMaxDrift = 150.0
+  /// The room a caption keeps beside its speaker's icon.
+  static let iconGap = 12.0
 
   /// The plan with every title moved to its resolved position. `faces` is needed only by
   /// `aboveFace`.
@@ -230,7 +232,7 @@ public enum CaptionPlacement {
     throws -> CaptionPlan
   {
     let resolved = try placements(plan: plan, layout: layout, faces: faces)
-    return try plan.replacing(
+    return try plan.moving(
       titles: zip(plan.titles, resolved).map { $0.moved(x: $1.x, y: $1.y) })
   }
 
@@ -256,7 +258,7 @@ public enum CaptionPlacement {
     }
   }
 
-  /// The gap between stacked unassigned titles (`speaker_subtitles.STACK_GAP`).
+  /// The gap between stacked titles (`speaker_subtitles.STACK_GAP`).
   static let stackGap = 12.0
 
   /// Each title's resolved Motion position and its basis.
@@ -271,8 +273,9 @@ public enum CaptionPlacement {
     }
     let height = Double(plan.height)
     let width = Double(plan.width)
+    let margins = verticalMargins(plan)
     var observed: [String: [(frame: Int, top: Double)]] = [:]
-    var stack: [(end: Int, top: Double, bottom: Double)] = []
+    var stacks: [String: [(end: Int, top: Double, bottom: Double)]] = [:]
     var result: [Placement] = []
     for title in plan.titles {
       let speaker = plan.version == 2 ? title.speaker : nil
@@ -302,16 +305,61 @@ public enum CaptionPlacement {
           (basis, placed) = (.plan, top)
         }
       }
-      placed = max(0, min(placed + options.offsetY, height - box))
-      if plan.version == 2, speaker == nil {
-        placed = stacked(placed, box: box, title: title, stack: &stack)
+      placed = max(margins.top, min(placed + options.offsetY, height - margins.bottom - box))
+      if plan.version == 2 {
+        let group = stackGroup(title)
+        placed = stacked(
+          placed, box: box, title: title, canvas: height,
+          reach: iconReach(plan: plan, title: title, top: top, box: box),
+          stack: &stacks[group, default: []])
       }
-      let x = insideSafeZone(
-        max(-width / 2, min(title.x + options.offsetX, width / 2)), title: title, plan: plan)
+      let x = clearOfIcon(
+        insideSafeZone(
+          max(-width / 2, min(title.x + options.offsetX, width / 2)), title: title, plan: plan),
+        title: title, plan: plan, top: placed, box: box)
       result.append(
         Placement(x: x, y: height / 2 - (placed + padding + emAscent * size), basis: basis))
     }
     return result
+  }
+
+  /// The plan's top and bottom margins, or a tenth of its height each where it has none
+  /// (`replay.caption_safe_zone.safe_vertical`): no block leaves them.
+  static func verticalMargins(_ plan: CaptionPlan) -> (top: Double, bottom: Double) {
+    let defaultMargin = Int((Double(plan.height) / 10).rounded())
+    return (
+      Double(plan.safeTop ?? defaultMargin), Double(plan.safeBottom ?? defaultMargin))
+  }
+
+  /// A title's x moved right just enough that its estimated block clears its speaker's icon
+  /// when the two would overlap: a centred title wide enough to reach into the icon starts
+  /// after it instead of being drawn over it (user, 2026-11-17). Every plan is placed through
+  /// here, so a new delivery's captions clear their icons without per-video settings.
+  static func clearOfIcon(
+    _ x: Double, title: MotionCaptionTitle, plan: CaptionPlan, top: Double, box: Double
+  ) -> Double {
+    guard let icon = iconBox(of: title, plan: plan) else { return x }
+    let iconTop = Double(icon[1])
+    let iconBottom = iconTop + Double(icon[3])
+    guard top < iconBottom + iconGap, top + box > iconTop - iconGap else { return x }
+    // Positions are Motion's (canvas centre, x right); the icon box is top-left pixels.
+    let centre = Double(plan.width) / 2 + x
+    let width = estimatedBlockWidth(title, style: title.style ?? plan.style)
+    let left = title.alignment == .left ? centre : centre - width / 2
+    let clearAt = Double(icon[0] + icon[2]) + iconGap
+    return left < clearAt ? x + (clearAt - left) : x
+  }
+
+  /// The icon a title shows beside it: the span over its start, else its speaker's box when
+  /// that speaker draws one on every frame.
+  static func iconBox(of title: MotionCaptionTitle, plan: CaptionPlan) -> [Int]? {
+    guard let speaker = title.speaker else { return nil }
+    if let spans = plan.iconSpans {
+      return spans.first {
+        $0.speaker == speaker && ($0.startFrame..<$0.endFrame).contains(title.startFrame)
+      }?.box
+    }
+    return (plan.speakers ?? []).first { $0.id == speaker }?.iconBox
   }
 
   /// A centred title's position with its estimated block between the plan's margins; a block wider
@@ -329,8 +377,10 @@ public enum CaptionPlacement {
 
   /// The widest line at 0.6 em per ASCII character, 0.5 em per half-width form and 1 em per other
   /// character, with the rim on both sides.
-  static func estimatedBlockWidth(_ title: MotionCaptionTitle, style: MotionCaptionStyle) -> Double {
-    let widest = title.text.split(separator: "\n", omittingEmptySubsequences: false)
+  static func estimatedBlockWidth(_ title: MotionCaptionTitle, style: MotionCaptionStyle) -> Double
+  {
+    let widest =
+      title.text.split(separator: "\n", omittingEmptySubsequences: false)
       .map { line in
         line.unicodeScalars.reduce(0.0) { total, scalar in
           total + (scalar.isASCII ? 0.6 : (0xFF61...0xFFDC).contains(scalar.value) ? 0.5 : 1.0)
@@ -340,22 +390,52 @@ public enum CaptionPlacement {
     return widest * style.fontSize + 2 * (style.rim + rimAntialias)
   }
 
-  /// An unassigned title's top in the lowest free slot among the overlapping unassigned titles
-  /// already placed (`speaker_subtitles._LaneStack`, in top-down canvas pixels).
+  /// The titles a version-2 title stacks with (`caption_layout_file.stack_group`): the
+  /// unassigned ones, or the titles at its x, so speakers sharing one place show together when
+  /// their times overlap (up to three at once, user 2026-11-14); a title clear of them stays.
+  static func stackGroup(_ title: MotionCaptionTitle) -> String {
+    title.speaker == nil ? "" : "x\(title.x)"
+  }
+
+  /// A title's top among the overlapping titles of its group already placed
+  /// (`caption_layout_file.stacked`, in top-down canvas pixels): of its own bottom and those just
+  /// above and just below each, the nearest to its own (the higher on a tie) that clears them all
+  /// and stays on the canvas; else the highest that clears them.
   static func stacked(
-    _ placed: Double, box: Double, title: MotionCaptionTitle,
+    _ placed: Double, box: Double, title: MotionCaptionTitle, canvas: Double,
+    reach: (above: Double, below: Double) = (0, 0),
     stack: inout [(end: Int, top: Double, bottom: Double)]
   ) -> Double {
     stack.removeAll { $0.end <= title.startFrame }
-    let candidates = Set([placed + box] + stack.map { $0.top - stackGap }).sorted(by: >)
+    let height = box + reach.above + reach.below
+    let own = placed + box + reach.below
+    let candidates = Set(
+      [own] + stack.map { $0.top - stackGap } + stack.map { $0.bottom + stackGap + height })
+    let clear = candidates.filter { candidate in
+      stack.allSatisfy {
+        candidate <= $0.top - stackGap || candidate - height >= $0.bottom + stackGap
+      }
+    }
+    let shown = clear.filter { height <= $0 && $0 <= canvas }
     let bottom =
-      candidates.first { candidate in
-        stack.allSatisfy {
-          candidate <= $0.top - stackGap || candidate - box >= $0.bottom + stackGap
-        }
-      } ?? candidates[candidates.count - 1]
-    stack.append((title.endFrame, bottom - box, bottom))
-    return bottom - box
+      shown.min { (abs($0 - own), $0) < (abs($1 - own), $1) } ?? clear.min() ?? own
+    stack.append((title.endFrame, bottom - height, bottom))
+    return bottom - reach.below - box
+  }
+
+  /// How far the icon span over a title's start reaches above and below the title's plan box
+  /// (`caption_layout_file.icon_reach`): a span moves with its title, so stacking keeps the
+  /// icons, and the names under them, clear as well.
+  static func iconReach(plan: CaptionPlan, title: MotionCaptionTitle, top: Double, box: Double)
+    -> (above: Double, below: Double)
+  {
+    guard
+      let span = plan.iconSpans?.first(where: {
+        $0.speaker == title.speaker && ($0.startFrame..<$0.endFrame).contains(title.startFrame)
+      })
+    else { return (0, 0) }
+    let y = Double(span.box[1])
+    return (max(0, top - y), max(0, y + Double(span.box[3]) - top - box))
   }
 
   /// (frame, top) observations of `speaker`'s face (nil: an unassigned title or a version-1
@@ -392,8 +472,10 @@ public enum CaptionPlacement {
   /// A speaker's lane band in canvas pixels: from the midpoint with its left neighbour
   /// (inclusive) to the one with its right neighbour (exclusive), open at the ends.
   static func band(of speaker: String, plan: CaptionPlan) -> Range<Double> {
-    let centres = (plan.speakers ?? []).map { (id: $0.id, x: Double(plan.width) / 2 + $0.laneX) }
-      .sorted { $0.x < $1.x }
+    let centres = (plan.speakers ?? []).map {
+      (id: $0.id, x: Double(plan.width) / 2 + ($0.faceLaneX ?? $0.laneX))
+    }
+    .sorted { $0.x < $1.x }
     // Validated plans name only their own speakers; an unknown one has no band.
     guard let index = centres.firstIndex(where: { $0.id == speaker }) else { return 0..<0 }
     let low = index == 0 ? -Double.infinity : (centres[index - 1].x + centres[index].x) / 2

@@ -187,13 +187,13 @@ const MOSSFORMER2_MEMORY_GIB: u64 = 2;
 pub const MOSSFORMER2_COREML_ID: &str = "mossformer2-ss-16k-coreml";
 const MOSSFORMER2_COREML_SOURCE: &str = "https://huggingface.co/kkk4oru/mossformer2-ss-16k-coreml";
 const MOSSFORMER2_COREML_PACKAGE: &str = "model.mlpackage";
-/// About 1.1 GB of unified memory in all, partly estimated.
-const MOSSFORMER2_COREML_MEMORY_GIB: u64 = 2;
+/// One function per whole second from 3 to 8 s, all loaded: 2.1 GB peak footprint (2026-11-14).
+const MOSSFORMER2_COREML_MEMORY_GIB: u64 = 3;
 const fn coreml_file(path: &'static str, size: u64, sha256: &'static str) -> FileSpec {
     FileSpec {
         url_kind: UrlKind::HuggingFace {
             repo: "kkk4oru/mossformer2-ss-16k-coreml",
-            revision: "00ad477c4ee88956c4852161f0bcb21d0fd40b98",
+            revision: "4e4638a6d4c0737603abbdcbb3c878ae18a34ca8",
         },
         path,
         size,
@@ -204,17 +204,17 @@ const MOSSFORMER2_COREML_FILES: [FileSpec; 3] = [
     coreml_file(
         "model.mlpackage/Manifest.json",
         617,
-        "ecc977b873a7c7b454d54cc909b55b72a5d362a2dc7b594fdcb4e706bf777c1b",
+        "3199adeacb7089c056ba50da71d57538e4568737b6ff8448ada82a478a582225",
     ),
     coreml_file(
         "model.mlpackage/Data/com.apple.CoreML/model.mlmodel",
-        1_811_303,
-        "76d8219d0e23750f9b14900b58f211aeeb18e6b1acfff2a893c6ecb0bc307bce",
+        10_820_837,
+        "f4aee3a61c6fd3efae5830dd0cf784ba9464ff1004f7321323b66f60751a2dff",
     ),
     coreml_file(
         "model.mlpackage/Data/com.apple.CoreML/weights/weight.bin",
-        129_964_736,
-        "3c64c07066c55bb840da968804f75976638fe3fbb96ec26494fd27ee0ec7bb35",
+        187_584_512,
+        "1e3dac32c35978bb234e3ce391c1f1e1150fcbb1226b50b2f90071c36097489e",
     ),
 ];
 const MOSSFORMER2_FILES: [FileSpec; 1] = [FileSpec {

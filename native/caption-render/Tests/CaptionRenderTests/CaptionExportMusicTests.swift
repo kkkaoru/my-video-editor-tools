@@ -38,7 +38,7 @@ import Testing
     try await MusicLoopFit.samples(url)
   }
 
-  @Test func theFitFindsTheMusicsRepeatWithinTheStretchItAllows() throws {
+  @Test func theFitFindsTheMusicsRepeat() throws {
     let step = Double(MusicLoopFit.hop) / Double(MusicLoopFit.rate)
     let period = 500
     let features = Self.repeating(period: period, frames: 3_000)
@@ -54,6 +54,112 @@ import Testing
       repeating: 1 / sqrt(Float(MusicLoopFit.bands)), count: 2_000 * MusicLoopFit.bands)
     let fit = try #require(MusicLoopFit.fit(features: features, seconds: 400 * step))
     #expect(abs(fit.length - 400 * step) < 1e-9)
+  }
+
+  @Test func aTrackShorterThanTheMovieIsRepeatedUnderIt() async throws {
+    let directory = try Synthetic.directory()
+    defer { Synthetic.remove(directory) }
+    // A 6 s track under a 4 s movie: the track covers the movie, so it plays through once.
+    let music = try Self.music(in: directory, seconds: 6, period: 2)
+    let source = CaptionExportMusic(file: music, gain: 0.5)
+    let fit = try await MusicLoopFit.fit(source, seconds: 4)
+    let file = directory.appendingPathComponent("repeated.caf")
+    try await MusicLoopFit.render(source, fit, seconds: 4, to: file)
+    let audio = try AVAudioFile(forReading: file)
+    #expect(audio.length == AVAudioFramePosition(4 * CaptionExport.audioRate))
+    let samples = try await MusicLoopFit.samples(file, rate: CaptionExport.audioRate)
+    func level(_ range: Range<Int>) -> Float { range.map { abs(samples[$0]) }.max() ?? 0 }
+    let rate = CaptionExport.audioRate
+    #expect(level(0..<(rate / 2)) > 0.01)
+    #expect(level((3 * rate)..<(4 * rate)) > 0.01)
+  }
+
+  /// A track that covers the movie plays through once: no part of it sounds twice, which is what
+  /// a short fitted loop under a long movie is heard as (user, 2026-11-21).
+  @Test func aTrackLongerThanTheMoviePlaysThroughItOnce() async throws {
+    let directory = try Synthetic.directory()
+    defer { Synthetic.remove(directory) }
+    let music = try Self.music(in: directory, seconds: 30, period: 4)
+    let source = CaptionExportMusic(file: music, gain: 0.5)
+    let fit = try await MusicLoopFit.fit(source, seconds: 20)
+    #expect(fit.start == 0)
+    #expect(abs(fit.length - 20) < 0.01)
+  }
+
+  /// A track the movie outlasts repeats whole, not as one fitted phrase of it.
+  @Test func aTrackShorterThanTheMovieRepeatsWhole() async throws {
+    let directory = try Synthetic.directory()
+    defer { Synthetic.remove(directory) }
+    let music = try Self.music(in: directory, seconds: 6, period: 2)
+    let source = CaptionExportMusic(file: music, gain: 0.5)
+    let fit = try await MusicLoopFit.fit(source, seconds: 20)
+    #expect(fit.start == 0)
+    #expect(abs(fit.length - 6) < 0.05)
+    let file = directory.appendingPathComponent("whole.caf")
+    try await MusicLoopFit.render(source, fit, seconds: 20, to: file)
+    let audio = try AVAudioFile(forReading: file)
+    #expect(audio.length == AVAudioFramePosition(20 * CaptionExport.audioRate))
+    let samples = try await MusicLoopFit.samples(file, rate: CaptionExport.audioRate)
+    let rate = CaptionExport.audioRate
+    #expect((samples[(18 * rate)..<(19 * rate)]).map { abs($0) }.max() ?? 0 > 0.01)
+  }
+
+  /// The seam is the only blend: past it the export is the part itself at the music's gain, so no
+  /// second musical moment sounds under the first (a two-second fold is heard as a dissonance).
+  @Test func theExportIsThePartItselfPastItsShortSeam() async throws {
+    let directory = try Synthetic.directory()
+    defer { Synthetic.remove(directory) }
+    let music = try Self.music(in: directory, seconds: 12, period: 2)
+    let gain: Float = 0.5
+    let source = CaptionExportMusic(file: music, gain: gain)
+    let fit = try await MusicLoopFit.fit(source, seconds: 2)
+    let file = directory.appendingPathComponent("seam.caf")
+    try await MusicLoopFit.render(source, fit, seconds: 2, to: file)
+    let samples = try await MusicLoopFit.samples(file, rate: CaptionExport.audioRate)
+    let own = try await MusicLoopFit.samples(music, rate: CaptionExport.audioRate)
+    let start = Int((fit.start * Double(CaptionExport.audioRate)).rounded())
+    var worst: Float = 0
+    for offset in (CaptionExport.audioRate / 2)..<(CaptionExport.audioRate / 2 + 2_000) {
+      worst = max(worst, abs(samples[offset] - gain * own[start + offset]))
+    }
+    #expect(worst < 1e-4)
+  }
+
+  /// A piece of a join begins where the join has got to in the loop, so the bed carries on
+  /// across a piece switch instead of sounding the loop's start again (user, 2026-11-21).
+  @Test func aPieceBeginsWhereTheJoinHasGotToInTheLoop() async throws {
+    let directory = try Synthetic.directory()
+    defer { Synthetic.remove(directory) }
+    let music = try Self.music(in: directory, seconds: 12, period: 2)
+    let source = CaptionExportMusic(file: music, gain: 0.5)
+    let fit = try await MusicLoopFit.fit(source, seconds: 2)
+    let whole = directory.appendingPathComponent("whole.caf")
+    let later = directory.appendingPathComponent("later.caf")
+    try await MusicLoopFit.render(source, fit, seconds: 2, to: whole)
+    try await MusicLoopFit.render(source, fit, seconds: 2, from: 1, to: later)
+    let first = try await MusicLoopFit.samples(whole, rate: CaptionExport.audioRate)
+    let second = try await MusicLoopFit.samples(later, rate: CaptionExport.audioRate)
+    let rate = CaptionExport.audioRate
+    var worst: Float = 0
+    for index in 0..<rate {
+      worst = max(worst, abs(second[index] - first[(rate + index) % first.count]))
+    }
+    #expect(worst < 1e-4)
+  }
+
+  /// One loop for a whole join: the fit is taken once and every piece starts where the one
+  /// before it ended, rather than each fitting and starting its own loop.
+  @Test func aJoinSharesOneLoopAndStartsEachPieceLaterInIt() async throws {
+    let directory = try Synthetic.directory()
+    defer { Synthetic.remove(directory) }
+    let music = try Self.music(in: directory, seconds: 12, period: 2)
+    let source = CaptionExportMusic(file: music, gain: 0.5)
+    let fitted = try await source.fitted(seconds: 10)
+    let fit = try #require(fitted.fit)
+    #expect(try await fitted.fitted(seconds: 3).fit == fit)
+    #expect(fitted.starting(at: 7).fit == fit)
+    #expect(fitted.starting(at: 7).from == 7)
+    #expect(fitted.starting(at: 7).gain == source.gain)
   }
 
   @Test func musicTooShortForTheLoopHasNoFit() {
@@ -90,7 +196,7 @@ import Testing
     #expect(report.frames == 30)
     let fit = try #require(report.music)
     #expect(fit.start >= 0)
-    #expect(abs(fit.length - 1) <= MusicLoopFit.maximumStretch)
+    #expect(abs(fit.length - 1) <= 0.05)
     func level(_ samples: [Float]) -> Float { samples.reduce(0) { max($0, abs($1)) } }
     #expect(try await level(Self.samples(plain)) < 0.01)
     #expect(try await level(Self.samples(mixed)) > 0.05)
@@ -130,8 +236,43 @@ import Testing
       directory: directory)
     #expect(command.music?.file.path == "/w/b.m4a")
     #expect(abs((command.music?.gain ?? 0) - 0.1) < 1e-5)
+    #expect(command.music?.compressorEnabled == true)
+    let uncompressed = try CaptionBurnCommand(
+      arguments: ["m.mp4", "p.json", "o.mp4", "--music", "b.m4a", "--no-bgm-compressor"],
+      directory: directory)
+    #expect(uncompressed.music?.compressorEnabled == false)
     let plain = try CaptionBurnCommand(
       arguments: ["m.mp4", "p.json", "o.mp4"], directory: directory)
     #expect(plain.music == nil)
+  }
+
+  @Test func sidechainCompressorDucksBGMDuringSpeechAndLeavesSilenceUntouched() {
+    // No constant compression: silent pauses and wide voice-to-BGM margins keep 0 dB reduction.
+    #expect(CaptionBGMCompressor.gainReductionDB(voiceDB: -50, bgmDB: -30) == 0)
+    #expect(CaptionBGMCompressor.gainReductionDB(voiceDB: -16, bgmDB: -40) == 0)
+    // Only when the voice-to-BGM difference is below the minimum margin does reduction engage.
+    let tight = CaptionBGMCompressor.gainReductionDB(voiceDB: -22, bgmDB: -28)
+    #expect(tight > 3 && tight <= CaptionBGMCompressor.maxReductionDB)
+
+    let rate = 1_000.0
+    // Wide margin: BGM at -34 dBFS (0.02) under -12 dBFS voice (0.25) is untouched.
+    var quietBGM = [Float](repeating: 0.02, count: 1_000)
+    let clearVoice = [Float](repeating: 0.25, count: 1_000)
+    CaptionBGMCompressor.duck(bgm: &quietBGM, voice: clearVoice, sampleRate: rate, channels: 1)
+    #expect(quietBGM[800] == 0.02)
+
+    // Tight margin: 0.5 s silence, 0.8 s voice (with a 100 ms mid-phrase syllable gap), then silence.
+    let frames = 2_000
+    var tightBGM = [Float](repeating: 0.2, count: frames)
+    let phraseVoice = (0..<frames).map { i -> Float in
+      if i < 500 || i >= 1_300 { return 0 }
+      if i >= 900 && i < 1_000 { return 0 }  // 100 ms syllable gap
+      return 0.25
+    }
+    CaptionBGMCompressor.duck(bgm: &tightBGM, voice: phraseVoice, sampleRate: rate, channels: 1)
+    #expect(tightBGM[250] == 0.2)
+    #expect(tightBGM[850] < 0.14)
+    // Hold prevents choppy pumping during the 100 ms syllable gap.
+    #expect(abs(tightBGM[990] - tightBGM[850]) < 0.015)
   }
 }

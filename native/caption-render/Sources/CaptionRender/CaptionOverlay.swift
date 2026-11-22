@@ -28,6 +28,8 @@ public struct CaptionOverlay {
   public let titles: [MotionCaptionTitle]
   public let style: MotionCaptionStyle
   public let fill: CaptionFill?
+  /// The Viewer's shadow for every title; nil keeps each style's own.
+  public let shadow: CaptionShadow?
   /// Face colours per `MotionCaptionTitle.speaker`, over `fill` for that speaker's titles.
   public let speakerFills: [String: CaptionFill]
   /// Drawn under the captions on every frame by `draw(frame:in:)`: the nameplate and speaker
@@ -35,19 +37,23 @@ public struct CaptionOverlay {
   public let underlay: MotionCaptionBitmap?
   public let canvasWidth: Int
   public let canvasHeight: Int
+  /// Speaker icons drawn under the titles on their own frames (`CaptionSpeakerIcons.spanIcons`).
+  public var spanIcons: [CaptionSpanIcon] = []
   var states: [Int: State] = [:]
   /// Bitmaps drawn so far (cache misses).
   public private(set) var drawn = 0
 
   /// `fill` replaces every title's face colours (its own style's included); nil keeps them.
+  /// `shadow` replaces every title's shadow (its own style's included); nil keeps them.
   /// `speakerFills` gives a speaker's titles their own colours instead (multiple speakers;
   /// titles without a speaker, or of a speaker not listed, use `fill`).
   public init(
     titles: [MotionCaptionTitle], style: MotionCaptionStyle, fill: CaptionFill? = nil,
-    speakerFills: [String: CaptionFill] = [:], underlay: MotionCaptionBitmap? = nil,
-    canvasWidth: Int, canvasHeight: Int
+    shadow: CaptionShadow? = nil, speakerFills: [String: CaptionFill] = [:],
+    underlay: MotionCaptionBitmap? = nil, canvasWidth: Int, canvasHeight: Int
   ) throws {
     try style.validate()
+    try shadow?.validate()
     for chosen in [fill].compactMap({ $0 }) + speakerFills.values {
       _ = try style.applying(chosen)
     }
@@ -55,6 +61,7 @@ public struct CaptionOverlay {
     self.titles = titles
     self.style = style
     self.fill = fill
+    self.shadow = shadow
     self.speakerFills = speakerFills
     self.underlay = underlay
     self.canvasWidth = canvasWidth
@@ -68,15 +75,15 @@ public struct CaptionOverlay {
   /// `speakerFills` says otherwise.
   public init(
     plan: CaptionPlan, layout: CaptionLayout? = nil, faces: CaptionFaces? = nil,
-    fill: CaptionFill? = nil, speakerFills: [String: CaptionFill] = [:],
-    underlay: MotionCaptionBitmap? = nil
+    fill: CaptionFill? = nil, shadow: CaptionShadow? = nil,
+    speakerFills: [String: CaptionFill] = [:], underlay: MotionCaptionBitmap? = nil
   ) throws {
     let placed = try layout.map {
       try CaptionPlacement.resolve(plan: plan, layout: $0, faces: faces)
     }
     let plan = placed ?? plan
     try self.init(
-      titles: plan.titles, style: plan.style, fill: fill,
+      titles: plan.titles, style: plan.style, fill: fill, shadow: shadow,
       speakerFills: plan.speakerFills().merging(speakerFills) { $1 }, underlay: underlay,
       canvasWidth: plan.width,
       canvasHeight: plan.height)
@@ -85,7 +92,15 @@ public struct CaptionOverlay {
   /// The captions showing on `frame`, in title order (later ones are drawn on top), without the
   /// titles at the indices in `hiding`.
   public mutating func layers(at frame: Int, hiding: Set<Int> = []) throws -> [CaptionLayer] {
-    var shown: [CaptionLayer] = []
+    // A hidden title takes its icon with it: an icon never shows without its caption.
+    let covered = titles.enumerated().filter {
+      hiding.contains($0.offset)
+        && ($0.element.startFrame..<$0.element.endFrame).contains(frame)
+    }.map { ($0.element.startFrame, $0.element.endFrame) }
+    var shown = spanIcons.filter { span in
+      span.shows(at: frame)
+        && !covered.contains { $0.0 >= span.startFrame && $0.0 < span.endFrame }
+    }.map(\.layer)
     for (index, title) in titles.enumerated() {
       let visible = title.visible(at: frame)
       guard visible > 0, !hiding.contains(index) else {
@@ -103,8 +118,7 @@ public struct CaptionOverlay {
       }
       let renderer = try MotionCaptionRenderer(
         title, style: try resolved(title.style ?? style, speaker: title.speaker),
-        canvasWidth: canvasWidth,
-        canvasHeight: canvasHeight)
+        canvasWidth: canvasWidth, canvasHeight: canvasHeight, shadow: shadow)
       let layer = try layer(renderer, visible: visible)
       states[index] = State(renderer: renderer, visible: visible, layer: layer)
       shown.append(layer)

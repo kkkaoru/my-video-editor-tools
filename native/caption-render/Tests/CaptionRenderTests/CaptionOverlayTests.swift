@@ -11,9 +11,12 @@ struct CaptionOverlayTests {
   static let second = MotionCaptionTitle(
     text: "日", startFrame: 2, endFrame: 6, x: 0, y: -60, graphemeFrames: [2])
 
-  static func overlay(fill: CaptionFill? = nil) throws -> CaptionOverlay {
+  static func overlay(fill: CaptionFill? = nil, shadow: CaptionShadow? = nil) throws
+    -> CaptionOverlay
+  {
     try CaptionOverlay(
-      titles: [first, second], style: style, fill: fill, canvasWidth: 320, canvasHeight: 320)
+      titles: [first, second], style: style, fill: fill, shadow: shadow, canvasWidth: 320,
+      canvasHeight: 320)
   }
 
   @Test func singleFillUsesTheTopColour() throws {
@@ -29,6 +32,19 @@ struct CaptionOverlayTests {
     }
   }
 
+  @Test func aFillCanRecolourTheBorderBand() throws {
+    let green = try Self.style.applying(
+      CaptionFill(top: "#FFFFFF", bottom: "#FFFFFF", gradient: false, border: "#2DB84B"))
+    let kept = try Self.style.applying(
+      CaptionFill(top: "#FFFFFF", bottom: "#FFFFFF", gradient: false))
+    #expect(green.whiteBorderColor == "#2DB84B")
+    #expect(kept.whiteBorderColor == nil)
+    #expect(throws: CaptionRenderError.invalid("Invalid Motion caption style")) {
+      try Self.style.applying(
+        CaptionFill(top: "#FFFFFF", bottom: "#FFFFFF", gradient: false, border: "green"))
+    }
+  }
+
   @Test func singleFillDrawsOneColourOnEveryFaceRow() throws {
     let fill = CaptionFill(top: "#FF0000", bottom: "#0000FF", gradient: false)
     var overlay = try Self.overlay(fill: fill)
@@ -37,24 +53,35 @@ struct CaptionOverlayTests {
     #expect(!pixels.contains([0, 0, 255, 255]))
   }
 
+  @Test func drawsEveryTitleWithTheViewersShadow() throws {
+    var overlay = try Self.overlay(
+      shadow: CaptionShadow(colour: "#FFFF00", offsetY: 24, sigma: 0, opacity: 1))
+    let pixels = try #require(overlay.layers(at: 3).first).bitmap
+    #expect(MotionCaptionRendererTests.pixels(pixels).contains([255, 255, 0, 255]))
+    var hidden = try Self.overlay(shadow: CaptionShadow(opacity: 0))
+    let without = try #require(hidden.layers(at: 3).first).bitmap
+    #expect(without.height < pixels.height)
+  }
+
   @Test func keepsOnlyTheCurrentStateOfEachVisibleTitle() throws {
     var overlay = try Self.overlay()
     #expect(try overlay.layers(at: 0).count == 1)
+    // The first frame shows the title whole, the next only its first graphemes: drawn again.
     #expect(try overlay.layers(at: 1).count == 1)
-    #expect(overlay.drawn == 1)
+    #expect(overlay.drawn == 2)
     let both = try overlay.layers(at: 2)
     #expect(both.count == 2)
-    #expect(overlay.drawn == 3)
+    #expect(overlay.drawn == 4)
     #expect(both[0].rect == both[0].bitmap.rect)
     #expect(try overlay.layers(at: 3).count == 2)
-    #expect(overlay.drawn == 3)
+    #expect(overlay.drawn == 4)
     #expect(try overlay.layers(at: 4).count == 1)
     #expect(overlay.states.keys.sorted() == [1])
     #expect(try overlay.layers(at: 9).isEmpty)
     #expect(overlay.states.isEmpty)
     // Seeking back lays the title out again.
     #expect(try overlay.layers(at: 0).count == 1)
-    #expect(overlay.drawn == 4)
+    #expect(overlay.drawn == 5)
   }
 
   @Test func drawsAFrameAsTheMovieComposesIt() throws {
@@ -116,6 +143,9 @@ struct CaptionOverlayTests {
     }
     #expect(throws: CaptionRenderError.self) {
       try Self.overlay(fill: CaptionFill(top: "#FF0000", bottom: "nope", gradient: true))
+    }
+    #expect(throws: CaptionRenderError.invalid("Invalid caption shadow")) {
+      try Self.overlay(shadow: CaptionShadow(opacity: 2))
     }
   }
 }

@@ -59,12 +59,25 @@ public struct MotionCaptionStyle: Codable, Equatable, Sendable {
   public let bottomLocation: Double
   /// Motion writes linear light with this pure power law into its BT.709-tagged output.
   public let outputGamma: Double
+  /// `#RRGGBB` of the inner outline (the white band) and the outer one (the rim); nil is style
+  /// 20's white and black. Optional plan keys, written only when set (a text logo's own).
+  public let whiteBorderColor: String?
+  public let rimColor: String?
+  /// How far the gradient eases between its stops: 1 is Motion's smootherstep, 0 a straight
+  /// blend. Not a plan key: only the Viewer's fill changes it (`CaptionFill.smoothness`).
+  public private(set) var smoothness = 1.0
+
+  enum CodingKeys: String, CodingKey {
+    case fontName, fontSize, faceGrow, keyline, whiteBorder, rim, shadowOpacity, shadowOffsetY,
+      shadowSigma, gradientTop, gradientBottom, topLocation, bottomLocation, outputGamma,
+      whiteBorderColor, rimColor
+  }
 
   public init(
     fontName: String, fontSize: Double, faceGrow: Double, keyline: Double, whiteBorder: Double,
     rim: Double, shadowOpacity: Double, shadowOffsetY: Double, shadowSigma: Double,
     gradientTop: String, gradientBottom: String, topLocation: Double, bottomLocation: Double,
-    outputGamma: Double
+    outputGamma: Double, whiteBorderColor: String? = nil, rimColor: String? = nil
   ) {
     self.fontName = fontName
     self.fontSize = fontSize
@@ -80,11 +93,13 @@ public struct MotionCaptionStyle: Codable, Equatable, Sendable {
     self.topLocation = topLocation
     self.bottomLocation = bottomLocation
     self.outputGamma = outputGamma
+    self.whiteBorderColor = whiteBorderColor
+    self.rimColor = rimColor
   }
 
   /// Throws `CaptionRenderError.invalid` unless the lengths are finite and non-negative, the
-  /// outlines nest (face ≤ keyline ≤ white band ≤ rim), the stops are ordered fractions and
-  /// both colours are `#RRGGBB`.
+  /// outlines nest (face ≤ keyline ≤ white band ≤ rim), the stops are ordered fractions, the
+  /// smoothness is a fraction and both colours are `#RRGGBB`.
   public func validate() throws {
     let lengths = [
       fontSize, faceGrow, keyline, whiteBorder, rim, shadowOffsetY, shadowSigma, outputGamma,
@@ -93,36 +108,135 @@ public struct MotionCaptionStyle: Codable, Equatable, Sendable {
       faceGrow <= keyline, keyline <= whiteBorder, whiteBorder <= rim,
       (0...1).contains(shadowOpacity),
       (0...1).contains(topLocation), (topLocation...1).contains(bottomLocation),
-      CaptionRGB(hex: gradientTop) != nil, CaptionRGB(hex: gradientBottom) != nil
+      (0...1).contains(smoothness),
+      CaptionRGB(hex: gradientTop) != nil, CaptionRGB(hex: gradientBottom) != nil,
+      [whiteBorderColor, rimColor].allSatisfy({ $0.map { CaptionRGB(hex: $0) != nil } ?? true })
     else { throw CaptionRenderError.invalid("Invalid Motion caption style") }
   }
 
-  /// This style with the Viewer's fill colours; validated like any style.
+  /// This style with one plan key (`CodingKeys`) set to `value`; nil unless that is a valid style.
+  public func replacing(_ key: String, with value: Any) -> MotionCaptionStyle? {
+    replacing([key: value])
+  }
+
+  /// This style with several plan keys set at once (outlines that must stay nested move
+  /// together); nil unless every key is a plan key and the result is a valid style.
+  public func replacing(_ changes: [String: Any]) -> MotionCaptionStyle? {
+    guard
+      var object = (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(self)))
+        as? [String: Any], changes.keys.allSatisfy({ CodingKeys(rawValue: $0) != nil })
+    else { return nil }
+    object.merge(changes) { $1 }
+    guard let data = try? JSONSerialization.data(withJSONObject: object),
+      var style = try? JSONDecoder().decode(MotionCaptionStyle.self, from: data)
+    else { return nil }
+    style.smoothness = smoothness
+    return (try? style.validate()) == nil ? nil : style
+  }
+
+  /// This style with the face grown to `weight` (pixels beyond the glyph outline), every outline
+  /// beyond it moved by the same amount so their widths stay; nil when `weight` is negative.
+  public func weighted(_ weight: Double) -> MotionCaptionStyle? {
+    let change = weight - faceGrow
+    return replacing([
+      "faceGrow": weight, "keyline": keyline + change, "whiteBorder": whiteBorder + change,
+      "rim": rim + change,
+    ])
+  }
+
+  /// This style with the Viewer's fill colours, stops and smoothness; validated like any style.
   public func applying(_ fill: CaptionFill) throws -> MotionCaptionStyle {
-    let style = MotionCaptionStyle(
+    var style = MotionCaptionStyle(
       fontName: fontName, fontSize: fontSize, faceGrow: faceGrow, keyline: keyline,
       whiteBorder: whiteBorder, rim: rim, shadowOpacity: shadowOpacity,
       shadowOffsetY: shadowOffsetY, shadowSigma: shadowSigma, gradientTop: fill.top,
       // A gradient between two equal stops is the single fill, drawn by the same code path.
-      gradientBottom: fill.gradient ? fill.bottom : fill.top, topLocation: topLocation,
-      bottomLocation: bottomLocation, outputGamma: outputGamma)
+      gradientBottom: fill.gradient ? fill.bottom : fill.top,
+      topLocation: fill.topLocation ?? topLocation,
+      bottomLocation: fill.bottomLocation ?? bottomLocation, outputGamma: outputGamma,
+      whiteBorderColor: fill.border ?? whiteBorderColor, rimColor: rimColor)
+    style.smoothness = fill.smoothness ?? smoothness
     try style.validate()
     return style
+  }
+
+  /// Scales font size, outlines, and shadow metrics proportionally for a scaled output canvas.
+  public func scaled(by factor: Double) -> MotionCaptionStyle {
+    var copy = MotionCaptionStyle(
+      fontName: fontName, fontSize: fontSize * factor, faceGrow: faceGrow * factor,
+      keyline: keyline * factor, whiteBorder: whiteBorder * factor, rim: rim * factor,
+      shadowOpacity: shadowOpacity, shadowOffsetY: shadowOffsetY * factor,
+      shadowSigma: shadowSigma * factor, gradientTop: gradientTop,
+      gradientBottom: gradientBottom, topLocation: topLocation,
+      bottomLocation: bottomLocation, outputGamma: outputGamma,
+      whiteBorderColor: whiteBorderColor, rimColor: rimColor)
+    copy.smoothness = smoothness
+    return copy
   }
 }
 
 /// The Viewer's choice of caption face colours (sRGB intent, `#RRGGBB`): the top and bottom
 /// gradient stops, or, with `gradient` off, a single fill in the **top** colour (`bottom` is
-/// kept but unused, so switching the gradient back on restores it).
+/// kept but unused, so switching the gradient back on restores it). The stops' places
+/// (fractions of each line's box from its top), the smoothness and the border band's colour
+/// (`border`, the style's `whiteBorderColor`) replace the style's; nil keeps them.
 public struct CaptionFill: Codable, Equatable, Sendable {
   public let top: String
   public let bottom: String
   public let gradient: Bool
+  public let topLocation: Double?
+  public let bottomLocation: Double?
+  public let smoothness: Double?
+  public let border: String?
 
-  public init(top: String, bottom: String, gradient: Bool) {
+  public init(
+    top: String, bottom: String, gradient: Bool, topLocation: Double? = nil,
+    bottomLocation: Double? = nil, smoothness: Double? = nil, border: String? = nil
+  ) {
     self.top = top
     self.bottom = bottom
     self.gradient = gradient
+    self.topLocation = topLocation
+    self.bottomLocation = bottomLocation
+    self.smoothness = smoothness
+    self.border = border
+  }
+}
+
+/// The Viewer's choice of caption shadow (sRGB intent, `#RRGGBB`): the shadow's colour and,
+/// optionally, how far below the glyphs it falls, its Gaussian blur (standard deviation) and
+/// its opacity. Omitted values keep the style's; opacity 0 draws no shadow.
+public struct CaptionShadow: Codable, Equatable, Sendable {
+  public let colour: String
+  public let offsetY: Double?
+  public let sigma: Double?
+  public let opacity: Double?
+
+  public init(
+    colour: String = "#000000", offsetY: Double? = nil, sigma: Double? = nil,
+    opacity: Double? = nil
+  ) {
+    self.colour = colour
+    self.offsetY = offsetY
+    self.sigma = sigma
+    self.opacity = opacity
+  }
+
+  /// Throws `CaptionRenderError.invalid` unless the colour is `#RRGGBB`, every given length is
+  /// finite and non-negative, and the opacity is a fraction.
+  public func validate() throws {
+    let lengths = [offsetY, sigma].compactMap { $0 }
+    guard CaptionRGB(hex: colour) != nil,
+      lengths.allSatisfy({ $0.isFinite && $0 >= 0 }),
+      opacity.map({ $0.isFinite && (0...1).contains($0) }) ?? true
+    else { throw CaptionRenderError.invalid("Invalid caption shadow") }
+  }
+
+  /// Scales pixel lengths proportionally for a scaled output canvas.
+  public func scaled(by factor: Double) -> CaptionShadow {
+    CaptionShadow(
+      colour: colour, offsetY: offsetY.map { $0 * factor }, sigma: sigma.map { $0 * factor },
+      opacity: opacity)
   }
 }
 
@@ -166,6 +280,15 @@ public struct MotionCaptionTitle: Codable, Equatable, Sendable {
     self.speaker = speaker
   }
 
+  /// This title ending at `end`, its onsets kept inside the shorter span.
+  public func ending(at end: Int) -> MotionCaptionTitle {
+    let end = max(startFrame + 1, end)
+    return MotionCaptionTitle(
+      text: text, startFrame: startFrame, endFrame: end, x: x, y: y,
+      graphemeFrames: graphemeFrames.map { min(max($0, startFrame), end - 1) },
+      style: style, alignment: alignment, speaker: speaker)
+  }
+
   /// This title at another position (Motion's: first baseline, canvas centre origin, y up),
   /// for a placement that overrides the plan's.
   public func moved(x: Double, y: Double) -> MotionCaptionTitle {
@@ -174,9 +297,19 @@ public struct MotionCaptionTitle: Codable, Equatable, Sendable {
       graphemeFrames: graphemeFrames, style: style, alignment: alignment, speaker: speaker)
   }
 
-  /// Graphemes shown on `frame`: Type On End shows each from its onset frame onward.
+  /// Scales coordinates and per-title style proportionally for a scaled output canvas.
+  public func scaled(by factor: Double) -> MotionCaptionTitle {
+    MotionCaptionTitle(
+      text: text, startFrame: startFrame, endFrame: endFrame, x: x * factor, y: y * factor,
+      graphemeFrames: graphemeFrames, style: style?.scaled(by: factor), alignment: alignment,
+      speaker: speaker)
+  }
+
+  /// Graphemes shown on `frame`: Type On End shows each from its onset frame onward; the movie's
+  /// first frame (its thumbnail) shows each title on it whole (user, 2026-11-12).
   public func visible(at frame: Int) -> Int {
     guard (startFrame..<endFrame).contains(frame) else { return 0 }
+    guard frame > 0 else { return graphemeFrames.count }
     return graphemeFrames.count { $0 <= frame }
   }
 

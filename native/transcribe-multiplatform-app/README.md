@@ -1,7 +1,7 @@
 # Transcribe Captions
 
 Drop a video; subtitle files for DaVinci Resolve 21 appear next to it, coloured per speaker and outlined (袋文字).
-A desktop app for macOS (Apple Silicon) and Windows (x64). Download it from the
+A desktop app for macOS 15 or later (Apple Silicon) and Windows (x64). Download it from the
 [GitHub releases](https://github.com/kkkaoru/my-video-editor-tools/releases) tagged `transcribe-app-v*`:
 
 | Your machine | Download | Transcription | Speakers |
@@ -44,7 +44,7 @@ folder, the Hugging Face cache, and any folder you add. Downloads are pinned to 
 | --- | --- | --- |
 | Transcription | [openai/whisper-large-v3-turbo](https://huggingface.co/openai/whisper-large-v3-turbo) | Same weights everywhere. Converted once to whisper.cpp's ggml format. A local MLX copy converts too. |
 | Speakers | [Nemotron 3.5 Transcribe 30B-A4B](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B), encoder only | The speaker turns come from the encoder's speaker branch alone: 201 MB to download, about 3 GB of memory. The app makes an empty decoder of its own, so no decoder is ever downloaded. An encoder a full Nemotron 3.5 download left in a model folder is found and used. |
-| Voice separation | [MossFormer2_SS_16K, ONNX](https://huggingface.co/kkk4oru/mossformer2-ss-16k-onnx) | Apache-2.0, a conversion of [the upstream weights](https://huggingface.co/alibabasglab/MossFormer2_SS_16K). Runs on ONNX Runtime on the CPU, in a process of its own, only where the speaker turns overlap, up to 8 s at a time. |
+| Voice separation | [MossFormer2_SS_16K, ONNX](https://huggingface.co/kkk4oru/mossformer2-ss-16k-onnx) | Apache-2.0, a conversion of [the upstream weights](https://huggingface.co/alibabasglab/MossFormer2_SS_16K). Runs on ONNX Runtime on the CPU, in a process of its own, only where the speaker turns overlap, up to 8 s at a time. On a Mac it runs [the Core ML conversion](https://huggingface.co/kkk4oru/mossformer2-ss-16k-coreml) on the GPU instead, padded only to the next whole second from 3 to 8 s. |
 | Faces | YuNet (bundled), `avatar-face-caption-v2.onnx` | The same model and engine (`tract`) on both systems. Put the avatar ONNX in a model folder to use it. |
 
 In the GeForce build, on a PC with a GeForce, the model manager offers the optional CUDA runtime download (509 MB), which

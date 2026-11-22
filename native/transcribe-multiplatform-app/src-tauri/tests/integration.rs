@@ -2286,11 +2286,11 @@ fn job_on_core_ml(name: &str, runner: &str) -> Result<pipeline::JobOutcome, Stri
     sparse(&package.join("Manifest.json"), 617);
     sparse(
         &package.join("Data/com.apple.CoreML/model.mlmodel"),
-        1_811_303,
+        10_820_837,
     );
     sparse(
         &package.join("Data/com.apple.CoreML/weights/weight.bin"),
-        129_964_736,
+        187_584_512,
     );
     write_tool(
         &paths.bundled_runtime_dir().join("nemo/bin/nemo-speech"),
@@ -2396,11 +2396,11 @@ fn a_failed_core_ml_runner_falls_back_to_onnx_runtime() {
     sparse(&package.join("Manifest.json"), 617);
     sparse(
         &package.join("Data/com.apple.CoreML/model.mlmodel"),
-        1_811_303,
+        10_820_837,
     );
     sparse(
         &package.join("Data/com.apple.CoreML/weights/weight.bin"),
-        129_964_736,
+        187_584_512,
     );
     padded_model(
         &paths.data.join(MOSSFORMER2_FILE),
@@ -2450,11 +2450,11 @@ fn a_core_ml_package_with_a_missing_file_is_not_found() {
     assert_eq!(catalog::locate(entry, &paths, &[]), None);
     sparse(
         &package.join("Data/com.apple.CoreML/model.mlmodel"),
-        1_811_303,
+        10_820_837,
     );
     sparse(
         &package.join("Data/com.apple.CoreML/weights/weight.bin"),
-        129_964_736,
+        187_584_512,
     );
     assert_eq!(catalog::locate(entry, &paths, &[]), Some(package));
 }

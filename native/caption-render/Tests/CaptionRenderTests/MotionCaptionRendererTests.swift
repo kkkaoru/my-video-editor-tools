@@ -13,9 +13,11 @@ struct MotionCaptionRendererTests {
     text: "口I\n日", startFrame: 2, endFrame: 10, x: 0, y: 0, graphemeFrames: [2, 4, 4, 6])
 
   static func renderer(
-    _ title: MotionCaptionTitle = title, style: MotionCaptionStyle = style
+    _ title: MotionCaptionTitle = title, style: MotionCaptionStyle = style,
+    shadow: CaptionShadow? = nil
   ) throws -> MotionCaptionRenderer {
-    try MotionCaptionRenderer(title, style: style, canvasWidth: 320, canvasHeight: 320)
+    try MotionCaptionRenderer(
+      title, style: style, canvasWidth: 320, canvasHeight: 320, shadow: shadow)
   }
 
   static func opaque(_ bitmap: MotionCaptionBitmap) -> Int {
@@ -28,6 +30,12 @@ struct MotionCaptionRendererTests {
 
   @Test func typeOnShowsEachGraphemeFromItsOnsetFrame() {
     #expect((0..<12).map(Self.title.visible(at:)) == [0, 0, 1, 1, 3, 3, 4, 4, 4, 4, 0, 0])
+  }
+
+  @Test func theMoviesFirstFrameShowsATitleWhole() {
+    let title = MotionCaptionTitle(
+      text: "あいう", startFrame: 0, endFrame: 9, x: 0, y: 0, graphemeFrames: [0, 3, 6])
+    #expect((0..<4).map(title.visible(at:)) == [3, 1, 1, 2])
   }
 
   @Test func refusesTitlesWhoseOnsetsDoNotMatchTheirGraphemes() {
@@ -49,6 +57,35 @@ struct MotionCaptionRendererTests {
     #expect(throws: CaptionRenderError.invalid("Invalid Motion caption style")) {
       try Self.renderer(style: style)
     }
+  }
+
+  @Test func drawsTheOutlinesInTheStylesOwnColours() throws {
+    let style = try #require(
+      Self.style.replacing(["whiteBorderColor": "#FF0000", "rimColor": "#0000FF"]))
+    let pixels = Self.pixels(try Self.renderer(style: style).bitmap(visible: 4))
+    #expect(pixels.contains([255, 0, 0, 255]))  // the inner outline
+    #expect(pixels.contains([0, 0, 255, 255]))  // the outer one
+    #expect(!pixels.contains([255, 255, 255, 255]))
+    #expect(Self.style.replacing("rimColor", with: "blue") == nil)
+    let encoded = String(decoding: try JSONEncoder().encode(Self.style), as: UTF8.self)
+    #expect(!encoded.contains("Color"))  // unset, so a plan's style keeps its 14 keys
+  }
+
+  @Test func replacesOneKeyOnlyWhenTheStyleStaysValid() throws {
+    let white = try #require(Self.style.replacing("whiteBorder", with: 2.0))
+    #expect(white.whiteBorder == 2 && white.rim == 8 && white.gradientTop == "#97D8F7")
+    #expect(Self.style.replacing("gradientTop", with: "#112233")?.gradientTop == "#112233")
+    #expect(Self.style.replacing("whiteBorder", with: 9.0) == nil)  // past the rim
+    #expect(Self.style.replacing("gradientTop", with: "blue") == nil)
+    #expect(Self.style.replacing("smoothness", with: 0.5) == nil)  // not a plan key
+    #expect(Self.style.replacing("rimColor", with: "#00FF00")?.rimColor == "#00FF00")
+  }
+
+  @Test func aHeavierFaceMovesEveryOutlineWithIt() throws {
+    let heavy = try #require(Self.style.weighted(2.5))
+    #expect(
+      [heavy.faceGrow, heavy.keyline, heavy.whiteBorder, heavy.rim] == [2.5, 3.6, 8.2, 10.2])
+    #expect(Self.style.weighted(-1) == nil)
   }
 
   @Test func refusesAFontThatIsNotInstalled() {
@@ -108,6 +145,62 @@ struct MotionCaptionRendererTests {
     #expect(pixels.contains([140, 210, 246, 255]))
   }
 
+  @Test func drawsTheViewersShadowInItsColourAndLeavesNoneWhenHidden() throws {
+    let yellow = try Self.renderer(
+      shadow: CaptionShadow(colour: "#FFFF00", offsetY: 24, sigma: 0, opacity: 1)
+    ).bitmap(visible: 4)
+    #expect(Self.pixels(yellow).contains([255, 255, 0, 255]))
+    let hidden = try Self.renderer(shadow: CaptionShadow(opacity: 0)).bitmap(visible: 4)
+    #expect(hidden.height < yellow.height)
+    #expect(!Self.pixels(hidden).contains([255, 255, 0, 255]))
+    // A shadow colour alone keeps the style's offset, blur and opacity.
+    let recoloured = try Self.renderer(shadow: CaptionShadow(colour: "#FF0000"))
+      .bitmap(visible: 4)
+    let plain = try Self.renderer().bitmap(visible: 4)
+    #expect((recoloured.width, recoloured.height) == (plain.width, plain.height))
+    #expect(Self.pixels(recoloured) != Self.pixels(plain))
+    #expect(Self.pixels(recoloured).contains { $0[3] > 0 && $0[0] > $0[1] })
+  }
+
+  @Test func theShadowsColourStaysBehindTheBlackRim() throws {
+    let style = MotionCaptionStyle(
+      fontName: "HiraginoSans-W6", fontSize: 60, faceGrow: 0, keyline: 1, whiteBorder: 4,
+      rim: 12, shadowOpacity: 1, shadowOffsetY: 6, shadowSigma: 0, gradientTop: "#97D8F7",
+      gradientBottom: "#2FB0EE", topLocation: 0.27, bottomLocation: 0.39, outputGamma: 1.961)
+    let renderer = try Self.renderer(
+      style: style, shadow: CaptionShadow(colour: "#FF0000", offsetY: 6, sigma: 0, opacity: 1))
+    let bitmap = try renderer.bitmap(visible: 4)
+    let path = CGMutablePath()
+    for glyph in renderer.glyphs where glyph.grapheme < 4 { path.addPath(glyph.path) }
+    let coverage = try renderer.coverage(path)
+    let rim = renderer.grown(coverage, by: style.rim)
+    let white = renderer.grown(coverage, by: style.whiteBorder)
+    let shadow = renderer.shadowed(coverage)
+    let pixels = Self.pixels(bitmap)
+    // A pixel only the rim and the shadow cover: rim's black wins over the shadow's colour.
+    let overlapped = try #require(
+      (0..<rim.count).first { rim[$0] == 1 && white[$0] == 0 && shadow[$0] == 1 })
+    #expect(pixels[overlapped] == [0, 0, 0, 255])
+  }
+
+  @Test func refusesInvalidShadowOverrides() throws {
+    #expect(throws: Never.self) { try CaptionShadow().validate() }
+    for bad in [
+      CaptionShadow(colour: "yellow"), CaptionShadow(colour: "#12345"),
+      CaptionShadow(offsetY: -1), CaptionShadow(sigma: -1), CaptionShadow(opacity: 1.5),
+      CaptionShadow(opacity: .nan),
+    ] {
+      #expect(throws: CaptionRenderError.invalid("Invalid caption shadow")) {
+        try bad.validate()
+      }
+    }
+    #expect(
+      throws: CaptionRenderError.invalid("Invalid caption shadow")
+    ) {
+      try Self.renderer(shadow: CaptionShadow(opacity: 2))
+    }
+  }
+
   @Test func growsCoverageByASquare() throws {
     let renderer = try Self.renderer()
     var dot = [Float](repeating: 0, count: renderer.width * renderer.height)
@@ -141,6 +234,57 @@ struct MotionCaptionRendererTests {
     let renderer = try Self.renderer(style: style)
     #expect(
       Int((renderer.encode(renderer.gradient(at: renderer.boxTop + 1).0) * 255).rounded()) == 140)
+  }
+
+  @Test func bendsTheEasingTowardsAStraightBlendWithTheViewersSmoothness() throws {
+    let quarter = { (smoothness: Double?) throws -> Double in
+      let style = try Self.style.applying(
+        CaptionFill(
+          top: "#97D8F7", bottom: "#2FB0EE", gradient: true, topLocation: 0, bottomLocation: 1,
+          smoothness: smoothness))
+      let renderer = try Self.renderer(style: style)
+      return Double(renderer.gradient(at: renderer.boxTop + 0.25 * renderer.boxHeight).0)
+    }
+    #expect(abs(try quarter(0) - 0.2051) < 0.0001)
+    #expect(abs(try quarter(0.5) - 0.2331) < 0.0001)
+    #expect(abs(try quarter(nil) - 0.2632) < 0.0001)
+  }
+
+  @Test func appliesTheViewersStopsAndRefusesUnorderedOnes() throws {
+    let moved = try Self.style.applying(
+      CaptionFill(
+        top: "#FFFFFF", bottom: "#000000", gradient: true, topLocation: 0.1, bottomLocation: 0.8,
+        smoothness: 0.5))
+    #expect(moved.topLocation == 0.1)
+    #expect(moved.bottomLocation == 0.8)
+    #expect(moved.smoothness == 0.5)
+    let kept = try Self.style.applying(
+      CaptionFill(top: "#FFFFFF", bottom: "#000000", gradient: true))
+    #expect(kept.topLocation == 0.27)
+    #expect(kept.smoothness == 1)
+    #expect(throws: CaptionRenderError.invalid("Invalid Motion caption style")) {
+      try Self.style.applying(
+        CaptionFill(
+          top: "#FFFFFF", bottom: "#000000", gradient: true, topLocation: 0.8, bottomLocation: 0.1))
+    }
+    #expect(throws: CaptionRenderError.invalid("Invalid Motion caption style")) {
+      try Self.style.applying(
+        CaptionFill(top: "#FFFFFF", bottom: "#000000", gradient: true, smoothness: 1.5))
+    }
+  }
+
+  @Test func smoothnessIsNeverWrittenAsAPlanKey() throws {
+    let softened = try Self.style.applying(
+      CaptionFill(top: "#97D8F7", bottom: "#2FB0EE", gradient: true, smoothness: 0.25))
+    let data = try JSONEncoder().encode(softened)
+    let object = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+    #expect(
+      object.keys.sorted() == [
+        "bottomLocation", "faceGrow", "fontName", "fontSize", "gradientBottom", "gradientTop",
+        "keyline", "outputGamma", "rim", "shadowOffsetY", "shadowOpacity", "shadowSigma",
+        "topLocation", "whiteBorder",
+      ])
+    #expect(try JSONDecoder().decode(MotionCaptionStyle.self, from: data).smoothness == 1)
   }
 
   @Test func imagesAreStraightAlphaTaggedBT709WithTheBitmapBytes() throws {

@@ -20,7 +20,7 @@
       "runtime/": "runtime/",
       "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md"
     },
-    "macOS": { "signingIdentity": "-", "hardenedRuntime": false, "minimumSystemVersion": "13.0" },
+    "macOS": { "signingIdentity": "-", "hardenedRuntime": false, "minimumSystemVersion": "15.0" },
     "windows": { "webviewInstallMode": { "type": "downloadBootstrapper" }, "nsis": { "installMode": "currentUser", "languages": ["Japanese", "English"] } }
   },
   "plugins": {

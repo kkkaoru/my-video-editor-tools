@@ -221,8 +221,9 @@ struct CaptionExportTests {
         CaptionExportRange(start: 0.1, end: 0.3), CaptionExportRange(start: 0, end: 0.1),
         CaptionExportRange(start: 0.1, end: 0.2),
       ],
-      fill: CaptionFill(top: "#FF0000", bottom: "#00FF00", gradient: false), output: output,
-      codec: .hevc, progress: { done, total in progress.add(done, total) })
+      fill: CaptionFill(top: "#FF0000", bottom: "#00FF00", gradient: false),
+      shadow: CaptionShadow(colour: "#FFFF00", offsetY: 12, sigma: 0, opacity: 1),
+      output: output, codec: .hevc, progress: { done, total in progress.add(done, total) })
     #expect(report.frames == 12 && report.ranges.map(\.outputFrame) == [0, 6, 9])
     let last = try #require(progress.last)
     #expect(last == (12, 12))
@@ -326,6 +327,30 @@ struct CaptionExportTests {
     #expect(
       CaptionExport.failure("Broke", CaptionRenderError.invalid("x"))
         == .unavailable("Broke: Invalid request: x"))
+  }
+
+  /// A downscaled export draws its captions on a supersampled canvas and resamples them, so a
+  /// keyline thinner than one output pixel stays an edge instead of becoming a grey halo.
+  @Test func resamplesASupersampledCanvasWithoutADarkFringe() throws {
+    let canvas = CaptionExport.Canvas(width: 20, height: 10, rate: 30, frames: 1)
+    let doubled = CaptionExport.supersampled(canvas)
+    #expect(doubled.width == canvas.width * CaptionExport.captionSupersample)
+    #expect(doubled.height == canvas.height * CaptionExport.captionSupersample)
+    #expect(try CaptionExport.resampleCanvas([], width: 20, height: 10, toWidth: 10, height: 5) == [])
+
+    // A 2x2 white, half-transparent block on black: resampling must keep white, not darken it.
+    let source = [UInt8](repeating: 0, count: 4 * 4 * 4)
+    var painted = source
+    for pixel in 0..<16 {
+      painted[pixel * 4] = 255
+      painted[pixel * 4 + 1] = 255
+      painted[pixel * 4 + 2] = 255
+      painted[pixel * 4 + 3] = 128
+    }
+    let half = try CaptionExport.resampleCanvas(
+      painted, width: 4, height: 4, toWidth: 2, height: 2)
+    #expect(half.count == 2 * 2 * 4)
+    #expect((0..<4).allSatisfy { half[$0 * 4] > 200 && half[$0 * 4 + 3] > 100 })
   }
 
   @Test func exportsRangesWithoutCaptionsWhenThereIsNoPlan() async throws {
@@ -461,6 +486,145 @@ struct CaptionExportTests {
     let pixels = base.bindMemory(to: UInt8.self, capacity: 8)
     #expect((0..<8).map { pixels[$0] } == [3, 2, 1, 4, 0, 0, 0, 0])
     #expect(throws: CaptionRenderError.self) { try CaptionFrame.store([0], into: buffer) }
+  }
+
+  @Test func exportsStandInCountdownAndScalesTo720p() async throws {
+    let directory = try Synthetic.directory()
+    defer { Synthetic.remove(directory) }
+    let movie = try await Synthetic.movie(in: directory, audio: false)
+    let plan = try CaptionPlan.decode(Synthetic.plan())
+    let ctx = try #require(
+      CGContext(
+        data: nil, width: 16, height: 16, bitsPerComponent: 8, bytesPerRow: 64,
+        space: CGColorSpace(name: CGColorSpace.sRGB)!,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    ctx.setFillColor(red: 0, green: 1, blue: 0, alpha: 1)
+    ctx.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+    let img = try #require(ctx.makeImage())
+    let output = directory.appendingPathComponent("scaled.mp4")
+    let report = try await CaptionExport.export(
+      movie: movie, plan: plan, ranges: [CaptionExportRange(start: 0, end: 0.5)],
+      standIn: CaptionExportStandIn(image: img, slot: CGRect(x: 10, y: 10, width: 40, height: 40)),
+      countdown: CaptionExportCountdown(
+        images: [img], startFrame: 0, endFrame: 15, box: [20, 20, 40, 40]),
+      output: output, maxShortEdge: 120)
+    #expect(report.frames == 15)
+    let outAsset = AVURLAsset(url: output)
+    let track = try #require(try await outAsset.loadTracks(withMediaType: .video).first)
+    let size = try await track.load(.naturalSize)
+    #expect(Int(size.width) == 160 && Int(size.height) == 120)
+    let scaledPlan = try plan.scaled(toWidth: 160, height: 120)
+    #expect(scaledPlan.width == 160 && scaledPlan.height == 120)
+    #expect(abs(scaledPlan.style.fontSize - plan.style.fontSize * 0.5) < 1e-6)
+    let outFrames = try await Synthetic.frames(output)
+    #expect(Synthetic.marked(outFrames[10]) > 20)
+    let settings = CaptionExport.videoSettings(
+      plan: CaptionExport.Canvas(width: 1080, height: 1920, rate: 30, frames: 60), codec: .h264)
+    let compression = try #require(settings[AVVideoCompressionPropertiesKey] as? [String: Any])
+    #expect(
+      compression[AVVideoProfileLevelKey] as? String == AVVideoProfileLevelH264HighAutoLevel)
+    #expect(compression[AVVideoMaxKeyFrameIntervalKey] as? Int == 60)
+  }
+
+  /// The stand-in is a backdrop: it stays through the stretch where captions show, so the
+  /// export never blinks it in and out (user, 2026-11-18).
+  @Test func theStandInStaysWhileCaptionsShow() async throws {
+    let directory = try Synthetic.directory()
+    defer { Synthetic.remove(directory) }
+    let movie = try await Synthetic.movie(in: directory)
+    let plan = try CaptionPlan.decode(Synthetic.plan())
+    let context = try #require(
+      CGContext(
+        data: nil, width: 16, height: 16, bitsPerComponent: 8, bytesPerRow: 64,
+        space: CGColorSpace(name: CGColorSpace.sRGB)!,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    context.setFillColor(red: 0, green: 1, blue: 0, alpha: 1)
+    context.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+    let green = try #require(context.makeImage())
+    let output = directory.appendingPathComponent("stand-in.mp4")
+    _ = try await CaptionExport.export(
+      movie: movie, plan: plan, ranges: [CaptionExportRange(start: 0, end: 1)],
+      standIn: CaptionExportStandIn(
+        image: try #require(green), slot: CGRect(x: 10, y: 10, width: 40, height: 40),
+        fadeSeconds: 0),
+      output: output)
+    let frames = try await Synthetic.frames(output)
+    // The plan's one title shows on frames 5..24; the slot lies clear of it at (20, 20).
+    func pixel(_ frame: Int) -> [UInt8] {
+      let index = (20 * 320 + 20) * 4
+      return Array(frames[frame][index..<(index + 4)])
+    }
+    #expect(pixel(2)[1] > 200)  // before the caption: the backdrop
+    #expect(pixel(15)[1] > 200)  // while it shows: still there, under the caption
+    #expect(pixel(24)[1] > 200)  // and after the last frame of it
+    #expect(pixel(15)[0] < 100 && pixel(15)[2] < 100)
+
+    // With hiddenCaptionWindows covering 0..<30, caption titles are suppressed in that window.
+    let hiddenOut = directory.appendingPathComponent("stand-in-hidden.mp4")
+    _ = try await CaptionExport.export(
+      movie: movie, plan: plan, ranges: [CaptionExportRange(start: 0, end: 1)],
+      standIn: CaptionExportStandIn(
+        image: green, slot: CGRect(x: 10, y: 10, width: 40, height: 40),
+        windows: [(0, 30)], hiddenCaptionWindows: [(0, 30)], fadeSeconds: 0),
+      output: hiddenOut)
+    let hiddenFrames = try await Synthetic.frames(hiddenOut)
+    // At the centre where the caption would draw (160, 140), the pixel stays the movie's grey.
+    let centreIndex = (140 * 320 + 160) * 4
+    let centre = Array(hiddenFrames[15][centreIndex..<(centreIndex + 4)])
+    #expect(abs(Int(centre[1]) - Int(Synthetic.grey)) < 15)
+  }
+
+  /// The stand-in is burned straight into the output frame, so it takes the output's scale. Laid
+  /// out on the supersampled caption canvas instead, it would be drawn twice its size and cut off
+  /// (user, 2026-11-19: the marshmallow card overflows the frame).
+  @Test func theStandInKeepsItsSlotWhenTheExportScalesDown() async throws {
+    let directory = try Synthetic.directory()
+    defer { Synthetic.remove(directory) }
+    let movie = try await Synthetic.movie(in: directory, audio: false)
+    let plan = try CaptionPlan.decode(Synthetic.plan())
+    // The image shares the slot's aspect, so an aspect-fit stand-in fills it exactly.
+    let slot = CGRect(x: 10, y: 10, width: 280, height: 200)
+    let context = try #require(
+      CGContext(
+        data: nil, width: 280, height: 200, bitsPerComponent: 8, bytesPerRow: 280 * 4,
+        space: CGColorSpace(name: CGColorSpace.sRGB)!,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    context.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+    context.fill(CGRect(x: 0, y: 0, width: 280, height: 200))
+    let red = try #require(context.makeImage())
+    let output = directory.appendingPathComponent("stand-in-scaled.mp4")
+    _ = try await CaptionExport.export(
+      movie: movie, plan: plan, ranges: [CaptionExportRange(start: 0, end: 1)],
+      standIn: CaptionExportStandIn(image: red, slot: slot, fadeSeconds: 0),
+      output: output, maxShortEdge: 200)
+    let frames = try await Synthetic.frames(output)
+    let asset = AVURLAsset(url: output)
+    let track = try #require(try await asset.loadTracks(withMediaType: .video).first)
+    let size = try await track.load(.naturalSize)
+    let frame = frames[10]
+    let width = Int(size.width)
+    let height = Int(size.height)
+    // Where the slot lands on the 200-short-edge output.
+    let scale = Double(width) / 320
+    let expected = CGRect(
+      x: slot.minX * scale, y: slot.minY * scale,
+      width: slot.width * scale, height: slot.height * scale)
+    var painted = (minX: width, minY: height, maxX: -1, maxY: -1)
+    for y in 0..<height {
+      for x in 0..<width {
+        let index = (y * width + x) * 4
+        if frame[index + 2] > 150, frame[index + 1] < 90, frame[index] < 90 {
+          painted = (
+            min(painted.minX, x), min(painted.minY, y), max(painted.maxX, x),
+            max(painted.maxY, y))
+        }
+      }
+    }
+    #expect(painted.maxX >= 0)
+    #expect(abs(Double(painted.minX) - expected.minX) <= 2)
+    #expect(abs(Double(painted.minY) - expected.minY) <= 2)
+    #expect(abs(Double(painted.maxX + 1) - expected.maxX) <= 2)
+    #expect(abs(Double(painted.maxY + 1) - expected.maxY) <= 2)
   }
 
   @Test func burnsACanvasOverAnOpaqueFrameWithStraightAlpha() throws {

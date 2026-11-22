@@ -1,14 +1,16 @@
 import Foundation
 
-/// A separation model with a fixed input length.
+/// A separation model with one or more fixed input lengths.
 public protocol WindowModel {
-  /// How many samples `tracks(of:)` takes.
-  var windowSamples: Int { get }
-  /// Two tracks of `windowSamples` each, for exactly `windowSamples` samples.
+  /// The sample counts `tracks(of:)` takes, shortest first.
+  var windowSizes: [Int] { get }
+  /// Two tracks of the window's length, for a window of one of `windowSizes`.
   func tracks(of window: [Float]) throws -> [[Float]]
 }
 
-/// Cuts a clip into windows, pads the last with zeros, and joins the tracks back.
+/// Cuts a clip into windows of the longest length, pads each to the shortest length that holds it, and
+/// joins the tracks back. Padding changes the output (the model normalizes over the whole input), so the
+/// shortest length keeps it closest to the clip alone.
 ///
 /// Windows overlap because a model's track order is arbitrary: the shared second tells which new track
 /// continues which, and is cross-faded so the join does not click.
@@ -21,7 +23,7 @@ struct ClipSeparator {
 
   func separate(_ wave: [Float]) throws -> [[Float]] {
     guard !wave.isEmpty else { throw SeparationError.invalidWave("the clip has no samples") }
-    let size = model.windowSamples
+    let size = model.windowSizes.last ?? 0
     guard size > Self.overlapSamples else {
       throw SeparationError.invalidModel("a window of \(size) samples is too short")
     }
@@ -42,10 +44,11 @@ struct ClipSeparator {
     if level == 0 {
       return Array(repeating: Array(repeating: 0, count: window.count), count: Self.trackCount)
     }
-    let padding = Array(repeating: Float(0), count: model.windowSamples - window.count)
+    let size = model.windowSizes.first { $0 >= window.count } ?? window.count
+    let padding = Array(repeating: Float(0), count: size - window.count)
     let tracks = try model.tracks(of: window + padding)
-    guard tracks.count == Self.trackCount, tracks.allSatisfy({ $0.count == model.windowSamples }) else {
-      throw SeparationError.invalidModel("expected two tracks of \(model.windowSamples) samples")
+    guard tracks.count == Self.trackCount, tracks.allSatisfy({ $0.count == size }) else {
+      throw SeparationError.invalidModel("expected two tracks of \(size) samples")
     }
     guard tracks.allSatisfy({ $0.allSatisfy(\.isFinite) }) else {
       throw SeparationError.invalidModel("the tracks are not finite numbers")

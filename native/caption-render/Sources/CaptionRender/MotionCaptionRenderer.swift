@@ -66,13 +66,28 @@ public struct MotionCaptionRenderer {
   let height: Int
   let top: (Double, Double, Double)
   let bottom: (Double, Double, Double)
+  /// The shadow's sRGB intent colour; nil-like when its opacity is 0 (nothing is drawn).
+  let shadowColour: CaptionRGB
+  let shadowOffsetY: Double
+  let shadowSigma: Double
+  let shadowOpacity: Double
 
+  /// `shadow` replaces the style's shadow colour and, where given, its offset, blur and
+  /// opacity; nil keeps the style's own (black unless a Viewer chose otherwise).
   public init(
     _ title: MotionCaptionTitle, style: MotionCaptionStyle, canvasWidth: Int,
-    canvasHeight: Int
+    canvasHeight: Int, shadow: CaptionShadow? = nil
   ) throws {
     try style.validate()
     try title.validate()
+    let chosen = shadow ?? CaptionShadow()
+    try chosen.validate()
+    guard let shadowColour = CaptionRGB(hex: chosen.colour) else {
+      throw CaptionRenderError.invalid("Caption shadow colour must be #RRGGBB")
+    }
+    let shadowOffsetY = chosen.offsetY ?? style.shadowOffsetY
+    let shadowSigma = chosen.sigma ?? style.shadowSigma
+    let shadowOpacity = chosen.opacity ?? style.shadowOpacity
     let font = CTFontCreateWithName(style.fontName as CFString, style.fontSize, nil)
     guard CTFontCopyPostScriptName(font) as String == style.fontName else {
       throw CaptionRenderError.invalid("Caption font is not installed: \(style.fontName)")
@@ -96,11 +111,13 @@ public struct MotionCaptionRenderer {
     for glyph in glyphs { bounds = bounds.union(glyph.path.boundingBoxOfPath) }
     guard !bounds.isNull else { throw CaptionRenderError.invalid("Caption title draws no glyphs") }
     let spread = style.rim + 2
-    let shadow = style.shadowOffsetY + 3 * style.shadowSigma + 2
-    let left = (bounds.minX - max(spread, 3 * style.shadowSigma + 2)).rounded(.down)
-    let right = (bounds.maxX + max(spread, 3 * style.shadowSigma + 2)).rounded(.up)
+    let drawsShadow = shadowOpacity > 0
+    let shadowReach = shadowOffsetY + 3 * shadowSigma + 2
+    let shadowSpread = 3 * shadowSigma + 2
+    let left = (bounds.minX - max(spread, drawsShadow ? shadowSpread : 0)).rounded(.down)
+    let right = (bounds.maxX + max(spread, drawsShadow ? shadowSpread : 0)).rounded(.up)
     let upper = (bounds.minY - spread).rounded(.down)
-    let lower = (bounds.maxY + max(spread, shadow)).rounded(.up)
+    let lower = (bounds.maxY + max(spread, drawsShadow ? shadowReach : 0)).rounded(.up)
     guard let topColour = CaptionRGB(hex: style.gradientTop),
       let bottomColour = CaptionRGB(hex: style.gradientBottom)
     else { throw CaptionRenderError.invalid("Caption colors must be #RRGGBB") }
@@ -114,6 +131,10 @@ public struct MotionCaptionRenderer {
     self.height = Int(lower - upper)
     self.top = (topColour.red, topColour.green, topColour.blue)
     self.bottom = (bottomColour.red, bottomColour.green, bottomColour.blue)
+    self.shadowColour = shadowColour
+    self.shadowOffsetY = shadowOffsetY
+    self.shadowSigma = shadowSigma
+    self.shadowOpacity = shadowOpacity
   }
 
   /// Positioned outlines (top-left output pixels) of one line's glyphs, each tagged with
@@ -182,22 +203,32 @@ public struct MotionCaptionRenderer {
     let white = grown(glyph, by: style.whiteBorder)
     let rim = grown(glyph, by: style.rim)
     let shadow = shadowed(glyph)
+    let shadowRed = Float(Self.linear(shadowColour.red))
+    let shadowGreen = Float(Self.linear(shadowColour.green))
+    let shadowBlue = Float(Self.linear(shadowColour.blue))
+    let band = Self.linearColour(style.whiteBorderColor, or: 1)
+    let outer = Self.linearColour(style.rimColor, or: 0)
     var rgba = [UInt8](repeating: 0, count: width * height * 4)
     for row in 0..<height {
       let colour = gradient(at: Double(originY + row) + 0.5)
       for column in 0..<width {
         let pixel = row * width + column
-        // Premultiplied "over", back to front; black layers only scale the colour.
+        // Premultiplied "over", back to front: the shadow, the rim and band in their colours
+        // (black and white unless the style says), the black keyline and the face.
         var alpha = shadow[pixel]
-        var red: Float = 0
-        var green: Float = 0
-        var blue: Float = 0
-        alpha = rim[pixel] + (1 - rim[pixel]) * alpha
-        let band = white[pixel]
-        red = band + (1 - band) * red
-        green = band + (1 - band) * green
-        blue = band + (1 - band) * blue
-        alpha = band + (1 - band) * alpha
+        var red = shadowRed * alpha
+        var green = shadowGreen * alpha
+        var blue = shadowBlue * alpha
+        let rimCoverage = rim[pixel]
+        red = rimCoverage * outer.0 + (1 - rimCoverage) * red
+        green = rimCoverage * outer.1 + (1 - rimCoverage) * green
+        blue = rimCoverage * outer.2 + (1 - rimCoverage) * blue
+        alpha = rimCoverage + (1 - rimCoverage) * alpha
+        let bandCoverage = white[pixel]
+        red = bandCoverage * band.0 + (1 - bandCoverage) * red
+        green = bandCoverage * band.1 + (1 - bandCoverage) * green
+        blue = bandCoverage * band.2 + (1 - bandCoverage) * blue
+        alpha = bandCoverage + (1 - bandCoverage) * alpha
         let line = keyline[pixel]
         red *= 1 - line
         green *= 1 - line
@@ -227,8 +258,10 @@ public struct MotionCaptionRenderer {
     let location = (inBox < 0 ? inBox + boxHeight : inBox) / boxHeight
     let span = style.bottomLocation - style.topLocation
     let t = span > 0 ? min(max((location - style.topLocation) / span, 0), 1) : 0
-    // Motion eases between its stops with smootherstep (fitted on every line of its renders).
-    let mix = t * t * t * (t * (6 * t - 15) + 10)
+    // Motion eases between its stops with smootherstep (fitted on every line of its renders);
+    // a smoothness under 1 bends that towards a straight blend.
+    let eased = t * t * t * (t * (6 * t - 15) + 10)
+    let mix = t + (eased - t) * style.smoothness
     return (
       Float(Self.linear(top.0 + (bottom.0 - top.0) * mix)),
       Float(Self.linear(top.1 + (bottom.1 - top.1) * mix)),
@@ -238,6 +271,12 @@ public struct MotionCaptionRenderer {
 
   static func linear(_ value: Double) -> Double {
     value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+  }
+
+  /// `#RRGGBB` in linear light, or a grey of `value` (already linear) when there is none.
+  static func linearColour(_ hex: String?, or value: Float) -> (Float, Float, Float) {
+    guard let rgb = hex.flatMap(CaptionRGB.init(hex:)) else { return (value, value, value) }
+    return (Float(linear(rgb.red)), Float(linear(rgb.green)), Float(linear(rgb.blue)))
   }
 
   /// Linear light -> Motion's output code value.
@@ -305,31 +344,36 @@ public struct MotionCaptionRenderer {
 
   /// Glyph coverage blurred by the shadow's Gaussian, moved down and scaled by its opacity.
   func shadowed(_ fill: [Float]) -> [Float] {
-    let sigma = style.shadowSigma
-    let radius = max(1, Int((3 * sigma).rounded(.up)))
-    var kernel = (-radius...radius).map { Float(exp(-Double($0 * $0) / (2 * sigma * sigma))) }
-    let total = kernel.reduce(0, +)
-    kernel = kernel.map { $0 / total }
-    var blurred = [Float](repeating: 0, count: fill.count)
-    var source = fill
-    source.withUnsafeMutableBufferPointer { input in
-      blurred.withUnsafeMutableBufferPointer { output in
-        var from = vImage_Buffer(
-          data: input.baseAddress, height: vImagePixelCount(height),
-          width: vImagePixelCount(width), rowBytes: width * MemoryLayout<Float>.stride)
-        var to = vImage_Buffer(
-          data: output.baseAddress, height: vImagePixelCount(height),
-          width: vImagePixelCount(width), rowBytes: width * MemoryLayout<Float>.stride)
-        _ = vImageSepConvolve_PlanarF(
-          &from, &to, nil, 0, 0, kernel, UInt32(kernel.count), kernel, UInt32(kernel.count), 0,
-          0, vImage_Flags(kvImageBackgroundColorFill))
+    guard shadowOpacity > 0 else { return [Float](repeating: 0, count: fill.count) }
+    var blurred = fill
+    let sigma = shadowSigma
+    if sigma > 0 {
+      let radius = max(1, Int((3 * sigma).rounded(.up)))
+      var kernel = (-radius...radius).map { Float(exp(-Double($0 * $0) / (2 * sigma * sigma))) }
+      let total = kernel.reduce(0, +)
+      kernel = kernel.map { $0 / total }
+      var source = fill
+      var result = [Float](repeating: 0, count: fill.count)
+      source.withUnsafeMutableBufferPointer { input in
+        result.withUnsafeMutableBufferPointer { output in
+          var from = vImage_Buffer(
+            data: input.baseAddress, height: vImagePixelCount(height),
+            width: vImagePixelCount(width), rowBytes: width * MemoryLayout<Float>.stride)
+          var to = vImage_Buffer(
+            data: output.baseAddress, height: vImagePixelCount(height),
+            width: vImagePixelCount(width), rowBytes: width * MemoryLayout<Float>.stride)
+          _ = vImageSepConvolve_PlanarF(
+            &from, &to, nil, 0, 0, kernel, UInt32(kernel.count), kernel, UInt32(kernel.count), 0,
+            0, vImage_Flags(kvImageBackgroundColorFill))
+        }
       }
+      blurred = result
     }
-    let shift = style.shadowOffsetY
+    let shift = shadowOffsetY
     let whole = Int(shift.rounded(.down))
     let part = Float(shift - Double(whole))
     var result = [Float](repeating: 0, count: fill.count)
-    let opacity = Float(style.shadowOpacity)
+    let opacity = Float(shadowOpacity)
     for row in 0..<height {
       let upper = row - whole - 1
       let lower = row - whole

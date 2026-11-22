@@ -1,11 +1,15 @@
+import CoreGraphics
 import Foundation
+import ImageIO
 
 /// One `caption-burn` invocation: export (ranges of) a delivery with its caption plan burned in.
 ///
 ///     caption-burn MOVIE PLAN.captions.json OUTPUT.mp4 [--range START:END]...
 ///       [--no-nameplate] [--nameplate-font FONT] [--no-gradient] [--top #RRGGBB]
-///       [--bottom #RRGGBB] [--codec h264|hevc] [--over-burned] [--layout FILE]
+///       [--bottom #RRGGBB] [--border #RRGGBB] [--codec h264|hevc] [--over-burned] [--layout FILE]
 ///       [--mode plan|aboveFace|bottom|top|center] [--offset-x PX] [--offset-y PX]
+///       [--shadow-colour #RRGGBB] [--shadow-offset-y PX] [--shadow-blur PX]
+///       [--shadow-opacity 0...1] [--no-shadow]
 ///       [--speaker ID]... [--hide-speaker ID]... [--music FILE [--music-gain-db DB]]
 ///     caption-burn check-loop MOVIE
 ///
@@ -15,7 +19,10 @@ import Foundation
 /// `--speaker` keeps only the named speakers' titles and `--hide-speaker` drops a speaker's
 /// (`unassigned`: titles without a speaker); positions are resolved before, so shown titles
 /// never move. A version-2 plan's speakers keep their own colours (`--no-gradient`: each its
-/// top colour); `--top`/`--bottom` recolour the unassigned titles.
+/// top colour); `--top`/`--bottom` recolour the unassigned titles and `--border` their white
+/// border (the Viewer's look). `--shadow-colour`,
+/// `--shadow-offset-y`, `--shadow-blur` and `--shadow-opacity` restyle the shadow and
+/// `--no-shadow` draws none; the plan's shadow is kept otherwise.
 ///
 /// Captions are placed by `FILE`, else by the movie's `<stem>.caption-layout.json`, else where
 /// the plan puts them; `--mode` and the offsets override the layout's, and `aboveFace` reads the
@@ -28,9 +35,11 @@ import Foundation
 public struct CaptionBurnCommand: Equatable, Sendable {
   public static let usage =
     "usage: caption-burn MOVIE PLAN OUTPUT.mp4 [--range START:END]... [--no-nameplate]"
-    + " [--nameplate-font FONT] [--no-gradient] [--top #RRGGBB] [--bottom #RRGGBB]"
+    + " [--nameplate-font FONT] [--no-gradient] [--top #RRGGBB] [--bottom #RRGGBB] [--border #RRGGBB]"
     + " [--codec h264|hevc] [--over-burned] [--layout FILE]"
     + " [--mode plan|aboveFace|bottom|top|center] [--offset-x PX] [--offset-y PX]"
+    + " [--shadow-colour #RRGGBB] [--shadow-offset-y PX] [--shadow-blur PX]"
+    + " [--shadow-opacity 0...1] [--no-shadow]"
     + " [--speaker ID]... [--hide-speaker ID]... [--music FILE [--music-gain-db DB]]"
 
   public let movie: URL
@@ -42,16 +51,20 @@ public struct CaptionBurnCommand: Equatable, Sendable {
   public let gradient: Bool
   public let top: String?
   public let bottom: String?
+  public let border: String?
   public let codec: CaptionVideoCodec
   public let overBurned: Bool
   public let layout: URL?
   public let mode: CaptionLayout.Mode?
   public let offsetX: Double?
   public let offsetY: Double?
+  /// The shadow asked for, over the plan's own; nil keeps the plan's.
+  public let shadow: CaptionShadow?
   /// The speakers to keep (nil: all) and to drop.
   public let speakers: Set<String>?
   public let hiddenSpeakers: Set<String>
   public let music: CaptionExportMusic?
+  public let maxShortEdge: Int?
 
   /// Parses the arguments after the program name; relative paths are against `directory`.
   public init(arguments: [String], directory: URL) throws {
@@ -62,16 +75,24 @@ public struct CaptionBurnCommand: Equatable, Sendable {
     var gradient = true
     var top: String?
     var bottom: String?
+    var border: String?
     var codec = CaptionVideoCodec.h264
     var overBurned = false
     var layout: URL?
     var mode: CaptionLayout.Mode?
     var offsetX: Double?
     var offsetY: Double?
+    var shadowColour: String?
+    var shadowOffsetY: Double?
+    var shadowSigma: Double?
+    var shadowOpacity: Double?
+    var noShadow = false
     var speakers: Set<String>?
     var hidden: Set<String> = []
     var musicFile: URL?
     var musicGain = 0.0
+    var musicCompressor = true
+    var maxShortEdge: Int?
     var rest = ArraySlice(arguments)
     func value() throws -> String {
       guard let next = rest.popFirst() else { throw CaptionRenderError.invalid(Self.usage) }
@@ -85,6 +106,7 @@ public struct CaptionBurnCommand: Equatable, Sendable {
       case "--no-gradient": gradient = false
       case "--top": top = try value()
       case "--bottom": bottom = try value()
+      case "--border": border = try value()
       case "--codec":
         guard let chosen = CaptionVideoCodec(rawValue: try value()) else {
           throw CaptionRenderError.invalid(Self.usage)
@@ -99,10 +121,17 @@ public struct CaptionBurnCommand: Equatable, Sendable {
         mode = chosen
       case "--offset-x": offsetX = try Self.number(try value())
       case "--offset-y": offsetY = try Self.number(try value())
+      case "--shadow-colour": shadowColour = try value()
+      case "--shadow-offset-y": shadowOffsetY = try Self.number(try value())
+      case "--shadow-blur": shadowSigma = try Self.number(try value())
+      case "--shadow-opacity": shadowOpacity = try Self.number(try value())
+      case "--no-shadow": noShadow = true
       case "--speaker": speakers = (speakers ?? []).union([try value()])
       case "--hide-speaker": hidden.insert(try value())
       case "--music": musicFile = Self.path(try value(), directory)
       case "--music-gain-db": musicGain = try Self.number(try value())
+      case "--no-bgm-compressor": musicCompressor = false
+      case "--720p": maxShortEdge = 720
       case let path where !path.hasPrefix("--"):
         positional.append(Self.path(path, directory))
       default: throw CaptionRenderError.invalid(Self.usage)
@@ -118,15 +147,29 @@ public struct CaptionBurnCommand: Equatable, Sendable {
     self.gradient = gradient
     self.top = top
     self.bottom = bottom
+    self.border = border
     self.codec = codec
     self.overBurned = overBurned
     self.layout = layout
     self.mode = mode
     self.offsetX = offsetX
     self.offsetY = offsetY
+    let styledShadow =
+      shadowColour != nil || shadowOffsetY != nil || shadowSigma != nil || shadowOpacity != nil
+    let shadow: CaptionShadow? =
+      noShadow || styledShadow
+      ? CaptionShadow(
+        colour: shadowColour ?? "#000000", offsetY: shadowOffsetY, sigma: shadowSigma,
+        opacity: noShadow ? 0 : shadowOpacity) : nil
+    try shadow?.validate()
+    self.shadow = shadow
     self.speakers = speakers
     hiddenSpeakers = hidden
-    music = musicFile.map { CaptionExportMusic(file: $0, gain: Float(pow(10, musicGain / 20))) }
+    music = musicFile.map {
+      CaptionExportMusic(
+        file: $0, gain: Float(pow(10, musicGain / 20)), compressorEnabled: musicCompressor)
+    }
+    self.maxShortEdge = maxShortEdge
   }
 
   static func number(_ text: String) throws -> Double {
@@ -173,16 +216,18 @@ public struct CaptionBurnCommand: Equatable, Sendable {
 
   /// The face colours asked for, over the plan's own; nil when nothing was asked.
   public func fill(for style: MotionCaptionStyle) -> CaptionFill? {
-    guard !gradient || top != nil || bottom != nil else { return nil }
+    guard !gradient || top != nil || bottom != nil || border != nil else { return nil }
     return CaptionFill(
-      top: top ?? style.gradientTop, bottom: bottom ?? style.gradientBottom, gradient: gradient)
+      top: top ?? style.gradientTop, bottom: bottom ?? style.gradientBottom, gradient: gradient,
+      border: border)
   }
 
   /// Reads the plan and its nameplate files, exports, and returns the report.
   public func run(progress: (@Sendable (Int, Int) -> Void)? = nil) async throws
     -> CaptionExportReport
   {
-    let plan = try CaptionPlan.decode(try Self.read(self.plan))
+    let plan = try CaptionEdits.applying(
+      beside: self.plan, to: CaptionPlan.decode(try Self.read(self.plan)))
     var bitmap: MotionCaptionBitmap?
     if nameplate, let plate = plan.nameplate, !plate.burned {
       let font =
@@ -200,6 +245,8 @@ public struct CaptionBurnCommand: Equatable, Sendable {
       plan: plan, layout: try resolvedLayout(), faces: try faces()
     ).showing(only: speakers, hiding: hiddenSpeakers)
     var icons: MotionCaptionBitmap?
+    var logoOnly: MotionCaptionBitmap?
+    var spanIcons: [CaptionSpanIcon] = []
     if nameplate {
       let ids = (plan.speakers ?? []).map(\.id).filter {
         (speakers?.contains($0) ?? true) && !hiddenSpeakers.contains($0)
@@ -210,19 +257,91 @@ public struct CaptionBurnCommand: Equatable, Sendable {
         files[speaker.id] = try Self.read(
           self.plan.deletingLastPathComponent().appendingPathComponent(icon))
       }
+      if let logo = plan.logo {
+        files[CaptionSpeakerIcons.logoKey] = try Self.read(
+          self.plan.deletingLastPathComponent().appendingPathComponent(logo.image))
+      }
       icons = try CaptionSpeakerIcons.bitmap(plan, icons: files, showing: Set(ids))
+      // The placed spans: icons move with their captions.
+      spanIcons = try CaptionSpeakerIcons.spanIcons(shown, icons: files, showing: Set(ids))
+      if plan.iconsHidden != nil {
+        logoOnly = try CaptionSpeakerIcons.bitmap(plan, icons: files, showing: [])
+      }
     }
     var chosen = ranges
     if music != nil, let wanted = ranges {
       chosen = try await LoopBoundary.snapped(movie: movie, ranges: wanted)
     }
+    let standIn = marshmallowStandIn(plan: plan, segments: chosen)
     return try await CaptionExport.export(
       movie: movie, plan: shown, ranges: chosen, fill: fill(for: plan.style),
-      speakerFills: plan.speakerFills(gradient: gradient),
+      shadow: shadow, speakerFills: plan.speakerFills(gradient: gradient),
       nameplate: CaptionUnderlay.bitmap(
         nameplate: bitmap, icons: icons, width: plan.width, height: plan.height),
-      output: output,
-      codec: codec, allowBurned: overBurned, music: music, progress: progress)
+      iconless: CaptionUnderlay.bitmap(
+        nameplate: bitmap, icons: logoOnly, width: plan.width, height: plan.height),
+      spanIcons: spanIcons, standIn: standIn, output: output,
+      codec: codec, allowBurned: overBurned, music: music, maxShortEdge: maxShortEdge,
+      progress: progress)
+  }
+
+  private struct MarshmallowRecord: Decodable {
+    struct Interval: Decodable {
+      let startFrame: Int
+      let endFrame: Int
+      let hidesCaptions: Bool?
+    }
+    let enabled: Bool?
+    let safeLeft: Int?
+    let safeRight: Int?
+    let safeTop: Int?
+    let intervals: [Interval]
+  }
+
+  func marshmallowStandIn(plan: CaptionPlan, segments: [CaptionExportRange]? = nil)
+    -> CaptionExportStandIn?
+  {
+    let sidecarURL = sibling(".marshmallow.json")
+    guard let data = try? Data(contentsOf: sidecarURL),
+      let record = try? JSONDecoder().decode(MarshmallowRecord.self, from: data),
+      record.enabled != false, !record.intervals.isEmpty
+    else { return nil }
+    let cardURL = sibling(".marshmallow.png")
+    guard let source = CGImageSourceCreateWithURL(cardURL as CFURL, nil),
+      let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+    else { return nil }
+    let defaultTop = Int((0.054 * Double(plan.height)).rounded())
+    let left = Double(max(0, plan.safeLeft ?? record.safeLeft ?? 0))
+    let right = Double(max(0, plan.safeRight ?? record.safeRight ?? 0))
+    let top = Double(
+      max(0, plan.safeTop ?? record.safeTop.flatMap { $0 > 0 ? $0 : nil } ?? defaultTop))
+    let safeWidth = max(1, Double(plan.width) - left - right)
+    let wantedHeight =
+      (safeWidth * Double(max(1, image.height)) / Double(max(1, image.width))).rounded()
+    let maxHeight = max(1, Double(plan.height) - top)
+    let slot: CGRect
+    if wantedHeight <= maxHeight {
+      slot = CGRect(x: left, y: top, width: safeWidth, height: wantedHeight)
+    } else {
+      let cardWidth =
+        (maxHeight * Double(max(1, image.width)) / Double(max(1, image.height))).rounded()
+      slot = CGRect(
+        x: left + (safeWidth - cardWidth) / 2, y: top, width: cardWidth, height: maxHeight)
+    }
+    let segmentStarts = (segments ?? []).map { Int(($0.start * Double(plan.rate)).rounded()) }
+    let windows: [(Int, Int)] = record.intervals.map { interval in
+      let snappedStart =
+        segmentStarts.first {
+          interval.startFrame > $0 && interval.startFrame - $0 <= plan.rate
+        } ?? interval.startFrame
+      let delta = interval.startFrame - snappedStart
+      return (snappedStart, max(snappedStart + 1, interval.endFrame - delta))
+    }
+    let hidden: [(Int, Int)] = zip(record.intervals, windows).compactMap { interval, window in
+      (interval.hidesCaptions ?? true) ? window : nil
+    }
+    return CaptionExportStandIn(
+      image: image, slot: slot, windows: windows, hiddenCaptionWindows: hidden, fadeSeconds: 0)
   }
 
   /// The font folders `replay.caption_resource_inputs.font_roots` reads, in its order.
