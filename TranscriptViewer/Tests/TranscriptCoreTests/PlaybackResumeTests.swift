@@ -34,6 +34,9 @@ struct PlaybackResumeTests {
         #expect(PlaybackSession.isMountPoint(URL(fileURLWithPath: "/")))
         #expect(!PlaybackSession.isMountPoint(folder))
         #expect(!PlaybackSession.isMountPoint(folder.appending(path: "missing-\(UUID())")))
+        let missing = URL(fileURLWithPath: "/Volumes/not-mounted-\(UUID().uuidString)/movie")
+        #expect(PlaybackSession.absentVolume(of: missing) == missing.deletingLastPathComponent())
+        #expect(PlaybackSession.absentVolume(of: folder) == nil)
     }
 }
 
@@ -51,6 +54,99 @@ struct PlaybackResumeSessionTests {
         }
         let box = Box(height)
         return (Binding(get: { box.value }, set: { box.value = $0 }), { box.value })
+    }
+
+    @Test func theLastWatchedMovieOpensAgainOnTheNextLaunch() throws {
+        let (defaults, name) = try Self.suite()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let first = VideoBGMTests.video("a")
+        let second = VideoBGMTests.video("b")
+        let library = try transcriptTestWorkRoot().appending(
+            path: "last-video-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: library, withIntermediateDirectories: true)
+        defer { #expect(throws: Never.self) { try FileManager.default.removeItem(at: library) } }
+        var catalog = CatalogScan()
+        catalog.videos = [first, second]
+        let session = PlaybackSession(
+            scanCatalog: { _, done in done(.success(catalog)) },
+            positionDefaults: defaults)
+        defer {
+            session.player.pause()
+            session.stopObserving()
+        }
+        session.load(root: library)
+        #expect(session.selectedVideoID == first.id)
+        session.selectedVideoID = second.id
+        #expect(
+            defaults.string(forKey: PlaybackSession.lastVideoKey)
+                == PlaybackResume.key(for: second.movieURL))
+        let relaunched = PlaybackSession(
+            scanCatalog: { _, done in done(.success(catalog)) },
+            positionDefaults: defaults)
+        defer {
+            relaunched.player.pause()
+            relaunched.stopObserving()
+        }
+        relaunched.load(root: library)
+        #expect(relaunched.selectedVideoID == second.id)
+    }
+
+    @Test func aRememberedMovieThatIsGoneFallsBackToTheNewest() throws {
+        let (defaults, name) = try Self.suite()
+        defer { defaults.removePersistentDomain(forName: name) }
+        defaults.set("/gone/movie.mp4", forKey: PlaybackSession.lastVideoKey)
+        let only = VideoBGMTests.video("c")
+        var catalog = CatalogScan()
+        catalog.videos = [only]
+        #expect(PlaybackSession.lastVideo(in: [only], defaults: defaults) == nil)
+        let library = try transcriptTestWorkRoot().appending(
+            path: "last-gone-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: library, withIntermediateDirectories: true)
+        defer { #expect(throws: Never.self) { try FileManager.default.removeItem(at: library) } }
+        let session = PlaybackSession(
+            scanCatalog: { _, done in done(.success(catalog)) },
+            positionDefaults: defaults)
+        defer {
+            session.player.pause()
+            session.stopObserving()
+        }
+        session.load(root: library)
+        #expect(session.selectedVideoID == only.id)
+    }
+
+    @Test func anAbsentConfiguredVolumeReloadsWhenItMounts() throws {
+        let primary = try transcriptTestWorkRoot().appending(
+            path: "absent-volume-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: primary, withIntermediateDirectories: true)
+        defer { #expect(throws: Never.self) { try FileManager.default.removeItem(at: primary) } }
+        let volume = URL(
+            fileURLWithPath: "/Volumes/not-mounted-\(UUID().uuidString)", isDirectory: true)
+        let library = volume.appending(path: "edited-deliveries", directoryHint: .isDirectory)
+        final class Mounted: @unchecked Sendable {
+            var ready = false
+        }
+        let mounted = Mounted()
+        var scans = 0
+        let session = PlaybackSession(
+            scanCatalog: { _, done in
+                scans += 1
+                done(.success(CatalogScan()))
+            },
+            isMountPoint: {
+                $0.standardizedFileURL.path == volume.path && mounted.ready
+            }
+        )
+        defer {
+            session.player.pause()
+            session.stopObserving()
+        }
+        session.load(root: primary, additional: [library])
+        #expect(scans == 2)
+        #expect(session.volumeNotice?.contains(volume.lastPathComponent) == true)
+        mounted.ready = true
+        session.volumeMounted(volume)
+        #expect(scans == 4)
+        #expect(session.volumeNotice == nil)
     }
 
     @Test func positionsAreSavedOnSeekThrottledAndKeptPerMovie() throws {
@@ -192,7 +288,7 @@ struct PlaybackResumeSessionTests {
         }
         let clips = try view.find(ClipsPanel.self).actualView()
         // The unplayable fixture's timeline is its one-second transcript.
-        clips.play(twoRangeClip, 0, true)
+        clips.play(twoRangeClip, 0, .group)
         #expect(session.clips.cursor?.clip == twoRangeClip)
         clips.seek(0.25)
         #expect(session.currentSeconds == 0.25)

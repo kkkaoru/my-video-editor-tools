@@ -29,6 +29,23 @@ struct LaunchLibraryTests {
         #expect(try LaunchLibrary.resolve(arguments: ["-psn_0_12"]) == nil)
     }
 
+    /// A `--self-check-…` run is not a library request: it used to raise 読み込みエラー over the
+    /// window it was checking (user, 2026-11-21).
+    @Test func selfCheckSwitchesAreNotALibraryRequest() throws {
+        let movie = "/Volumes/movie/delivery/review.mp4"
+        #expect(try LaunchLibrary.resolve(arguments: ["--self-check-join", movie]) == nil)
+        #expect(try LaunchLibrary.resolve(arguments: ["--self-check-layout", movie]) == nil)
+        #expect(
+            try LaunchLibrary.resolve(arguments: ["--self-check-export", movie, "/Volumes/out"])
+                == nil)
+        let fixture = try SummaryFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        #expect(
+            try LaunchLibrary.resolve(arguments: [
+                "--library", fixture.root.path, "--self-check-join", movie,
+            ])?.path == fixture.root.path)
+    }
+
     @Test(arguments: [
         ["--library"], ["--library", "relative"], ["--unknown", "/"],
         ["--library", "/", "--library", "/"], ["--library", ""],

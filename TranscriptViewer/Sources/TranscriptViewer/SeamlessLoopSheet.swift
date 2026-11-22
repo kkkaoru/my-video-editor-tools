@@ -20,6 +20,8 @@ final class SeamlessLoop {
 
 struct SeamlessLoopSheet: View {
     let movie: URL
+    /// Makes the looping player when the sheet appears; tests observe the one it made.
+    var makeLoop: @MainActor (URL) -> SeamlessLoop = { SeamlessLoop(movie: $0) }
     @State private var loop: SeamlessLoop?
     @Environment(\.dismiss) private var dismiss
 
@@ -37,7 +39,7 @@ struct SeamlessLoopSheet: View {
         }
         .padding()
         .onAppear {
-            let made = SeamlessLoop(movie: movie)
+            let made = makeLoop(movie)
             made.player.play()
             loop = made
         }

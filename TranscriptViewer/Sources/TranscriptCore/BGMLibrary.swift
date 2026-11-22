@@ -14,15 +14,31 @@ public struct BGMTrack: Identifiable, Equatable, Sendable {
     public let loops: Bool
     /// Mean level (dBFS) stored by `python -m replay.bgm_library loudness`; nil until measured.
     public let loudness: Double?
+    /// Made on one video's clock (`add-variant --timed`): it plays at the video's time, once.
+    public var timed: Bool
 }
 
-/// Reads `ROOT/<video id>/track.json` written by `python -m replay.bgm_library add`.
+/// Reads `ROOT/<video id>[-<label>]/track.json` written by `python -m replay.bgm_library add`.
 public enum BGMLibrary {
+    /// The recording's own separated music bed written beside its movie (`.bgm.m4a`): the
+    /// delivered audio is the voice alone, so this track restores the source's music.
+    public static func separatedBed(
+        beside movie: URL, fileManager: FileManager = .default
+    ) -> BGMTrack? {
+        let bed = movie.deletingPathExtension().appendingPathExtension("bgm.m4a")
+        guard fileManager.fileExists(atPath: bed.path(percentEncoded: false)) else { return nil }
+        return BGMTrack(
+            id: separatedBedID, title: "分離BGM", channel: "", channelURL: nil,
+            pageURL: bed, audioURL: bed, thumbnailURL: bed, duration: nil,
+            loops: false, loudness: nil, timed: false)
+    }
+
+    public static let separatedBedID = "separated-bed"
     public static let folderName = "bgm-library"
     /// `edits/bgm-library.json`, `{"version":1,"root":"/absolute/library"}`: where the tracks
     /// live (for example an external SSD) instead of the checkout's `edits/bgm-library`.
     public static let configName = "bgm-library.json"
-    private static let recordLimit = 65_536
+    static let recordLimit = 65_536
 
     private struct Config: Decodable {
         let version: Int
@@ -40,7 +56,10 @@ public enum BGMLibrary {
         let audio: String
         let thumbnail: String
         let loop: Bool?
+        /// The video a local variant (`<id>-<label>`, an off-vocal stem) comes from.
+        let source: String?
         let loudness: Double?
+        let timed: Bool?
     }
 
     /// The configured library, else the checkout's beside its edit library; nil outside a dist
@@ -120,7 +139,7 @@ public enum BGMLibrary {
         }
         let record = try JSONDecoder().decode(Record.self, from: data)
         guard record.version == 1, record.id == folder.lastPathComponent,
-            record.url == "https://www.youtube.com/watch?v=\(record.id)",
+            record.url == "https://www.youtube.com/watch?v=\(record.source ?? record.id)",
             let page = URL(string: record.url)
         else { throw TranscriptError.unreadableDirectory(folder.path) }
         return BGMTrack(
@@ -132,11 +151,12 @@ public enum BGMLibrary {
             audioURL: try regularFile(folder.appending(path: record.audio), in: folder),
             thumbnailURL: try regularFile(folder.appending(path: record.thumbnail), in: folder),
             duration: record.duration, loops: record.loop ?? false,
-            loudness: record.loudness.flatMap { $0.isFinite ? $0 : nil })
+            loudness: record.loudness.flatMap { $0.isFinite ? $0 : nil },
+            timed: record.timed ?? false)
     }
 
     /// A plain file directly inside the track folder, never a link or a nested path.
-    private static func regularFile(_ url: URL, in folder: URL) throws -> URL {
+    static func regularFile(_ url: URL, in folder: URL) throws -> URL {
         let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
         guard values.isRegularFile == true, values.isSymbolicLink != true,
             url.deletingLastPathComponent().standardizedFileURL.path

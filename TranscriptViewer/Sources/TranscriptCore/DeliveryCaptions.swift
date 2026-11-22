@@ -72,6 +72,8 @@ public final class DeliveryCaptions: Sendable {
     public struct Stamp: Equatable, Sendable {
         let modified: Date
         let size: Int
+        /// The caption edits saved beside the plan (`CaptionEdits`), which change what is drawn.
+        var edits: Date?
     }
 
     public static func stamp(movie: URL) -> Stamp? {
@@ -81,7 +83,11 @@ public final class DeliveryCaptions: Sendable {
         guard let values = try? url.resourceValues(forKeys: keys),
             let modified = values.contentModificationDate, let size = values.fileSize
         else { return nil }
-        return Stamp(modified: modified, size: size)
+        var edits = sibling(of: movie, CaptionEdits.suffix)
+        edits.removeAllCachedResourceValues()
+        return Stamp(
+            modified: modified, size: size,
+            edits: try? edits.resourceValues(forKeys: keys).contentModificationDate)
     }
 
     /// A sibling's bytes; nil when absent. A linked or oversized file throws.
@@ -124,7 +130,7 @@ public final class DeliveryCaptions: Sendable {
         let plan: CaptionPlan
         do {
             guard let data = try read(url) else { return nil }
-            plan = try CaptionPlan.decode(data)
+            plan = try CaptionEdits.applying(beside: url, to: CaptionPlan.decode(data))
         } catch let error as DeliveryCaptionsError {
             throw error
         } catch {
@@ -170,6 +176,13 @@ public final class DeliveryCaptions: Sendable {
                 files[speaker.id] = data
             } catch {
                 missing.append(speaker.name)
+            }
+        }
+        if let logo = plan.logo {
+            if let data = try? read(url.deletingLastPathComponent().appending(path: logo.image)) {
+                files[CaptionSpeakerIcons.logoKey] = data
+            } else {
+                missing.append("ロゴ")
             }
         }
         return (files, missing.isEmpty ? nil : "話者アイコンを読めません: \(missing.joined(separator: "、"))")

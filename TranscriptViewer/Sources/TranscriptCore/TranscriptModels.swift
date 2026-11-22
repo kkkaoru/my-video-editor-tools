@@ -36,6 +36,8 @@ public struct VideoTranscript: Equatable, Sendable, Identifiable {
     public let isUnverifiedCandidate: Bool
     /// An unedited YouTube original without captions: playable only, never summarized or annotated.
     public let isOriginalOnly: Bool
+    /// The unedited source movie of a delivery, when its record names one that is on disk.
+    public let originalMovieURL: URL?
     public var recordingID: String? { RecordingIdentity(movie: movieURL)?.recordingID }
     public var cues: [TranscriptCue] {
         didSet { summary = TranscriptSummary(cues: cues, inputKind: summaryInputKind) }
@@ -47,7 +49,8 @@ public struct VideoTranscript: Equatable, Sendable, Identifiable {
         title: String, movieURL: URL, transcriptURL: URL, cues: [TranscriptCue],
         broadcastStartJST: String? = nil,
         summaryInputKind: TranscriptSummary.InputKind = .cumulativeCaptions,
-        isUnverifiedCandidate: Bool = false, isOriginalOnly: Bool = false
+        isUnverifiedCandidate: Bool = false, isOriginalOnly: Bool = false,
+        originalMovieURL: URL? = nil
     ) {
         self.title = title
         self.movieURL = movieURL
@@ -55,6 +58,7 @@ public struct VideoTranscript: Equatable, Sendable, Identifiable {
         self.broadcastStartJST = broadcastStartJST
         self.isUnverifiedCandidate = isUnverifiedCandidate
         self.isOriginalOnly = isOriginalOnly
+        self.originalMovieURL = originalMovieURL
         self.cues = cues
         self.summaryInputKind = summaryInputKind
         self.summary = TranscriptSummary(cues: cues, inputKind: summaryInputKind)

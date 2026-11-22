@@ -176,6 +176,18 @@ public struct ClipCursor: Equatable, Sendable {
         case leave
     }
 
+    /// What a range does when it ends (user, 2026-11-20).
+    public enum Repeat: Equatable, Sendable {
+        /// The same range plays over and over.
+        case range
+        /// The following ranges play on; the group ends after its last one.
+        case next
+        /// The group ends after this range.
+        case stop
+        /// The whole group plays round and round.
+        case group
+    }
+
     /// How far outside the playing range counts as a seek away rather than jitter.
     public static let slack = 1.5
     public let clip: ClipPoint
@@ -184,11 +196,11 @@ public struct ClipCursor: Equatable, Sendable {
     /// player may still report the time from before the seek.
     public private(set) var settled = false
     /// Starts over from the first range after the last one instead of finishing.
-    public let loop: Bool
+    public let repeatMode: Repeat
 
-    public init(clip: ClipPoint, index: Int = 0, loop: Bool = false) {
+    public init(clip: ClipPoint, index: Int = 0, repeatMode: Repeat = .next) {
         self.clip = clip
-        self.loop = loop
+        self.repeatMode = repeatMode
         self.index = min(max(index, 0), max(clip.ranges.count - 1, 0))
     }
 
@@ -202,9 +214,21 @@ public struct ClipCursor: Equatable, Sendable {
         }
         if seconds < range.start - Self.slack || seconds > range.end + Self.slack { return .leave }
         guard seconds >= range.end else { return .keep }
-        guard index + 1 < clip.ranges.count || loop else { return .finish }
-        index = (index + 1) % clip.ranges.count
-        settled = false
-        return .jump(to: clip.ranges[index].start)
+        switch repeatMode {
+        case .range:
+            settled = false
+            return .jump(to: range.start)
+        case .stop:
+            return .finish
+        case .next:
+            guard index + 1 < clip.ranges.count else { return .finish }
+            index += 1
+            settled = false
+            return .jump(to: clip.ranges[index].start)
+        case .group:
+            index = (index + 1) % clip.ranges.count
+            settled = false
+            return .jump(to: clip.ranges[index].start)
+        }
     }
 }

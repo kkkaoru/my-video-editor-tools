@@ -23,6 +23,11 @@ A store that has `evidence/` is left to its own library, so a mirror never
 re-selects an older revision. Summary stores must stay 0700; `replay.record_mirror`
 keeps the source directory modes.
 
+The TikTok originals root (for example `/Volumes/m.2-ssd/movie/tiktok`) can be a
+library too: when it holds top-level `<stamp>_JST_replay-<id>.mp4`/`.mov` files, each
+is listed as `replay-<id> [未編集・字幕なし]`, playable only, until any library lists a
+delivery of that recording. Nothing else in that root is scanned or reported.
+
 The YouTube originals root (for example `/Volumes/m.2-ssd/movie/youtube`) can be a
 library: each `<stamp>_JST_youtube-<id>` folder without a transcript lists its own
 top-level `.mp4`/`.mov` as `youtube-<id> [未編集・字幕なし]`, playable only. Such an
@@ -30,6 +35,19 @@ entry is dropped as soon as any library lists a delivery of that recording, and
 original folders never report missing captions or unprocessed work. Hidden staging
 folders, locks and matroska originals are ignored. Selecting one starts no summary,
 excitement, clip lookup/recompute or BGM, and nothing is written beside the original.
+
+A delivery's original is, in order: the `movie` of its `<stem>.source.json`
+(`{"version":1,"movie":"/abs.mp4","kept":[[start,end],...],"at":[deliveryStart,...]}`, spans in
+source seconds, ordered and non-overlapping, played back to back unless `at` places them), else
+the absolute path its folder's `evidence/source-probe.json` `format.filename` (else
+`edit-config.json` `source`) names. It must be a reachable `.mp4`/`.mov` outside `private` and
+`downloads`; any invalid sidecar is ignored as a whole. Such a delivery shows a 編集済み / 元動画
+switch at the start of the playback buttons (O toggles it). 元動画 plays the source like a listed
+original (no captions, transcript, clips or BGM: they follow the edited clock) and adds a Copy
+Path button for the source; the playhead readout copies the source's time. With a `kept` map the
+other movie opens at the same moment (a source time inside a cut goes to the next kept span);
+without one each movie resumes at its own saved position. The choice is saved per delivery
+(`TranscriptViewer.originalShown`). Originals offloaded or on an absent volume show no switch.
 
 The default view rereads configuration and candidate selections every 30 seconds,
 on activation and with Refresh. A newly published movie appears only after the

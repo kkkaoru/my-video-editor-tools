@@ -71,6 +71,37 @@ struct CaptionPlanFixture {
     func remove() throws { try FileManager.default.removeItem(at: folder) }
 }
 
+struct CaptionStandInTests {
+    @Test func anIconBoxBecomesTheCaptionColumn() {
+        let slot = CaptionStandIn.slot(width: 1080, height: 1920, logoBox: [220, 148, 640, 322])
+        #expect(slot == CGRect(x: 24, y: 486, width: 1032, height: 778))
+        let fallback = CaptionStandIn.slot(width: 1000, height: 900, logoBox: nil)
+        #expect(fallback == CGRect(x: 24, y: 232, width: 952, height: 352))
+    }
+
+    @Test func marshmallowCardSpansTheSafeWidthAtTheTopPreservingAspect() {
+        let slot = CaptionStandIn.topSafeZoneSlot(
+            width: 1080, height: 1920, safeLeft: 81, safeRight: 81, safeTop: 0,
+            imageWidth: 918, imageHeight: 1163)
+        #expect(slot == CGRect(x: 81, y: 0, width: 918, height: 1163))
+        // A tall image keeps the safe height and is centred between the safe zones.
+        let tall = CaptionStandIn.topSafeZoneSlot(
+            width: 1080, height: 1920, safeLeft: 81, safeRight: 81, safeTop: 0,
+            imageWidth: 100, imageHeight: 1000)
+        #expect(tall == CGRect(x: 444, y: 0, width: 192, height: 1920))
+    }
+
+    @Test func theMarshmallowCardAndItsSidecarSitBesideTheMovieUnderTheirOwnSuffixes() {
+        let movie = URL(fileURLWithPath: "/v/a/2026_JST_replay-1-review.mp4")
+        #expect(
+            CaptionStandIn.marshmallowURL(beside: movie).path
+                == "/v/a/2026_JST_replay-1-review.marshmallow.png")
+        #expect(
+            CaptionStandIn.marshmallowSidecarURL(beside: movie).path
+                == "/v/a/2026_JST_replay-1-review.marshmallow.json")
+    }
+}
+
 struct DeliveryCaptionsTests {
     @Test func planSitsBesideTheMovieUnderItsStem() {
         let movie = URL(fileURLWithPath: "/v/a/2026_JST_replay-1-review.mp4")

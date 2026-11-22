@@ -43,6 +43,18 @@ struct TranscriptSearchTests {
         ]
     )
 
+    @Test func aFileNameOpensThatVideoAtTheStart() {
+        let hits = TranscriptSearch.hits(
+            query: "b.mov",
+            videos: [first, second],
+            scope: .allVideos,
+            currentVideoID: first.id
+        )
+        #expect(hits.map(\.videoTitle) == ["2026-09-15_b"])
+        #expect(hits[0].cue.startSeconds == 0)
+        #expect(hits[0].cue.text == "b.mov")
+    }
+
     @Test func emptyQueryIsEmpty() {
         #expect(
             TranscriptSearch.hits(

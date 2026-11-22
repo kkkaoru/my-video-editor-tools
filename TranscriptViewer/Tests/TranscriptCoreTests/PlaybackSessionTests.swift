@@ -187,7 +187,8 @@ struct PlaybackSessionTests {
         #expect(session.catalogRevision == 2)
         #expect(session.player.currentItem === item)
         #expect(session.currentSeconds == 0.5)
-        #expect(session.currentUtterance?.text == "更新された字幕。")
+        #expect(
+            session.utterances.first { $0.id == session.selectedUtteranceID }?.text == "更新された字幕。")
         #expect(session.duration == 7)
         try FileManager.default.removeItem(at: fixture.video.movieURL)
         session.refreshLibrary()
@@ -256,11 +257,9 @@ struct PlaybackSessionTests {
         #expect(session.currentSeconds == 0.25)
         var next = cue
         next.startSeconds = 0.5
-        session.beginTimelineBrowse()
         session.play(SearchHit(videoID: fixture.video.id, videoTitle: "synthetic", cue: next))
         #expect(session.player.currentItem === item)
         #expect(session.currentSeconds == 0.5)
-        #expect(session.timelineFollowsPlayback)
     }
 
     @Test func loopingRestartsTheOpenedMovieAtItsEndUntilAnotherOneOpens() async throws {
@@ -286,6 +285,33 @@ struct PlaybackSessionTests {
         #expect(session.player.actionAtItemEnd == .pause)
     }
 
+    @Test(.timeLimit(.minutes(1)))
+    func aRerenderedMovieAtTheSamePathOpensAsANewItem() async throws {
+        let fixture = try SummaryFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        let session = PlaybackSession()
+        defer {
+            session.player.pause()
+            session.stopObserving()
+        }
+        session.load(root: fixture.root)
+        session.refreshLibrary()
+        try await finishScan(session)
+        await session.legibleSelection?.value
+        session.stopObserving()
+        let item = try #require(session.player.currentItem)
+        // A render replaced the movie in place: same path, another movie.
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSinceNow: 60)],
+            ofItemAtPath: fixture.video.movieURL.path)
+        session.refreshLibrary()
+        try await finishScan(session)
+        session.stopObserving()
+        #expect(session.catalogRevision == 2)
+        #expect(session.selectedVideoID == fixture.video.id)
+        #expect(session.player.currentItem !== item)
+    }
+
     private func finishScan(_ session: PlaybackSession) async throws {
         while session.isScanning {
             try Task.checkCancellation()
@@ -301,17 +327,12 @@ struct PlaybackSessionTests {
         #expect(session.catalogRevision == 0)
         session.currentSeconds = 40
         session.selectedUtteranceID = 7
-        session.browseAnchorID = 7
-        session.timelineFollowsPlayback = false
         session.openSelection()
         #expect(session.selectedVideo == nil)
-        #expect(session.currentUtterance == nil)
-        #expect(session.nearbyUtterances.isEmpty)
+        #expect(session.selectedUtteranceID == nil)
         #expect(session.currentSeconds == 0)
         #expect(session.duration == 0)
         #expect(session.sliderUpperBound == 0.001)
-        #expect(session.timelineFollowsPlayback)
-        #expect(session.browseAnchorID == nil)
         #expect(session.player.currentItem == nil)
         session.seek(toUtterance: 99)
         #expect(session.currentSeconds == 0)
@@ -342,15 +363,9 @@ struct PlaybackSessionTests {
         #expect(session.player.currentItem?.preferredForwardBufferDuration == 2)
         #expect(!session.player.appliesMediaSelectionCriteriaAutomatically)
         session.updateCue(at: 0.5)
-        let cue = try #require(session.currentUtterance)
+        let cue = try #require(session.utterances.first { $0.id == session.selectedUtteranceID })
         #expect(cue.text == "旅行の準備を説明する。")
-        session.beginTimelineBrowse()
-        #expect(!session.timelineFollowsPlayback)
-        #expect(session.browseAnchorID == cue.id)
-        #expect(session.nearbyUtterances == [cue])
         session.seek(toUtterance: cue.id)
-        #expect(session.timelineFollowsPlayback)
-        #expect(session.browseAnchorID == nil)
         #expect(session.currentSeconds == 0)
         #expect(session.player.defaultRate == 2)
         session.seek(to: -20)
@@ -358,7 +373,7 @@ struct PlaybackSessionTests {
         session.seek(to: 20)
         #expect(session.currentSeconds == 1)
         session.updateCue(at: 100)
-        #expect(session.currentUtterance == nil)
+        #expect(session.selectedUtteranceID == nil)
     }
 
     @Test func deselectionCancelsOldMediaPreparationWithoutAStaleError() async throws {

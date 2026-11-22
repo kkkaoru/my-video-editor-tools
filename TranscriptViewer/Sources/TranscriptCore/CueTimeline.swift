@@ -30,18 +30,6 @@ public enum CueTimeline {
             && next.text.hasPrefix(previous.text)
     }
 
-    public static func window(around index: Int?, in cues: [TranscriptCue], radius: Int)
-        -> [TranscriptCue]
-    {
-        guard !cues.isEmpty, radius >= 0 else {
-            return []
-        }
-        let center = min(max(index ?? 0, 0), cues.count - 1)
-        let start = max(center - radius, 0)
-        let end = min(center + radius, cues.count - 1)
-        return Array(cues[start...end])
-    }
-
     public static func index(at seconds: Double, in cues: [TranscriptCue]) -> Int? {
         guard !cues.isEmpty, seconds.isFinite else {
             return nil

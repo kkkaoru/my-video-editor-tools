@@ -15,12 +15,16 @@ struct DebugCaptureTests {
         let content = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 200))
         let small = NSButton(title: "OK", target: nil, action: nil)
         small.frame = NSRect(x: 10, y: 150, width: 40, height: 20)
+        let off = NSButton(title: "Off", target: nil, action: nil)
+        off.frame = NSRect(x: 100, y: 60, width: 60, height: 30)
+        off.isEnabled = false
         let unnamed = NSButton(frame: NSRect(x: 10, y: 10, width: 60, height: 60))
         unnamed.title = ""
         unnamed.image = NSImage(size: NSSize(width: 8, height: 8))
         let text = NSTextField(labelWithString: "Label")
         text.frame = NSRect(x: 100, y: 100, width: 80, height: 20)
         content.addSubview(small)
+        content.addSubview(off)
         content.addSubview(unnamed)
         content.addSubview(text)
         let scroll = NSScrollView(frame: NSRect(x: 200, y: 10, width: 80, height: 80))
@@ -59,6 +63,9 @@ struct DebugCaptureTests {
         #expect(!report.elements.contains { $0.role == "AXScrollBar" })
         #expect(report.smallTargets.map(\.label) == ["OK"])
         #expect(report.unlabeled.count == 1)
+        // A grayed control is still a target, and the report says it cannot be used.
+        #expect(report.disabledTargets.map(\.label) == ["Off"])
+        #expect(report.elements.first { $0.label == "OK" }?.enabled == true)
         #expect(report.elements.contains { $0.value == "Label" && !$0.interactive })
         let ok = try #require(report.elements.first { $0.label == "OK" })
         // AppKit reports the button with its bezel inset, in window points from the top left.
@@ -69,6 +76,34 @@ struct DebugCaptureTests {
         #expect(kept.count == DebugCapture.keep)
         #expect(!kept.contains("20000101-000000-100"))
         #expect(DebugCapture.safe("") == "window")
+    }
+
+    @Test func eachWindowsImageIsSavedBesideItsReportUnderTheSameName() throws {
+        let root = try transcriptTestWorkRoot().appending(
+            path: "debug-capture-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { #expect(throws: Never.self) { try FileManager.default.removeItem(at: root) } }
+        let context = try #require(
+            CGContext(
+                data: nil, width: 6, height: 4, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: 6, height: 4))
+        let image = try #require(context.makeImage())
+        let shown = Self.window()
+        let hidden = Self.window()
+        hidden.title = "Hidden"
+        let folder = try DebugCapture.capture(
+            [shown, hidden], into: root, snapshot: { $0 === shown ? image : nil })
+
+        let saved = try #require(NSImage(contentsOf: folder.appending(path: "0-Root___1.png")))
+        #expect(saved.representations.first?.pixelsWide == 6)
+        #expect(saved.representations.first?.pixelsHigh == 4)
+        #expect(
+            !FileManager.default.fileExists(atPath: folder.appending(path: "1-Hidden.png").path))
+        #expect(DebugCapture.windowImage != nil)
+        // A window never put on screen has no composite to take.
+        #expect(DebugCapture.snapshot(hidden) == nil)
     }
 
     @Test func requestsCaptureOnlyVisibleWindowsAndNeedACheckout() throws {

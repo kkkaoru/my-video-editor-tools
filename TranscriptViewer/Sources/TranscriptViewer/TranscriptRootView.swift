@@ -8,15 +8,28 @@ struct PlayerSurface: NSViewRepresentable {
     var selectedMovie: URL?
     var captions = CaptionOverlaySettings()
     var reportCaptionIssue: (String) -> Void = { _ in }
+    /// The crop window playback shows, or nil for the whole frame; while it is being adjusted the
+    /// whole frame shows with the window drawn over it, so the picture never jumps away
+    /// (user, 2026-11-21).
+    var crop: CropWindow?
+    var cropFrame: (width: Int, height: Int)?
+    var editingCrop = false
+    var moveCrop: (CropWindow) -> Void = { _ in }
 
     @MainActor final class Coordinator {
         let playerView = AVPlayerView()
+        let zoom: CropZoomView
+        let overlay = CropOverlayView()
         let captionOverlay = CaptionOverlayView()
         let diagnostics = PlaybackDiagnostic.Field.allCases.map { field in
             // AX diagnostics have a small native frame, without visible developer text.
             let label = PlaybackDiagnosticLabel(labelWithString: " ")
             label.field = field
             return label
+        }
+
+        init() {
+            zoom = CropZoomView(content: playerView)
         }
     }
 
@@ -26,6 +39,9 @@ struct PlayerSurface: NSViewRepresentable {
         let native = context.coordinator.playerView
         native.controlsStyle = .inline
         native.showsFullScreenToggleButton = true
+        // AVKit's skip buttons jump 15 s and take no other interval: they become frame steps, and
+        // one-second steps sit beside the 10 s ones below (user, 2026-11-08).
+        native.showsFrameSteppingButtons = true
         // Picture in Picture keeps the video in its own floating window above every app.
         native.allowsPictureInPicturePlayback = true
         native.setAccessibilityLabel("動画プレーヤー")
@@ -33,6 +49,12 @@ struct PlayerSurface: NSViewRepresentable {
             context.coordinator.captionOverlay.frame = content.bounds
             content.addSubview(context.coordinator.captionOverlay)
         }
+        // The crop window is dragged on the player itself: the overlay sits above the picture and
+        // takes the mouse only inside the window (user, 2026-11-21).
+        let overlay = context.coordinator.overlay
+        overlay.frame = context.coordinator.zoom.bounds
+        overlay.autoresizingMask = [.width, .height]
+        context.coordinator.zoom.addSubview(overlay)
         for diagnostic in context.coordinator.diagnostics {
             diagnostic.nativePlayerView = native
             diagnostic.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
@@ -46,16 +68,31 @@ struct PlayerSurface: NSViewRepresentable {
         }
         let diagnostics = NSStackView(views: context.coordinator.diagnostics)
         diagnostics.spacing = 8
-        let stack = NSStackView(views: [native, diagnostics])
+        let stack = NSStackView(views: [context.coordinator.zoom, diagnostics])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 4
-        native.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        // Full width unless the crop window's shape takes over, which is required and wins here.
+        let fullWidth = context.coordinator.zoom.widthAnchor.constraint(
+            equalTo: stack.widthAnchor)
+        fullWidth.priority = .defaultHigh
+        fullWidth.isActive = true
         update(context.coordinator)
         return stack
     }
 
     func updateNSView(_: NSStackView, context: Context) { update(context.coordinator) }
+
+    /// Whatever height the layout offers: the stack's own fitting height would keep the player
+    /// taller than a short window allows, and its clipped top hid the text logo (2026-11-12).
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView _: NSStackView, context _: Context)
+        -> CGSize?
+    {
+        guard let width = proposal.width, let height = proposal.height,
+            width.isFinite, height.isFinite
+        else { return nil }
+        return CGSize(width: width, height: height)
+    }
 
     static func dismantleNSView(_: NSStackView, coordinator: Coordinator) {
         coordinator.captionOverlay.stopObserving()
@@ -71,11 +108,112 @@ struct PlayerSurface: NSViewRepresentable {
         }
         coordinator.captionOverlay.report = reportCaptionIssue
         coordinator.captionOverlay.apply(captions, player: player)
+        coordinator.zoom.frameSize = cropFrame
+        coordinator.zoom.cropWindow = editingCrop ? nil : crop
+        // The box takes the window's shape while the crop plays, so the window fills it.
+        coordinator.zoom.aspectRatio = (editingCrop ? nil : crop).flatMap {
+            $0.height > 0 ? CGFloat($0.width) / CGFloat($0.height) : nil
+        }
+        coordinator.overlay.frameSize = cropFrame
+        coordinator.overlay.cropWindow = crop
+        coordinator.overlay.isHidden = !editingCrop
+        coordinator.overlay.moved = moveCrop
+    }
+}
+
+/// The timeline in a scroll area measured to be never taller than it, so no blank space opens
+/// above the BGM controls (2026-11-09: a bare scroll view took every spare point).
+struct TimelineArea<Content: View>: View {
+    let clipsOpen: Bool
+    let content: Content
+    @State var height: CGFloat = 0
+
+    init(clipsOpen: Bool, @ViewBuilder content: () -> Content) {
+        self.clipsOpen = clipsOpen
+        self.content = content()
+    }
+
+    var body: some View {
+        let heights = Chrome.timelineHeights(content: height, clipsOpen: clipsOpen)
+        ScrollView {
+            content
+                .onGeometryChange(for: CGFloat.self) {
+                    $0.size.height
+                } action: {
+                    height = $0
+                }
+        }
+        .frame(minHeight: heights.min, maxHeight: heights.max)
+    }
+}
+
+/// The video list's order: segments, not a pop-up menu, since AppKit traps when it highlights a
+/// menu item with a Japanese title (2026-11-03).
+struct VideoOrderControls: View {
+    @Binding var key: VideoOrder.Key
+    @Binding var newestFirst: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Picker("動画の並び順", selection: $key) {
+                Text("配信日").tag(VideoOrder.Key.broadcast)
+                Text("ファイル作成日").tag(VideoOrder.Key.fileCreation)
+            }
+            Picker("並びの向き", selection: $newestFirst) {
+                Text("新しい順").tag(true)
+                Text("古い順").tag(false)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+}
+
+/// One listed video's pipeline progress, exactly as the runner reports it: the step receipts it
+/// counted, the step it finished last and the one it will run next.
+struct PipelineProgressRow: View {
+    let job: VideoIntakeModel.Job
+
+    var body: some View {
+        let counts = job.stepCounts
+        HStack(spacing: 6) {
+            if let counts {
+                ProgressView(value: Double(counts.done), total: Double(counts.total))
+                    .progressViewStyle(.linear)
+                    .frame(width: 56)
+                Text("\(counts.done)/\(counts.total)")
+                    .font(.caption2.monospacedDigit())
+            }
+            Text(job.isRunning ? "処理中" : job.state)
+                .font(.caption2)
+                .foregroundStyle(job.isRunning ? .orange : .secondary)
+            if let last = job.lastStep {
+                Text(last)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .help(job.detail + (job.finish.map { "\n\($0)" } ?? ""))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilityText)
+    }
+
+    var accessibilityText: String {
+        let counts = job.stepCounts.map { "\($0.done)/\($0.total) 工程" } ?? "工程数不明"
+        let last = job.lastStep.map { "・最終 \($0)" } ?? ""
+        let next = job.nextStep.map { "・次 \($0)" } ?? ""
+        return "処理の進み具合 \(job.isRunning ? "処理中" : job.state) \(counts)\(last)\(next)"
     }
 }
 
 struct TranscriptRootView: View {
     @Bindable var session: PlaybackSession
+    /// The 動画 window's queue status, so a listed video shows the progress the runner reports.
+    var intake: VideoIntakeModel? = nil
     @Environment(\.openWindow) private var openWindow
     var directoryPanel: () -> NSOpenPanel = { NSOpenPanel() }
     var revealInFinder: (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
@@ -85,15 +223,53 @@ struct TranscriptRootView: View {
     }
     /// The player's height, dragged by the user and kept across launches.
     @AppStorage("TranscriptViewer.playerHeight") var playerHeight = Double(Chrome.playerHeight)
+    /// The video list's order, kept across launches.
+    @AppStorage("TranscriptViewer.videoOrder") var videoOrder = VideoOrder.Key.broadcast
+    @AppStorage("TranscriptViewer.videoNewestFirst") var videoNewestFirst = true
     @State var seamlessLoopMovie: SeamlessLoopMovie?
+
+    /// The list in the chosen order; `session.videos` stays newest first for the summary batch
+    /// and the first selection.
+    var listedVideos: [VideoTranscript] {
+        VideoOrder.sorted(
+            session.videos, by: videoOrder, newestFirst: videoNewestFirst,
+            created: session.movieCreationDates)
+    }
 
     var body: some View {
         NavigationSplitView(columnVisibility: $session.columnVisibility) {
             VStack(spacing: 0) {
-                List(session.videos, selection: $session.selectedVideoID) { video in
+                // The second row under フォルダを開く / 再読み込み / 検索: what to browse and fetch
+                // (user, 2026-11-18).
+                HStack(spacing: 8) {
+                    Button("動画") { openWindow(id: VideoIntakeView.windowID) }
+                        .accessibilityLabel("動画の取り込みを開く")
+                        .accessibilityHint("TikTok と YouTube から動画を取り込み、処理の進行を操作します")
+                    Button("BGM") { openWindow(id: BGMLibraryView.windowID) }
+                        .accessibilityLabel("BGMライブラリを開く")
+                        .accessibilityHint("保存したBGMを検索して再生します")
+                    Button("ジングル") { openWindow(id: JingleLibraryView.windowID) }
+                        .accessibilityLabel("ジングルライブラリを開く")
+                        .accessibilityHint("保存したジングルをプレビューします")
+                    Spacer(minLength: 0)
+                }
+                .frame(minHeight: Chrome.hit)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
+                VideoOrderControls(key: $videoOrder, newestFirst: $videoNewestFirst)
+                List(listedVideos, selection: $session.selectedVideoID) { video in
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(video.broadcastStartJST ?? "配信日時不明")
-                            .font(.callout.monospacedDigit())
+                        HStack(spacing: 6) {
+                            Text(video.broadcastStartJST ?? "配信日時不明")
+                                .font(.callout.monospacedDigit())
+                            // The movie's own length, measured once per launch.
+                            if let length = session.durations.label(for: video.movieURL) {
+                                Text(length)
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityLabel("長さ \(length)")
+                            }
+                        }
                         if let streamer = session.channels.label(for: video) {
                             Text(streamer)
                                 .font(.caption)
@@ -103,6 +279,12 @@ struct TranscriptRootView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
+                            // A narrow list cuts a title with no break in it short.
+                            .help(video.title)
+                        // The runner's own numbers, only for a video the queues still hold.
+                        if let job = intake?.job(for: video.recordingID) {
+                            PipelineProgressRow(job: job)
+                        }
                     }
                     .frame(maxWidth: .infinity, minHeight: Chrome.hit, alignment: .leading)
                     .contentShape(Rectangle())
@@ -110,10 +292,14 @@ struct TranscriptRootView: View {
                     .contextMenu { fileMenu(for: video) }
                     .accessibilityLabel(
                         (["動画", video.broadcastStartJST ?? "配信日時不明"]
-                            + [session.channels.label(for: video), video.title].compactMap { $0 })
+                            + [
+                                session.durations.label(for: video.movieURL).map { "長さ \($0)" },
+                                session.channels.label(for: video), video.title,
+                            ].compactMap { $0 })
                             .joined(separator: " "))
                 }
                 .accessibilityLabel("動画一覧")
+                .onCopyCommand { copiedSelection() }
                 .task(id: session.videos.map(\.title)) {
                     await session.channels.load(titles: session.videos.map(\.title))
                 }
@@ -199,179 +385,186 @@ struct TranscriptRootView: View {
                 .keyboardShortcut("f", modifiers: [.command])
                 .accessibilityLabel("検索画面を開く")
                 .accessibilityHint("字幕を検索して発話の先頭から再生します")
-                Button("BGM") {
-                    openWindow(id: BGMLibraryView.windowID)
-                }
-                .frame(minHeight: Chrome.hit)
-                .keyboardShortcut("b", modifiers: [.command])
-                .accessibilityLabel("BGMライブラリを開く")
-                .accessibilityHint("保存したBGMを検索して再生します")
             }
-            .navigationSplitViewColumnWidth(min: 420, ideal: 580, max: 750)
+            .navigationSplitViewColumnWidth(
+                min: Chrome.sidebarWidths.min, ideal: Chrome.sidebarWidths.ideal,
+                max: Chrome.sidebarWidths.max)
         } detail: {
             if let video = session.selectedVideo {
-                VStack(alignment: .leading, spacing: 12) {
-                    // Pinned above everything that scrolls, so the video stays in sight while a
-                    // clip, the summary or the transcript is browsed.
-                    PlayerSurface(
-                        player: session.player, selectedMovie: video.movieURL,
-                        captions: session.captions.overlaySettings,
-                        reportCaptionIssue: session.captions.report
-                    )
-                    .accessibilityLabel("動画プレーヤー \(video.title)")
-                    .frame(maxWidth: .infinity)
-                    .frame(height: Chrome.clampedPlayerHeight(playerHeight))
-                    .clipped()
-                    PlayerHeightHandle(height: $playerHeight)
-                    // AVPlayerView's own controls show whole seconds only. Below the picture, as
-                    // a view laid over AVPlayerView did not show (2026-11-08).
-                    PlaybackTimeReadout(session: session)
-                    if session.isUnavailable(video) {
-                        Text("SSD 未接続のため再生できません。接続し直すと続きから開きます。")
-                            .font(.callout)
-                            .foregroundStyle(.orange)
-                    }
-                    HStack {
-                        Picker("再生速度", selection: $session.playbackSpeed) {
-                            ForEach(PlaybackSpeed.allCases, id: \.self) { speed in
-                                Text(speed.label).tag(speed)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .controlSize(.large)
-                        .frame(width: 300)
-                        .accessibilityLabel("再生速度")
-                        Button {
-                            session.playbackSpeed = session.playbackSpeed.next
-                        } label: {
-                            iconLabel("速度を切り替え", systemImage: "speedometer")
-                        }
-                        .buttonStyle(.borderless)
-                        .keyboardShortcut("s", modifiers: [])
-                        .help("S: 再生速度を 0.5x→1.0x→1.5x→2.0x の順に切り替え")
-                        Button {
-                            session.skip(by: -10)
-                        } label: {
-                            iconLabel("10秒戻す", systemImage: "gobackward.10")
-                        }
-                        .buttonStyle(.borderless)
-                        .keyboardShortcut(.leftArrow, modifiers: [])
-                        .help("←: 10秒戻す")
-                        Button {
-                            session.skip(by: 10)
-                        } label: {
-                            iconLabel("10秒送る", systemImage: "goforward.10")
-                        }
-                        .buttonStyle(.borderless)
-                        .keyboardShortcut(.rightArrow, modifiers: [])
-                        .help("→: 10秒送る")
-                        Toggle(isOn: $session.loopsVideo) {
-                            iconLabel("ループ再生", systemImage: "repeat")
-                        }
-                        .toggleStyle(.button)
-                        .buttonStyle(.borderless)
-                        .keyboardShortcut("l", modifiers: [])
-                        .help("L: この動画を最後まで再生したら頭から繰り返す（シークするので一瞬途切れます）")
-                        .accessibilityIdentifier("loop-video")
-                        if LoopClipFiles.holdsBGM(video.movieURL) {
-                            Button {
-                                session.player.pause()
-                                seamlessLoopMovie = SeamlessLoopMovie(url: video.movieURL)
-                            } label: {
-                                iconLabel("途切れなくループ再生", systemImage: "infinity")
-                            }
-                            .buttonStyle(.borderless)
-                            .help("書き出した切り抜きを実際のループと同じく継ぎ目なしで繰り返す")
-                            .accessibilityIdentifier("seamless-loop")
-                            .sheet(item: $seamlessLoopMovie) { movie in
-                                SeamlessLoopSheet(movie: movie.url)
-                            }
-                        }
-                        CaptionControls(model: session.captions)
-                        Spacer()
-                    }
-                    SpeakerChips(model: session.captions)
-                    if video.isOriginalOnly {
-                        // Playback only: no transcript, summary, excitement, clips or BGM, so
-                        // selecting an unedited original never starts a model.
-                        Text("未編集の原本です。字幕・要約・切り抜き・BGMはありません。")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .accessibilityIdentifier("original-only-note")
-                        Spacer()
-                    } else {
-                        ScrollView {
-                            timeline
-                        }
-                        // The clips list takes the room the timeline does not need (10-30).
-                        .frame(
-                            minHeight: Chrome.timelineHeights(
-                                clipsOpen: [.clips, .export].contains(session.detailTab)
-                            ).min,
-                            maxHeight: Chrome.timelineHeights(
-                                clipsOpen: [.clips, .export].contains(session.detailTab)
-                            ).max)
-                        // Outside the scroll area, so the BGM stays visible however short it gets.
-                        VideoBGMControls(model: session.videoBGM)
-                        Picker("表示内容", selection: $session.detailTab) {
-                            Text("要約").tag(DetailTab.summary)
-                            Text("認識結果").tag(DetailTab.utterances)
-                            Text("切り抜き").tag(DetailTab.clips)
-                            Text("書き出し").tag(DetailTab.export)
-                        }
-                        .pickerStyle(.segmented)
-                        .controlSize(.large)
-                        switch session.detailTab {
-                        case .summary:
-                            NarrativeSummaryView(video: video, model: session.narrativeSummary) {
-                                seconds in
-                                session.resumeTimelineFollow()
-                                session.seek(to: seconds)
-                            }
-                            .id(video.id)
-                        case .clips:
-                            ScrollView {
-                                ClipsPanel(
-                                    model: session.clips,
-                                    play: { clip, index, loop in
-                                        session.play(clip, range: index, loop: loop)
-                                    },
-                                    seek: { seconds in
-                                        session.resumeTimelineFollow()
-                                        session.seek(to: seconds)
-                                    })
-                            }
-                            .frame(minHeight: Chrome.clipsMinHeight, maxHeight: .infinity)
+                // The window's height decides how tall the player may be, so the tab picker and
+                // its panel are never pushed out of a short window (the export menu used to
+                // vanish that way, 2026-11-19).
+                GeometryReader { proxy in
+                    // The export bar gets its height first and the rows take the rest, clipped: a
+                    // window too short for the whole panel pushed the 書き出し button out of sight
+                    // before (user, 2026-11-21).
+                    VStack(spacing: 0) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            // Pinned above everything that scrolls, so the video stays in sight while a
+                            // clip, the summary or the transcript is browsed.
+                            PlayerSurface(
+                                player: session.player, selectedMovie: video.movieURL,
+                                captions: session.captions.overlaySettings,
+                                reportCaptionIssue: session.captions.report,
+                                crop: session.export.showsCropEditor ? nil : session.export.crop,
+                                cropFrame: session.export.frameSize,
+                                editingCrop: session.export.showsCropEditor,
+                                moveCrop: { session.export.setCrop($0) }
+                            )
+                            .accessibilityLabel("動画プレーヤー \(video.title)")
+                            .frame(maxWidth: .infinity)
+                            // The dragged height, so the divider resizes it; a short window clips it
+                            // rather than taking the divider's drag away (user, 2026-11-17).
+                            .frame(
+                                height: playerHeight(
+                                    fitting: proxy.size.height - pinnedFooterHeight)
+                            )
                             .layoutPriority(1)
-                        case .export:
-                            ExportPanel(session: session)
-                                .frame(minHeight: Chrome.clipsMinHeight, maxHeight: .infinity)
-                                .layoutPriority(1)
-                        case .utterances:
-                            HStack(spacing: 8) {
-                                Text("認識結果")
-                                    .font(.title2)
-                                    .accessibilityAddTraits(.isHeader)
-                                Button {
-                                    session.showUtteranceWindow()
-                                } label: {
-                                    Image(systemName: "macwindow")
-                                        .frame(width: Chrome.hit, height: Chrome.hit)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.borderless)
-                                .help("認識結果を別ウィンドウで開く")
-                                .accessibilityLabel("認識結果を別ウィンドウで開く")
-                                Spacer()
+                            .clipped()
+                            PlayerHeightHandle(height: $playerHeight)
+                            if session.export.showsCropEditor {
+                                CropEditorBar(model: session.export)
                             }
-                            UtteranceListView(session: session)
+                            if session.isUnavailable(video) {
+                                Text("SSD 未接続のため再生できません。接続し直すと続きから開きます。")
+                                    .font(.callout)
+                                    .foregroundStyle(.orange)
+                            }
+                            // One row when the detail is wide enough, else the buttons go below the
+                            // speed, so nothing is pushed past the window's edge (user, 2026-11-12).
+                            ViewThatFits(in: .horizontal) {
+                                HStack {
+                                    playbackSpeed(video)
+                                    playbackButtons(video)
+                                    Spacer(minLength: 0)
+                                }
+                                VStack(alignment: .leading) {
+                                    HStack {
+                                        playbackSpeed(video)
+                                        Spacer(minLength: 0)
+                                    }
+                                    HStack {
+                                        playbackButtons(video)
+                                        Spacer(minLength: 0)
+                                    }
+                                }
+                            }
+                            // The copied confirmation hangs below the readout; keep it above the
+                            // timeline drawn after this row.
+                            .zIndex(1)
+                            SpeakerChips(model: session.captions)
+                            if video.isOriginalOnly {
+                                // Playback only: no transcript, summary, excitement, clips or BGM, so
+                                // selecting an unedited original never starts a model.
+                                Text("未編集の原本です。字幕・要約・切り抜き・BGMはありません。")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityIdentifier("original-only-note")
+                                Spacer()
+                            } else {
+                                // The lists below take the room the timeline does not need (10-30, 11-09).
+                                TimelineArea(
+                                    clipsOpen: [.clips, .export].contains(session.detailTab)
+                                ) {
+                                    timeline
+                                }
+                                // Outside the scroll area, so the BGM stays visible however short it gets.
+                                VideoBGMControls(model: session.videoBGM)
+                                Picker("表示内容", selection: $session.detailTab) {
+                                    Text("要約").tag(DetailTab.summary)
+                                    Text("認識結果").tag(DetailTab.utterances)
+                                    Text("おすすめ").tag(DetailTab.clips)
+                                    Text("切り抜き").tag(DetailTab.export)
+                                }
+                                .pickerStyle(.segmented)
+                                .controlSize(.large)
+                                switch session.detailTab {
+                                case .summary:
+                                    windowHeader("要約", opening: "要約を別ウィンドウで開く") {
+                                        session.showSummaryWindow()
+                                    }
+                                    if session.summaryWindowIsOpen {
+                                        ContentUnavailableView {
+                                            Label("要約は別ウィンドウで表示しています", systemImage: "macwindow")
+                                        } description: {
+                                            Text("ウィンドウを閉じると、ここに戻ります")
+                                        } actions: {
+                                            Button("要約のウィンドウを前面に表示") {
+                                                session.showSummaryWindow()
+                                            }
+                                        }
+                                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    } else {
+                                        NarrativeSummaryView(
+                                            video: video, model: session.narrativeSummary
+                                        ) { seconds in
+                                            session.seek(to: seconds)
+                                        }
+                                        .id(video.id)
+                                    }
+                                case .clips:
+                                    ScrollView {
+                                        ClipsPanel(
+                                            model: session.clips,
+                                            play: { clip, index, repeatMode in
+                                                session.play(
+                                                    clip, range: index, repeatMode: repeatMode)
+                                            },
+                                            seek: { seconds in
+                                                session.seek(to: seconds)
+                                            })
+                                    }
+                                    .frame(minHeight: Chrome.clipsMinHeight, maxHeight: .infinity)
+                                    .layoutPriority(1)
+                                case .export:
+                                    exportWaveform
+                                    ExportPanel(session: session)
+                                        .frame(
+                                            minHeight: Chrome.clipsMinHeight, maxHeight: .infinity
+                                        )
+                                        .layoutPriority(1)
+                                case .utterances:
+                                    windowHeader("認識結果", opening: "認識結果を別ウィンドウで開く") {
+                                        session.showUtteranceWindow()
+                                    }
+                                    UtteranceListView(session: session)
+                                }
+                            }
+                        }
+                        .padding(12)
+                        // A window shorter than every row keeps the player at the top and cuts the
+                        // rows at the bottom; centring the overflow hid the movie's top under the
+                        // toolbar.
+                        .frame(
+                            width: proxy.size.width,
+                            height: max(0, proxy.size.height - pinnedFooterHeight), alignment: .top
+                        )
+                        .clipped()
+                        if session.detailTab == .export {
+                            ExportFooter(session: session)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .frame(
+                                    width: proxy.size.width, height: Chrome.exportFooterHeight,
+                                    alignment: .leading
+                                )
+                                .background(.bar)
+                                .onGeometryChange(for: CGRect.self) {
+                                    $0.frame(in: .global)
+                                } action: {
+                                    LayoutProbe.footer = $0
+                                }
                         }
                     }
+                    .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
+                    .onGeometryChange(for: CGRect.self) {
+                        $0.frame(in: .global)
+                    } action: {
+                        LayoutProbe.detail = $0
+                    }
+                    .navigationTitle(
+                        video.broadcastStartJST.map { "\($0) \(video.title)" } ?? video.title)
                 }
-                .padding(12)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .navigationTitle(
-                    video.broadcastStartJST.map { "\($0) \(video.title)" } ?? video.title)
             } else {
                 ContentUnavailableView(
                     "動画を選択",
@@ -381,12 +574,20 @@ struct TranscriptRootView: View {
             }
         }
         .navigationSplitViewStyle(.balanced)
-        .frame(minWidth: 1200, minHeight: 520)
+        .frame(minWidth: Chrome.windowMinWidth, minHeight: 520)
         .onChange(of: session.selectedVideoID) { _, _ in
             session.handleVideoChange()
         }
         .task {
             session.loadDefaultLibrary()
+        }
+        // What the pipeline actually finished, read from the queues themselves.
+        .task {
+            guard let intake else { return }
+            while !Task.isCancelled {
+                await intake.refresh()
+                try? await Task.sleep(for: .seconds(30))
+            }
         }
         .task(id: session.usesDefaultLibraries) {
             await session.observeDefaultLibraryUpdates()
@@ -409,112 +610,198 @@ struct TranscriptRootView: View {
         }
     }
 
+    /// The player's height, never so tall that the tab picker and its panel are pushed out of a
+    /// short window: the export menu used to vanish that way (user, 2026-11-19).
+    /// The height the pinned export bar takes from the player's room, while that bar is shown.
+    private var pinnedFooterHeight: CGFloat {
+        session.detailTab == .export ? Chrome.exportFooterHeight : 0
+    }
+
+    func playerHeight(fitting available: CGFloat) -> CGFloat {
+        let wanted = Chrome.clampedPlayerHeight(playerHeight)
+        guard available.isFinite, available > 0 else { return wanted }
+        let most = max(Chrome.playerHeightRange.lowerBound, available - Chrome.detailReservedHeight)
+        return min(wanted, most)
+    }
+
     private var timeline: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("タイムライン")
-                .font(.title2)
-                .accessibilityAddTraits(.isHeader)
-            Group {
-                if let utterance = session.currentUtterance {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(utterance.text)
-                            .font(.title)
-                            .lineLimit(3)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        Text(PlaybackClock.range(utterance.startSeconds, utterance.endSeconds))
-                            .font(.title3.monospacedDigit())
-                    }
-                    .accessibilityElement(children: .combine)
-                    .accessibilityLabel(
-                        "現在の発話 \(PlaybackClock.label(utterance.startSeconds)) \(utterance.text)")
-                } else {
-                    Text("発話なし")
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .accessibilityLabel("この位置に発話はありません")
-                }
+            // The volume data and speech density that drive the excitement estimate, at the
+            // place the removed "タイムライン" heading occupied (user, 2026-11-11).
+            VolumeDensityTimeline(
+                levels: session.videoBGM.videoLevels,
+                cues: session.utterances,
+                duration: session.duration,
+                currentSeconds: session.currentSeconds
+            ) { seconds in
+                session.seek(to: seconds)
             }
-            .frame(
-                maxWidth: .infinity,
-                minHeight: Chrome.utteranceBlockHeight,
-                maxHeight: Chrome.utteranceBlockHeight,
-                alignment: .topLeading
-            )
-            .clipped()
-            Slider(
-                value: Binding(
-                    get: { min(session.currentSeconds, session.sliderUpperBound) },
-                    set: { seconds in
-                        session.resumeTimelineFollow()
-                        session.seek(to: seconds)
-                    }
-                ),
-                in: 0...session.sliderUpperBound
-            )
-            .controlSize(.large)
-            .frame(minHeight: Chrome.hit)
-            .accessibilityLabel("再生位置")
-            .accessibilityValue(Text(timeLabel(session.currentSeconds)))
-            .accessibilityHint("スライダーで再生位置を移動します")
-            TimelineBar(
-                utterances: session.utterances,
-                duration: session.sliderUpperBound,
-                currentSeconds: session.currentSeconds,
-                selectedID: session.selectedUtteranceID
-            ) { start, end in
-                session.export.ranges.append(ExportRange(start: start, end: end))
-                session.detailTab = .export
-            }
-            .frame(height: 28)
-            .help("ドラッグで範囲を選ぶと書き出しの範囲に追加します")
-            .accessibilityHidden(true)
             if let video = session.selectedVideo {
                 ExcitementSection(
                     transcriptURL: video.transcriptURL, currentSeconds: session.currentSeconds
                 ) { seconds in
-                    session.resumeTimelineFollow()
                     session.seek(to: seconds)
                 }
             }
-            ScrollView(.horizontal) {
-                HStack(spacing: 12) {
-                    ForEach(session.nearbyUtterances) { cue in
-                        Button {
-                            session.seek(toUtterance: cue.id)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(PlaybackClock.label(cue.startSeconds))
-                                    .font(.title3.monospacedDigit())
-                                Text(cue.text)
-                                    .font(.title3)
-                                    .lineLimit(8)
-                                    .multilineTextAlignment(.leading)
-                            }
-                            .frame(
-                                minWidth: 320, idealWidth: 400, minHeight: 88,
-                                alignment: .topLeading
-                            )
-                            .padding(12)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.bordered)
-                        .accessibilityLabel("\(PlaybackClock.label(cue.startSeconds)) \(cue.text)")
-                        .accessibilityHint("発話の先頭から再生します")
-                        .accessibilityAddTraits(
-                            session.selectedUtteranceID == cue.id ? [.isSelected] : [])
-                    }
-                }
+        }
+    }
+
+    /// Detailed audio waveform of the movie's own audio, with zoom and start/end drag handles.
+    private var exportWaveform: some View {
+        CropWaveformView(
+            levels: session.videoBGM.waveformLevels,
+            windowWaveform: session.videoBGM.windowWaveform,
+            duration: session.sliderUpperBound,
+            currentSeconds: session.currentSeconds,
+            model: session.export,
+            onRequestWindow: { start, end, columns in
+                session.videoBGM.requestWaveformWindow(start: start, end: end, columns: columns)
             }
-            .frame(height: Chrome.nearbyStripHeight)
-            .onScrollPhaseChange(handleScrollPhase)
-            .accessibilityLabel("付近の発話")
-            .accessibilityHint("スクロールすると再生への自動追従を止めます")
+        )
+    }
+
+    /// Dragging over the transcript's span adds an export range; it shows on the export tab only
+    /// (user, 2026-11-09).
+    private var exportSelector: some View {
+        TimelineBar(
+            utterances: session.utterances,
+            duration: session.sliderUpperBound,
+            currentSeconds: session.currentSeconds,
+            selectedID: session.selectedUtteranceID
+        ) { start, end in
+            session.export.ranges.append(ExportRange(start: start, end: end))
+        }
+        .frame(height: 28)
+        .help("ドラッグで範囲を選ぶと書き出しの範囲に追加します")
+        .accessibilityHidden(true)
+    }
+
+    /// A tab's heading with the button that opens its content in a window of its own.
+    func windowHeader(_ title: String, opening help: String, open: @escaping () -> Void)
+        -> some View
+    {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.title2)
+                .accessibilityAddTraits(.isHeader)
+            Button(action: open) {
+                Image(systemName: "macwindow")
+                    .frame(width: Chrome.hit, height: Chrome.hit)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .help(help)
+            .accessibilityLabel(help)
+            Spacer()
         }
     }
 
     /// An icon button's whole 44pt square is clickable; VoiceOver reads the title.
+    @ViewBuilder func playbackSpeed(_ video: VideoTranscript) -> some View {
+        // The position sits beside the speed, where it is read together with it
+        // (user, 2026-11-11); a click copies it.
+        PlaybackTimeReadout(session: session)
+        Picker("再生速度", selection: $session.playbackSpeed) {
+            ForEach(PlaybackSpeed.allCases, id: \.self) { speed in
+                Text(speed.label).tag(speed)
+            }
+        }
+        .pickerStyle(.segmented)
+        .controlSize(.large)
+        .frame(minWidth: 240, maxWidth: 360)
+        .accessibilityLabel("再生速度")
+    }
+
+    @ViewBuilder func playbackButtons(_ video: VideoTranscript) -> some View {
+        if session.selectedEntry?.originalMovieURL != nil {
+            movieChoice
+        }
+        Button {
+            session.skip(by: -10)
+        } label: {
+            iconLabel("10秒戻す", systemImage: "gobackward.10")
+        }
+        .buttonStyle(.borderless)
+        .keyboardShortcut(.leftArrow, modifiers: [])
+        .help("←: 10秒戻す")
+        Button {
+            session.skip(by: 10)
+        } label: {
+            iconLabel("10秒送る", systemImage: "goforward.10")
+        }
+        .buttonStyle(.borderless)
+        .keyboardShortcut(.rightArrow, modifiers: [])
+        .help("→: 10秒送る")
+        Button {
+            session.skip(by: -1)
+        } label: {
+            iconLabel("1秒戻す", systemImage: "gobackward")
+        }
+        .buttonStyle(.borderless)
+        .keyboardShortcut(",", modifiers: [])
+        .help(",: 1秒戻す")
+        Button {
+            session.skip(by: 1)
+        } label: {
+            iconLabel("1秒送る", systemImage: "goforward")
+        }
+        .buttonStyle(.borderless)
+        .keyboardShortcut(".", modifiers: [])
+        .help(".: 1秒送る")
+        Toggle(isOn: $session.loopsVideo) {
+            iconLabel("ループ再生", systemImage: "repeat")
+        }
+        .toggleStyle(.button)
+        .buttonStyle(.borderless)
+        .keyboardShortcut("l", modifiers: [])
+        .help("L: この動画を最後まで再生したら頭から繰り返す（シークするので一瞬途切れます）")
+        .accessibilityIdentifier("loop-video")
+        if LoopClipFiles.holdsBGM(video.movieURL) {
+            Button {
+                session.player.pause()
+                seamlessLoopMovie = SeamlessLoopMovie(url: video.movieURL)
+            } label: {
+                iconLabel("途切れなくループ再生", systemImage: "infinity")
+            }
+            .buttonStyle(.borderless)
+            .help("書き出した切り抜きを実際のループと同じく継ぎ目なしで繰り返す")
+            .accessibilityIdentifier("seamless-loop")
+            .sheet(item: $seamlessLoopMovie) { movie in
+                SeamlessLoopSheet(movie: movie.url)
+            }
+        }
+        CaptionControls(model: session.captions)
+        CaptionEditButton(
+            captions: session.captions, seconds: session.currentSeconds)
+    }
+
+    /// Segments, not a menu: Japanese menu item titles crash on highlight (2026-11-03).
+    var movieChoice: some View {
+        HStack {
+            Picker("表示する動画", selection: $session.showsOriginal) {
+                Text("編集済み").tag(false)
+                Text("元動画").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+            .help("O: 編集済みの動画と元動画を切り替えます。字幕と認識結果は編集済みの動画のものです")
+            .accessibilityLabel("表示する動画")
+            Button {
+                session.showsOriginal.toggle()
+            } label: {
+                iconLabel("編集済みと元動画を切り替え", systemImage: "arrow.left.arrow.right")
+            }
+            .buttonStyle(.borderless)
+            .keyboardShortcut("o", modifiers: [])
+            .help("O: 編集済みと元動画を切り替え（対応表があれば同じ場面へ移動）")
+            if session.showsOriginal, let original = session.selectedVideo {
+                Button("Copy Path", systemImage: "doc.on.doc") { copyPath(original.movieURL.path) }
+                    .help("元動画のパスをコピーします")
+            }
+        }
+    }
+
     func iconLabel(_ title: String, systemImage: String) -> some View {
         Label(title, systemImage: systemImage)
             .labelStyle(.iconOnly)
@@ -529,37 +816,117 @@ struct TranscriptRootView: View {
                 .help("動画ファイルをFinderで表示します")
             Button("Copy Path", systemImage: "doc.on.doc") { copyPath(video.movieURL.path) }
                 .help("動画ファイルのパスをコピーします")
+            Button("Delete", systemImage: "trash", role: .destructive) { deleteMovie(video) }
+                .help("動画ファイルをゴミ箱に移動します（あとで戻せます）")
         }
+    }
+
+    /// Delete in the video list: the movie goes to the Trash, so a wrong click stays recoverable
+    /// (user, 2026-11-21). Sidecars stay beside it in the Trash with the movie's own name.
+    func deleteMovie(_ video: VideoTranscript) {
+        if session.playingVideoID == video.movieURL {
+            session.player.pause()
+            session.player.replaceCurrentItem(with: nil)
+        }
+        NSWorkspace.shared.recycle([video.movieURL]) { _, error in
+            Task { @MainActor in
+                if let error { session.errorText = "動画を削除できません: \(error.localizedDescription)" }
+                session.refreshLibrary()
+            }
+        }
+    }
+
+    /// Cmd+C in the video list: the selected video's path, as its Copy Path (user, 2026-11-14).
+    func copiedSelection() -> [NSItemProvider] {
+        guard let path = session.selectedEntry?.movieURL.path else { return [] }
+        return [NSItemProvider(object: path as NSString)]
     }
 
     func refreshOnActivation(_: Notification) {
         session.refreshLibrary()
     }
-
-    func handleScrollPhase(_: ScrollPhase, _ phase: ScrollPhase) {
-        if phase == .interacting { session.beginTimelineBrowse() }
-    }
-
-    private func timeLabel(_ seconds: Double) -> String {
-        let total = max(Int(seconds.rounded(.down)), 0)
-        let hours = total / 3600
-        let minutes = (total % 3600) / 60
-        let rest = total % 60
-        return "\(hours)時間\(minutes)分\(rest)秒"
-    }
 }
 
-/// Position and length to the millisecond. Its own view, so the 30 Hz playhead redraws only it.
+/// The short "copied" confirmation under the playhead readout, hidden again after a moment.
+@MainActor @Observable
+final class PlaybackTimeConfirmation {
+    private(set) var copied = false
+    @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var hiding: Task<Void, Never>?
+
+    func show(hideAfter: Duration = .seconds(1.2)) {
+        hiding?.cancel()
+        generation += 1
+        let current = generation
+        copied = true
+        hiding = Task { @MainActor in
+            do { try await Task.sleep(for: hideAfter) } catch { return }
+            guard current == generation else { return }
+            copied = false
+        }
+    }
+
+    func cancel() { hiding?.cancel() }
+}
+
+/// Position and length: the playhead to the millisecond, the length in whole seconds. Its own
+/// view, so the 30 Hz playhead redraws only it. A click copies the playhead and shows a short
+/// confirmation below it (user, 2026-11-11).
 struct PlaybackTimeReadout: View {
     let session: PlaybackSession
+    /// Writes the copied playhead; injectable so tests never touch the pasteboard.
+    var copy: (String) -> Void
+    var hideAfter: Duration
+    @State private var confirmation: PlaybackTimeConfirmation
+
+    init(
+        session: PlaybackSession,
+        copy: @escaping (String) -> Void = { text in
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+        },
+        hideAfter: Duration = .seconds(1.2),
+        confirmation: PlaybackTimeConfirmation = PlaybackTimeConfirmation()
+    ) {
+        self.session = session
+        self.copy = copy
+        self.hideAfter = hideAfter
+        _confirmation = State(initialValue: confirmation)
+    }
+
+    private var position: String { PlaybackClock.label(session.displaySeconds) }
+    private var text: String { "\(position) / \(PlaybackClock.shortLabel(session.duration))" }
 
     var body: some View {
-        let text =
-            "\(PlaybackClock.label(session.displaySeconds)) / \(PlaybackClock.label(session.duration))"
-        Text(text)
-            .font(.title3.monospacedDigit())
-            .accessibilityLabel("再生位置 \(text)")
-            .accessibilityIdentifier("playback-time")
+        Button {
+            copy(position)
+            confirmation.show(hideAfter: hideAfter)
+        } label: {
+            Text(text)
+                .font(.title3.monospacedDigit())
+                .lineLimit(1)
+                .fixedSize()
+        }
+        .buttonStyle(.plain)
+        .contentShape(Rectangle())
+        .help("クリックすると再生位置をコピーします")
+        .accessibilityLabel("再生位置 \(text)")
+        .accessibilityIdentifier("playback-time")
+        .accessibilityHint("クリックすると再生位置をコピーします")
+        .overlay(alignment: .bottom) {
+            if confirmation.copied {
+                Text("コピーしました")
+                    .font(.caption)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(.regularMaterial, in: Capsule())
+                    .offset(y: 26)
+                    .accessibilityIdentifier("playback-time-copied")
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.15), value: confirmation.copied)
+        .onDisappear { confirmation.cancel() }
     }
 }
 

@@ -53,6 +53,7 @@ public struct TranscriptSummary: Equatable, Sendable, Encodable {
 
 /// Supported rates are shared by the picker and AVPlayer's default/current rate.
 public enum PlaybackSpeed: Float, CaseIterable, Sendable {
+    case quarter = 0.25
     case half = 0.5
     case normal = 1
     case oneAndHalf = 1.5
@@ -60,6 +61,7 @@ public enum PlaybackSpeed: Float, CaseIterable, Sendable {
 
     public var label: String {
         switch self {
+        case .quarter: "0.25x"
         case .half: "0.5x"
         case .normal: "1.0x"
         case .oneAndHalf: "1.5x"
@@ -70,10 +72,11 @@ public enum PlaybackSpeed: Float, CaseIterable, Sendable {
     /// The next faster speed, wrapping from the fastest back to the slowest.
     public var next: Self {
         switch self {
+        case .quarter: .half
         case .half: .normal
         case .normal: .oneAndHalf
         case .oneAndHalf: .double
-        case .double: .half
+        case .double: .quarter
         }
     }
 }

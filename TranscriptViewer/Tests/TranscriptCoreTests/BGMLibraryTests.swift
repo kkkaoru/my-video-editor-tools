@@ -92,6 +92,26 @@ struct BGMLibraryTests {
         #expect(BGMLibrary.load(in: fixture.root.appending(path: "missing")).tracks.isEmpty)
     }
 
+    @Test func aVariantFolderLoadsOnlyWhenItsSourceGivesThePageURL() throws {
+        let fixture = try BGMFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        try fixture.add(id: "CYzeUrG3p9o-off-vocal", title: "Night (off vocal)") {
+            $0["source"] = "CYzeUrG3p9o"
+            $0["url"] = "https://www.youtube.com/watch?v=CYzeUrG3p9o"
+        }
+        try fixture.add(id: "CYzeUrG3p9o-karaoke", title: "K") {
+            $0["source"] = "other"
+            $0["url"] = "https://www.youtube.com/watch?v=CYzeUrG3p9o"
+        }
+
+        let loaded = BGMLibrary.load(in: fixture.root)
+        #expect(loaded.tracks.map(\.id) == ["CYzeUrG3p9o-off-vocal"])
+        #expect(
+            loaded.tracks[0].pageURL.absoluteString == "https://www.youtube.com/watch?v=CYzeUrG3p9o"
+        )
+        #expect(loaded.issues == ["CYzeUrG3p9o-karaoke"])
+    }
+
     @Test func searchMatchesEveryWordInTitleOrChannelIgnoringCaseAndWidth() throws {
         let fixture = try BGMFixture()
         defer { #expect(throws: Never.self) { try fixture.remove() } }

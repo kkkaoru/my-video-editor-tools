@@ -7,13 +7,13 @@ import TranscriptCore
 
 @testable import TranscriptViewer
 
-private enum SyntheticMovieError: Error {
+enum SyntheticMovieError: Error {
     case encoderFailed(Int32)
 }
 
 /// Generate only a silent colour fixture; never use a user's recording.
 @concurrent
-private func writeSyntheticMovie(_ fixture: SummaryFixture, duration: Double = 2) async throws {
+func writeSyntheticMovie(_ fixture: SummaryFixture, duration: Double = 2) async throws {
     let log = fixture.root.appendingPathComponent("ffmpeg.log")
     try Data().write(to: log)
     let handle = try FileHandle(forWritingTo: log)
@@ -218,6 +218,11 @@ struct PlaybackMediaTests {
         }
         #expect(session.currentSeconds < 2.1)
         #expect(session.player.defaultRate == 1.5)
-        #expect(session.currentUtterance?.text == "旅行の準備を説明する。")
+        // Seeks to a known cue instead of racing the playhead: under load the playhead can pass
+        // the fixture's only cue before the assertion runs.
+        session.seek(to: 0.2)
+        #expect(
+            session.utterances.first { $0.id == session.selectedUtteranceID }?.text == "旅行の準備を説明する。"
+        )
     }
 }

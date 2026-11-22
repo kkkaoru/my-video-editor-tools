@@ -124,6 +124,8 @@ struct ExportModelTests {
         let (model, captions) = try await Self.model(
             fixture, recorder: recorder, workspace: workspace)
         captions.usesGradient = false
+        captions.shadowColour = "#FFFF00"
+        captions.shadowOpacity = 0.5
         model.ranges = [ExportRange(start: 2, end: 3), ExportRange(start: 0, end: 1)]
         let output = fixture.folder.appending(path: "out.mp4")
         model.export(to: output, captions: captions)
@@ -142,6 +144,7 @@ struct ExportModelTests {
         #expect(job.ranges == [.init(start: 2, end: 3), .init(start: 0, end: 1)])
         #expect(job.plan == captions.placed)
         #expect(job.fill == CaptionFill(top: "#97D8F7", bottom: "#2FB0EE", gradient: false))
+        #expect(job.shadow == CaptionShadow(colour: "#FFFF00", opacity: 0.5))
         #expect(job.nameplate != nil)
         #expect(job.speakerFills.isEmpty)
         #expect(!job.allowBurned)
@@ -159,23 +162,22 @@ struct ExportModelTests {
         let fixture = try CaptionPlanFixture()
         defer { #expect(throws: Never.self) { try fixture.remove() } }
         try await writeCaptionMovie(fixture.movie)
-        let output = fixture.folder.appending(path: "out.mp4")
         let full: @Sendable (URL) throws -> VolumeSpace = { _ in
             VolumeSpace(available: 31 << 30, total: 100 << 30, isStartup: true)
         }
         let (tight, captions) = try await Self.model(
             fixture, recorder: ExportRecorder(), space: full)
         tight.ranges = [ExportRange(start: 0, end: 4)]
-        tight.export(to: output, captions: captions)
+        tight.export(to: fixture.folder.appending(path: "out-tight.mp4"), captions: captions)
         await tight.task?.value
         // 31 GiB free still keeps the 30 GiB floor after this short export.
-        #expect(tight.status == "書き出しました: out.mp4")
+        #expect(tight.status == "書き出しました: out-tight.mp4")
         let crowded: @Sendable (URL) throws -> VolumeSpace = { _ in
             VolumeSpace(available: 30 << 30, total: 100 << 30, isStartup: true)
         }
         let (refused, _) = try await Self.model(fixture, recorder: ExportRecorder(), space: crowded)
         refused.ranges = [ExportRange(start: 0, end: 4)]
-        refused.export(to: output, captions: captions)
+        refused.export(to: fixture.folder.appending(path: "out-refused.mp4"), captions: captions)
         await refused.task?.value
         #expect(refused.status?.hasPrefix("書き出せません: 保存先の空き容量が足りません") == true)
         let external: @Sendable (URL) throws -> VolumeSpace = { _ in
@@ -185,14 +187,15 @@ struct ExportModelTests {
             fixture, recorder: ExportRecorder(), space: external,
             exporter: { _, _ in throw CaptionRenderError.invalid("broken") })
         failing.ranges = [ExportRange(start: 0, end: 1)]
-        failing.export(to: output, captions: captions)
+        failing.export(to: fixture.folder.appending(path: "out-failing.mp4"), captions: captions)
         await failing.task?.value
         #expect(failing.status == "書き出せません: Invalid request: broken")
         let (cancelled, _) = try await Self.model(
             fixture, recorder: ExportRecorder(),
             exporter: { _, _ in try await Task.sleep(for: .seconds(30)) })
         cancelled.ranges = [ExportRange(start: 0, end: 1)]
-        cancelled.export(to: output, captions: captions)
+        cancelled.export(
+            to: fixture.folder.appending(path: "out-cancelled.mp4"), captions: captions)
         cancelled.cancel()
         await cancelled.task?.value
         #expect(cancelled.status == "書き出しをキャンセルしました")
@@ -201,7 +204,8 @@ struct ExportModelTests {
         unreadable.ranges = [ExportRange(start: 0, end: 1)]
         try FileManager.default.removeItem(at: fixture.movie)
         try Data().write(to: fixture.movie)
-        unreadable.export(to: output, captions: captions)
+        unreadable.export(
+            to: fixture.folder.appending(path: "out-unreadable.mp4"), captions: captions)
         await unreadable.task?.value
         #expect(unreadable.status?.hasPrefix("書き出せません") == true)
     }
@@ -217,7 +221,115 @@ struct ExportModelTests {
         #expect(space.available > 0)
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test func anExternalVolumesZeroImportantCapacityIsNotReadAsFull() throws {
+        // /Volumes/m.2-ssd reports 0 for important usage and 271 GB plain (2026-11-18).
+        #expect(
+            ExportModel.availableBytes(important: 0, plain: 271_721_762_816, opportunistic: 0)
+                == 271_721_762_816)
+        #expect(ExportModel.availableBytes(important: 130, plain: 48, opportunistic: 70) == 130)
+        #expect(ExportModel.availableBytes(important: nil, plain: 48, opportunistic: 70) == 48)
+        #expect(ExportModel.availableBytes(important: nil, plain: nil, opportunistic: 70) == 70)
+        // Every reading zero is a full volume, not an unknown one; none at all is unknown.
+        #expect(ExportModel.availableBytes(important: 0, plain: 0, opportunistic: 0) == 0)
+        #expect(ExportModel.availableBytes(important: nil, plain: nil, opportunistic: nil) == nil)
+        let space = try ExportModel.volumeSpace(try transcriptTestWorkRoot())
+        #expect(space.available > 0)
+        #expect(space.total > 0)
+    }
+
+    @Test func aDebugExportIsNamedInTheWorkRootAndForces720p() throws {
+        let movie = URL(fileURLWithPath: "/d/youtube-a/2026_JST_youtube-a-review.mp4")
+        let checkout = URL(fileURLWithPath: "/checkout")
+        let directory = try #require(ExportModel.debugDirectory(checkout: checkout))
+        #expect(directory.path == "/checkout/edits/work/export-debug")
+        #expect(ExportModel.debugDirectory(checkout: nil) == nil)
+        // Named after the movie and the first range's start, so a re-run replaces its own file.
+        #expect(
+            ExportModel.debugOutput(
+                movie: movie, ranges: [ExportRange(start: 12.5, end: 20)], in: directory
+            ).lastPathComponent == "2026_JST_youtube-a-review-debug-12s.mp4")
+        #expect(
+            ExportModel.debugOutput(movie: movie, ranges: [], in: directory).lastPathComponent
+                == "2026_JST_youtube-a-review-debug-0s.mp4")
+
+        // Marshmallow interval defaults to starting at the interval's first frame for its full length,
+        // and supports individual per-interval display duration.
+        let model = ExportModel(exporter: { _, _ in })
+        model.ranges = [
+            ExportRange(start: 10, end: 30, showsMarshmallow: true),
+            ExportRange(
+                start: 40, end: 60, showsMarshmallow: true, showsCaptionsInMarshmallow: true,
+                marshmallowDurationSeconds: 5),
+        ]
+        let intervals = model.marshmallowIntervals(rate: 30)
+        #expect(
+            intervals == [
+                CaptionStandIn.MarshmallowSidecar.Interval(
+                    startFrame: 300, endFrame: 900, hidesCaptions: true),
+                CaptionStandIn.MarshmallowSidecar.Interval(
+                    startFrame: 1200, endFrame: 1350, hidesCaptions: false),
+            ])
+    }
+
+    @Test func aDebugExportNeedsACheckout() throws {
+        let fixture = try CaptionPlanFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        let model = ExportModel(exporter: { _, _ in })
+        model.open(fixture.movie)
+        model.ranges = [ExportRange(start: 0, end: 1)]
+        #expect(model.debugExport(captions: CaptionsModel(), checkout: nil) == nil)
+        #expect(model.status == "書き出せません: チェックアウトが見つかりません")
+    }
+
+    @Test func anUnwritableDestinationIsNamedBeforeAnyEncoding() throws {
+        let root = try transcriptTestWorkRoot().appending(
+            path: "write-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        #expect(ExportModel.writeProblem(in: root) == nil)
+        // Nothing of the probe stays behind.
+        #expect(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
+        let missing = root.appending(path: "missing")
+        #expect(
+            ExportModel.writeProblem(in: missing)
+                == "保存先のフォルダがありません: \(missing.path(percentEncoded: false))")
+        let locked = root.appending(path: "locked", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: locked.path)
+        defer {
+            #expect(throws: Never.self) {
+                try FileManager.default.setAttributes(
+                    [.posixPermissions: 0o700], ofItemAtPath: locked.path)
+            }
+        }
+        let problem = try #require(ExportModel.writeProblem(in: locked))
+        #expect(problem.hasPrefix("保存先に書き込めません: "))
+        #expect(problem.contains(locked.path(percentEncoded: false)))
+        #expect(!problem.contains("CocoaError("))
+    }
+
+    @Test func anExportRefusesAnUnwritableFolderAndSaysWhy() async throws {
+        let fixture = try CaptionPlanFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        let captions = CaptionsModel()
+        captions.open(fixture.movie)
+        await captions.loading?.value
+        let model = ExportModel(exporter: { _, _ in })
+        model.open(fixture.movie)
+        model.ranges = [ExportRange(start: 0, end: 1)]
+        let missing = fixture.folder.appending(path: "gone").appending(path: "clip.mp4")
+        model.export(to: missing, captions: captions)
+        #expect(model.task == nil)
+        #expect(model.status?.hasPrefix("書き出せません: 保存先のフォルダがありません") == true)
+        let taken = fixture.folder.appending(path: "taken.mp4")
+        try Data().write(to: taken)
+        model.export(to: taken, captions: captions)
+        #expect(model.task == nil)
+        #expect(model.status == "書き出せません: 同じ名前のファイルが既にあります: taken.mp4")
+    }
+
+    // A real FFmpeg export: three minutes covers it while other encodes run beside it.
+    @Test(.timeLimit(.minutes(3)))
     func theDefaultModelExportsThroughCaptionExportAndRevealsTheMovie() async throws {
         let fixture = try CaptionPlanFixture()
         defer { #expect(throws: Never.self) { try fixture.remove() } }
@@ -251,7 +363,7 @@ struct ExportModelTests {
         let job = ExportJob(
             movie: fixture.movie, plan: plan,
             ranges: [.init(start: 4, end: 5), .init(start: 1, end: 2)],
-            fill: nil, speakerFills: [:], nameplate: nil,
+            fill: nil, shadow: nil, speakerFills: [:], nameplate: nil,
             allowBurned: false, output: output)
         try await ExportModel.run(job) { _, _ in }
         let frames = try await AVURLAsset(url: output).load(.duration).seconds * 30
@@ -261,7 +373,7 @@ struct ExportModelTests {
         try await ExportModel.run(
             ExportJob(
                 movie: fixture.movie, plan: nil, ranges: [.init(start: 3, end: 3.5)], fill: nil,
-                speakerFills: [:], nameplate: nil, allowBurned: false, output: bare)
+                shadow: nil, speakerFills: [:], nameplate: nil, allowBurned: false, output: bare)
         ) { _, _ in }
         let bareFrames = try await AVURLAsset(url: bare).load(.duration).seconds * 30
         #expect(abs(bareFrames - 15) < 1)
@@ -336,6 +448,18 @@ struct LoopClipFilesTests {
         #expect(LoopClipFiles.output(movie: other, recordingID: id, start: 1) == nil)
     }
 
+    @Test func aVariantYouTubeReviewCanSuggestAListableFolder() throws {
+        let fixture = try BGMFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        let label = "youtube-abcdefghijk-columns"
+        let movie = fixture.root.appending(
+            path: "\(label)/delivery/2026-01-01_00-00-00_JST_\(label)-review.mp4")
+        let output = try #require(
+            LoopClipFiles.output(movie: movie, recordingID: nil, start: 46.3))
+        let name = "2026-01-01_00-00-00_JST_\(label)-loop-46-review.mp4"
+        #expect(output == fixture.root.appending(path: "\(label)-loop-46/delivery/\(name)"))
+    }
+
     @Test(.timeLimit(.minutes(1)))
     func anExportWithBGMWritesItsFilesAndTheMovieOffersTheRangesAgain() async throws {
         let fixture = try CaptionPlanFixture()
@@ -371,6 +495,179 @@ struct LoopClipFilesTests {
         #expect(model.ranges.isEmpty)
     }
 
+    @Test(.timeLimit(.minutes(1)))
+    func aNonBGMExportWritesAListableTranscriptOnly() async throws {
+        let fixture = try CaptionPlanFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        try await writeCaptionMovie(fixture.movie)
+        let model = ExportModel(exporter: { _, _ in }, space: ExportModelTests.roomy)
+        model.open(fixture.movie)
+        model.ranges = [ExportRange(start: 0, end: 1)]
+        let output = fixture.folder.appending(path: "clip-review.mp4")
+        model.export(to: output, captions: CaptionsModel(), cues: [Self.cue(0, 1, "字幕")])
+        await model.task?.value
+        let srt = DeliveryCaptions.sibling(of: output, ".srt")
+        #expect(try String(contentsOf: srt, encoding: .utf8).contains("字幕"))
+        #expect(!LoopClipFiles.holdsBGM(output))
+        #expect(
+            !FileManager.default.fileExists(
+                atPath: LoopClipFiles.rangesURL(of: fixture.movie).path))
+        #expect(model.finished == output)
+    }
+
+    @Test func anExistingTranscriptPreventsAnExportAndIsPreserved() async throws {
+        let fixture = try CaptionPlanFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        let output = fixture.folder.appending(path: "clip-review.mp4")
+        let srt = DeliveryCaptions.sibling(of: output, ".srt")
+        try Data("keep".utf8).write(to: srt)
+        let recorder = ExportRecorder()
+        let model = ExportModel(
+            exporter: { job, _ in await recorder.record(job) }, space: ExportModelTests.roomy)
+        model.open(fixture.movie)
+        model.ranges = [ExportRange(start: 0, end: 1)]
+        model.export(to: output, captions: CaptionsModel())
+        #expect(!model.isExporting)
+        #expect(model.status == "書き出せません:出力先の字幕またはBGM記録が既にあります")
+        #expect(try String(contentsOf: srt, encoding: .utf8) == "keep")
+        #expect(await recorder.jobs.isEmpty)
+    }
+
+    @Test func aNonBGMVariantExportDefaultsToItsListableFolder() throws {
+        let fixture = try BGMFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        let label = "youtube-abcdefghijk-columns"
+        let movie = fixture.root.appending(
+            path: "library/\(label)/delivery/2026-01-01_00-00-00_JST_\(label)-review.mp4")
+        try FileManager.default.createDirectory(
+            at: movie.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let session = PlaybackSession()
+        defer {
+            session.player.pause()
+            session.stopObserving()
+        }
+        session.videos = [
+            VideoTranscript(title: label, movieURL: movie, transcriptURL: movie, cues: [])
+        ]
+        session.selectedVideoID = movie
+        session.export.open(movie)
+        session.export.ranges = [ExportRange(start: 5, end: 6)]
+        let panel = TestSavePanel()
+        ExportPanel(session: session, savePanel: { panel }).export()
+        let place = fixture.root.appending(path: "library/\(label)-loop-5")
+        #expect(
+            panel.directoryURL == place.appending(path: "delivery", directoryHint: .isDirectory))
+        #expect(
+            panel.nameFieldStringValue
+                == "2026-01-01_00-00-00_JST_\(label)-loop-5-review.mp4")
+        #expect(!FileManager.default.fileExists(atPath: place.path))
+    }
+
+    /// Every join carries the delivery's BGM on over its whole order, another movie's clip
+    /// group included; only 順に再生 starts that track from its beginning (user, 2026-11-21).
+    @Test func onlyTheSequenceStartsTheBGMOver() throws {
+        let fixture = try BGMFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        try fixture.add()
+        let library = BGMLibraryModel(root: fixture.root, volume: 1, defaultID: "CYzeUrG3p9o")
+        let session = PlaybackSession(videoBGM: VideoBGMModel(library: library, settings: [:]))
+        session.videoBGM.loadLevels = { _ in nil }
+        let movie = fixture.root.appending(path: "library/2026-01-01_00-00-00_JST_bgm-review.mp4")
+        try FileManager.default.createDirectory(
+            at: movie.deletingLastPathComponent(), withIntermediateDirectories: true)
+        session.videos = [
+            VideoTranscript(title: "bgm", movieURL: movie, transcriptURL: movie, cues: [])
+        ]
+        session.selectedVideoID = movie
+        let piece = ExportJoin.Piece(
+            movie: movie, ranges: [ExportRange(start: 5, end: 6)], transition: nil, fadeSeconds: 0)
+        // The link row's own play button: the BGM stops chasing the movie's playhead, so
+        // switching to another movie's clip area cannot move it.
+        session.playJoin([piece])
+        #expect(session.videoBGM.sequence)
+        #expect(session.joinPlaying?.ranges.count == 1)
+        // 順に再生, which also starts the track from its beginning.
+        session.playJoin([piece], restartBGM: true)
+        #expect(session.videoBGM.sequence)
+        // A cut section on its own ends the sequence, so its BGM follows the movie's time.
+        session.play(
+            ClipPoint(
+                id: "c", kind: "5-6", duration: 1, ranges: [ClipRange(start: 5, end: 6)],
+                title: "山場",
+                summary: ""))
+        #expect(!session.videoBGM.sequence)
+        session.player.pause()
+    }
+
+    /// A range's play button: loop that range, carry on with the ones after it, or stop after it
+    /// (user, 2026-11-20).
+    @Test func aRangePlaysAloneOrCarriesOnAsThePanelAsks() throws {
+        let fixture = try BGMFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        let movie = fixture.root.appending(path: "open.mp4")
+        try Data("movie".utf8).write(to: movie)
+        let session = PlaybackSession()
+        defer {
+            session.player.pause()
+            session.stopObserving()
+        }
+        let model = session.export
+        model.workspace = TestWorkspace()
+        model.open(movie)
+        model.ranges = [
+            ExportRange(start: 0, end: 10), ExportRange(start: 20, end: 30),
+            ExportRange(start: 40, end: 50),
+        ]
+        let panel = ExportPanel(session: session)
+        let second = model.ranges[1]
+        #expect(panel.preview(from: second, mode: .stop).ranges == [ClipRange(start: 20, end: 30)])
+        #expect(panel.preview(from: second, mode: .range).ranges == [ClipRange(start: 20, end: 30)])
+        #expect(
+            panel.preview(from: second, mode: .next).ranges == [
+                ClipRange(start: 20, end: 30), ClipRange(start: 40, end: 50),
+            ])
+        // A range the group no longer holds plays on its own.
+        #expect(
+            panel.preview(from: ExportRange(start: 99, end: 100), mode: .next).ranges == [
+                ClipRange(start: 99, end: 100)
+            ])
+    }
+
+    /// The selector box beside the link button offers the other videos' saved groups, and one
+    /// of them links in one click (user, 2026-11-20).
+    @Test func theSelectorBoxListsOtherVideosGroups() throws {
+        let fixture = try BGMFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        let open = fixture.root.appending(path: "open.mp4")
+        let other = fixture.root.appending(path: "other-review.mp4")
+        let bare = fixture.root.appending(path: "bare-review.mp4")
+        for movie in [open, other, bare] { try Data("movie".utf8).write(to: movie) }
+        LoopClipFiles.saveGroups(
+            [ExportGroup(name: "2", ranges: [ExportRange(start: 5, end: 9)])], for: other)
+        let session = PlaybackSession()
+        defer {
+            session.player.pause()
+            session.stopObserving()
+        }
+        session.videos = [open, other, bare].map { url in
+            VideoTranscript(
+                title: url.lastPathComponent, movieURL: url, transcriptURL: url, cues: [])
+        }
+        let model = session.export
+        model.workspace = TestWorkspace()
+        model.open(open)
+        let panel = ExportPanel(session: session)
+        // The open movie is not offered; a movie without groups is offered but empty.
+        #expect(panel.linkChoices.map(\.video.movieURL) == [other, bare])
+        #expect(panel.linkChoices.map { $0.groups.map(\.name) } == [["2"], []])
+        #expect(
+            panel.groupTimes(try #require(panel.linkChoices.first?.groups.first))
+                == "00:05.000 – 00:09.000")
+        #expect(throws: Never.self) { try panel.linkGroupChoices(model: model).inspect() }
+        model.addLink(LinkedGroup(movie: other, group: "2"))
+        #expect(model.groups.first?.links.map(\.group) == ["2"])
+    }
+
     @Test func thePanelOffersTheBGMAndSuggestsTheClipsPlace() async throws {
         let fixture = try BGMFixture()
         defer { #expect(throws: Never.self) { try fixture.remove() } }
@@ -391,12 +688,17 @@ struct LoopClipFilesTests {
         session.export.includesBGM = true
         let panel = TestSavePanel()
         ExportPanel(session: session, savePanel: { panel }).export()
-        // No video is selected, so nothing is suggested; a cancelled panel exports nothing.
-        #expect(panel.nameFieldStringValue.hasSuffix("-export.mp4"))
+        // The canonical movie name still yields a listable suggestion; cancellation exports nothing.
+        #expect(panel.nameFieldStringValue.hasSuffix("-loop-5-review.mp4"))
+        #expect(
+            panel.directoryURL
+                == root.appending(path: "replay-77-loop-5", directoryHint: .isDirectory)
+                .appending(path: "delivery", directoryHint: .isDirectory))
         #expect(!session.export.isExporting)
-        let view = ExportPanel(session: session)
+        // The bar under the rows holds the export toggles (user, 2026-11-21).
+        let bar = ExportFooter(session: session)
         #expect(throws: Never.self) {
-            try view.inspect().find(
+            try bar.inspect().find(
                 ViewType.Toggle.self,
                 where: {
                     try $0.labelView().text().string() == "BGMをループで入れる"
@@ -407,6 +709,25 @@ struct LoopClipFilesTests {
 
 @MainActor
 struct ExportPanelTests {
+    @Test func aFinishedNonBGMExportRefreshesTheLibrary() throws {
+        var scans = 0
+        let session = PlaybackSession(scanCatalog: { _, completion in
+            scans += 1
+            completion(.success(CatalogScan()))
+        })
+        defer {
+            session.player.pause()
+            session.stopObserving()
+        }
+        session.load(root: URL(fileURLWithPath: "/library"))
+        #expect(scans == 1)
+        #expect(!session.export.includesBGM)
+        let view = ExportPanel(session: session)
+        try view.inspect().vStack().callOnChange(
+            oldValue: URL?.none, newValue: URL(fileURLWithPath: "/library/clip.mp4") as URL?)
+        #expect(scans == 2)
+    }
+
     @Test func panelMarksPreviewsRemovesAndExportsThroughTheSavePanel() async throws {
         let fixture = try CaptionPlanFixture([("\"burned\": false", "\"burned\": true")])
         defer { #expect(throws: Never.self) { try fixture.remove() } }
@@ -425,6 +746,7 @@ struct ExportPanelTests {
         export.open(fixture.movie)
         let panel = TestSavePanel()
         let view = ExportPanel(session: session, savePanel: { panel })
+        let bar = ExportFooter(session: session, savePanel: { panel })
         session.currentSeconds = 3
         try view.inspect().find(button: "開始をマーク").tap()
         session.currentSeconds = 5
@@ -448,23 +770,27 @@ struct ExportPanelTests {
         try field.find(ViewType.TextField.self).setInput("3500")
         #expect(export.ranges[0].start == 3.5)
         try field.find(viewWithAccessibilityLabel: "範囲1を再生").button().tap()
-        try view.inspect().find(button: "順に再生").tap()
+        try bar.inspect().find(button: "順に再生").tap()
         try field.find(viewWithAccessibilityLabel: "範囲1を削除").button().tap()
         #expect(export.ranges.map(\.start) == [7])
         // Burned captions are off by default: exportable as the movie is.
-        #expect(try !view.inspect().find(button: "書き出し…").isDisabled())
+        #expect(try !bar.inspect().find(button: "書き出し…").isDisabled())
         captions.isShown = true
-        #expect(try view.inspect().find(button: "書き出し…").isDisabled())
-        try view.inspect().find(ViewType.Toggle.self).tap()
+        #expect(try bar.inspect().find(button: "書き出し…").isDisabled())
+        try bar.inspect().find(
+            ViewType.Toggle.self,
+            where: { try $0.labelView().text().string() == "二重焼き込みを許可" }
+        ).tap()
         #expect(export.allowsBurned)
-        try view.inspect().find(button: "書き出し…").tap()
+        #expect(export.outputs720p)
+        try bar.inspect().find(button: "書き出し…").tap()
         #expect(!export.isExporting)
         panel.response = .OK
         panel.chosenURL = fixture.folder.appending(path: "out.mp4")
-        try view.inspect().find(button: "書き出し…").tap()
+        try bar.inspect().find(button: "書き出し…").tap()
         #expect(export.isExporting)
         #expect(panel.nameFieldStringValue == "synthetic-review-export.mp4")
-        try view.inspect().find(button: "キャンセル").tap()
+        try bar.inspect().find(button: "キャンセル").tap()
         await export.task?.value
         #expect(export.status != nil)
         #expect(throws: Never.self) { try view.inspect().find(text: export.status ?? "") }
@@ -487,13 +813,14 @@ struct ExportPanelTests {
         export.open(fixture.movie)
         export.ranges = [ExportRange(start: 2, end: 1)]
         let view = ExportPanel(session: session)
+        let bar = ExportFooter(session: session)
         #expect(throws: Never.self) {
             try view.inspect().find(text: "開始が終了より前でない範囲があります")
         }
         export.ranges = [ExportRange(start: 0, end: 1)]
         export.export(to: fixture.folder.appending(path: "o.mp4"), captions: session.captions)
         await export.task?.value
-        try view.inspect().find(button: "Finderで表示").tap()
+        try bar.inspect().find(button: "Finderで表示").tap()
         #expect(workspace.revealed.count == 2)
         _ = ExportPanel(session: session).savePanel()
         export.ranges = [ExportRange(start: 0, end: 1), ExportRange(start: 2, end: 3)]
@@ -536,7 +863,7 @@ struct TimelineSelectionTests {
         try gesture.callOnEnded(value: value)
     }
 
-    @Test func draggingOnTheRootTimelineAddsAnExportRangeAndShowsIt() throws {
+    @Test func theRangeBarShowsOnTheExportTabOnlyAndDraggingAddsARange() throws {
         let fixture = try SummaryFixture()
         defer { #expect(throws: Never.self) { try fixture.remove() } }
         let session = PlaybackSession()
@@ -546,20 +873,143 @@ struct TimelineSelectionTests {
         }
         session.videos = [fixture.video]
         session.selectedVideoID = fixture.video.id
-        let bar = try TranscriptRootView(session: session).inspect().find(TimelineBar.self)
-            .actualView()
-        bar.select(3, 4.5)
+        let view = TranscriptRootView(session: session)
+        // Shown only while the export tab is chosen (user, 2026-11-09).
+        #expect(try view.inspect().findAll(CropWaveformView.self).isEmpty)
+        session.detailTab = .clips
+        #expect(try view.inspect().findAll(CropWaveformView.self).isEmpty)
+        session.detailTab = .export
+        let waveform = try view.inspect().find(CropWaveformView.self).actualView()
+        #expect(throws: Never.self) { try view.inspect().find(text: "音声波形") }
+        #expect(throws: Never.self) {
+            try view.inspect().find(viewWithAccessibilityLabel: "音声波形の時間軸")
+        }
+        #expect(
+            CropWaveformView.axisTicks(start: 10, end: 20, count: 5) == [10, 12.5, 15, 17.5, 20])
+        // The zoom slider is logarithmic: 1x and 1024x sit at its ends and 32x at its middle.
+        #expect(CropWaveformView.zoomSliderValue(1) == 0)
+        #expect(CropWaveformView.zoomSliderValue(1_024) == 1)
+        #expect(abs(CropWaveformView.zoomSliderValue(32) - 0.5) < 0.001)
+        #expect(abs(CropWaveformView.zoomFromSlider(0.5) - 32) < 0.01)
+        #expect(CropWaveformView.zoomFromSlider(0) == 1)
+        #expect(CropWaveformView.zoomFromSlider(1) == 1_024)
+        // Measured bins are drawn only for the window now shown, at any zoom: a window a
+        // quarter of a second long no longer accepts its neighbour's bins.
+        #expect(
+            CropWaveformView.showsWindow(
+                (start: 10, end: 10.02), start: 10, end: 10.02, span: 0.02))
+        #expect(
+            !CropWaveformView.showsWindow(
+                (start: 10, end: 10.02), start: 10.001, end: 10.021, span: 0.02))
+        #expect(
+            !CropWaveformView.showsWindow(
+                (start: 0, end: 0.25), start: 0.2, end: 0.45, span: 0.25))
+        #expect(CropWaveformView.axisLabel(12.345, span: 10) == "00:12.345")
+        #expect(CropWaveformView.axisLabel(65, span: 120) == "01:05")
+        #expect(session.export.waveformZoom == 1.0)
+        session.export.zoomWaveform(to: 1_024.0, anchorFraction: 0.5)
+        #expect(session.export.waveformZoom == 1_024.0)
+        session.export.zoomWaveform(to: 2_048.0, anchorFraction: 0.5)
+        #expect(session.export.waveformZoom == 1_024.0)
+        session.export.waveformWindowStart = 0
+        session.export.panWaveform(by: 0.01)
+        #expect(session.export.waveformWindowStart == 0.01)
+        session.export.panWaveform(by: -1)
+        #expect(session.export.waveformWindowStart == 0)
+        // Following scrolls a page only once the playhead reaches the window's last quarter,
+        // so the picture is still while it plays instead of re-measuring every frame.
+        session.export.zoomWaveform(to: 4, anchorFraction: 0)
+        #expect(session.export.waveformWindowStart == 0)
+        session.export.followWaveform(on: 0.125)
+        #expect(session.export.waveformWindowStart == 0)
+        session.export.followWaveform(on: 0.2)
+        #expect(session.export.waveformWindowStart > 0)
+        #expect(waveform.model === session.export)
+        session.export.ranges.append(ExportRange(start: 3, end: 4.5))
         #expect(session.export.ranges.map(\.start) == [3])
         #expect(session.export.ranges.map(\.end) == [4.5])
         #expect(session.detailTab == .export)
+    }
+
+    @Test func clipGroupsManageMultipleMoviesAndPersistRanges() throws {
+        let fixture = try SummaryFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        let model = ExportModel()
+        model.open(fixture.video.movieURL)
+        #expect(model.groups.map(\.name) == ["1"])
+        model.markStart(at: 1.0)
+        model.markEnd(at: 2.0)
+        #expect(model.ranges.map(\.start) == [1.0])
+        model.addGroup()
+        model.addGroup()
+        #expect(model.groups.map(\.name) == ["1", "2", "3"])
+        #expect(model.selectedGroupIndex == 2)
+        #expect(model.ranges.isEmpty)
+        model.markStart(at: 5.0)
+        model.markEnd(at: 6.5)
+        model.selectGroup(at: 0)
+        #expect(model.ranges.map(\.start) == [1.0])
+        model.selectGroup(at: 2)
+        #expect(model.ranges.map(\.start) == [5.0])
+        model.open(nil)
+        model.open(fixture.video.movieURL)
+        #expect(model.groups.map(\.name) == ["1", "2", "3"])
+        #expect(model.ranges.map(\.start) == [1.0])
+        model.selectGroup(at: 2)
+        #expect(model.ranges.map(\.start) == [5.0])
     }
 }
 
 @MainActor
 struct SeamlessLoopTests {
     @Test func theSheetOffersAWayOut() throws {
-        let sheet = SeamlessLoopSheet(movie: URL(fileURLWithPath: "/a/clip.mp4"))
+        let movie = URL(fileURLWithPath: "/a/clip.mp4")
+        let sheet = SeamlessLoopSheet(movie: movie)
         #expect(try sheet.inspect().find(button: "閉じる").isDisabled() == false)
+        try sheet.inspect().find(button: "閉じる").tap()
+        #expect(SeamlessLoopMovie(url: movie).id == movie)
+    }
+
+    @MainActor final class Made {
+        var loops: [SeamlessLoop] = []
+    }
+
+    @Test func theSheetLoopsItsMovieWhileShownAndPausesItOnceGone() async throws {
+        let fixture = try CaptionPlanFixture()
+        try await writeCaptionMovie(fixture.movie, seconds: 1)
+        let made = Made()
+        let sheet = SeamlessLoopSheet(movie: fixture.movie) { movie in
+            let loop = SeamlessLoop(movie: movie)
+            loop.player.isMuted = true
+            made.loops.append(loop)
+            return loop
+        }
+        let rates = Self.ratesShownThenGone(sheet, made: made)
+        #expect(made.loops.count == 1)
+        #expect(rates == [1, 0])
+    }
+
+    /// The made player's rate once the hosted sheet appeared, then once its window dropped it.
+    private static func ratesShownThenGone(_ sheet: SeamlessLoopSheet, made: Made) -> [Float] {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 760), styleMask: [.titled],
+            backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let host = NSHostingView(rootView: sheet)
+        window.contentView = host
+        let deadline = Date(timeIntervalSinceNow: 20)
+        while made.loops.isEmpty, Date() < deadline {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+        }
+        guard let player = made.loops.first?.player else { return [] }
+        let shown = player.rate
+        window.contentView = nil
+        while player.rate != 0, Date() < deadline {
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+        }
+        return [shown, player.rate]
     }
 
     @Test func aClipRepeatsThroughTheLooper() async throws {
@@ -575,5 +1025,197 @@ struct SeamlessLoopTests {
         }
         loop.player.pause()
         #expect(loop.looper.loopCount >= 1)
+    }
+
+    @Test func aGroupsTransitionAndLinkedSourceSurviveSaving() throws {
+        let fixture = try BGMFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        let movie = fixture.root.appending(path: "open.mp4")
+        try Data("movie".utf8).write(to: movie)
+        let other = URL(fileURLWithPath: "/Volumes/m.2-ssd/movie/delivery/other-review.mp4")
+        let groups = [
+            ExportGroup(
+                name: "1", ranges: [ExportRange(start: 1, end: 3)], transition: .fade,
+                fadeSeconds: 0.8),
+            ExportGroup(
+                name: "2", ranges: [ExportRange(start: 5, end: 9)],
+                transition: .fadeThroughBlack, fadeSeconds: 1.2,
+                links: [.movie(other, group: "1")]),
+            ExportGroup(name: "3", ranges: [ExportRange(start: 11, end: 12)]),
+        ]
+        LoopClipFiles.saveGroups(groups, for: movie)
+        let saved = LoopClipFiles.savedGroups(of: movie)
+        #expect(saved.map(\.transition) == [.fade, .fadeThroughBlack, .cut])
+        #expect(saved.map(\.fadeSeconds) == [0.8, 1.2, 0.5])
+        #expect(saved[1].links == [.movie(other, group: "1")])
+        #expect(saved[0].links.isEmpty)
+        #expect(saved[1].ranges.map(\.start) == [5])
+    }
+
+    @Test func aRepublishedRevisionAdoptsTheGroupsAnOlderRevisionKept() throws {
+        let fixture = try BGMFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        let stem = "S_JST_clip-review"
+        let old = fixture.root.appending(path: "revisions/pipeline-1/delivery/\(stem).mp4")
+        let new = fixture.root.appending(path: "revisions/youtube-2/delivery/\(stem).mp4")
+        try FileManager.default.createDirectory(
+            at: new.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: old.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("movie".utf8).write(to: old)
+        try Data("movie".utf8).write(to: new)
+        let groups = [ExportGroup(name: "1", ranges: [ExportRange(start: 1, end: 3)])]
+        LoopClipFiles.saveGroups(groups, for: old)
+
+        #expect(LoopClipFiles.savedGroups(of: new).map(\.name) == ["1"])
+        #expect(
+            FileManager.default.fileExists(
+                atPath: LoopClipFiles.groupsURL(of: new).path(percentEncoded: false)))
+    }
+
+    @Test func everyTransitionNamesItselfAndOnlyTheCutIsInstant() {
+        #expect(GroupTransition.cut.label == "なし（カット）")
+        #expect(GroupTransition.fade.label == "フェード")
+        #expect(GroupTransition.fadeThroughBlack.label == "黒を挟むフェード")
+        #expect(GroupTransition.jingle.label == "ジングル + フェード")
+        #expect(!GroupTransition.cut.fades)
+        #expect(GroupTransition.fade.fades && GroupTransition.fadeThroughBlack.fades)
+        #expect(GroupTransition.jingle.needsJingle)
+        #expect(!GroupTransition.fade.needsJingle)
+    }
+
+    @Test func anOldGroupsFileWithoutTransitionsStillReads() throws {
+        let fixture = try BGMFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        let movie = fixture.root.appending(path: "old.mp4")
+        try Data("movie".utf8).write(to: movie)
+        let legacy = """
+            {"version": 1, "groups": [{"name": "1", "ranges": [{"start": 2, "end": 4}]}]}
+            """
+        try Data(legacy.utf8).write(to: LoopClipFiles.groupsURL(of: movie))
+        let saved = LoopClipFiles.savedGroups(of: movie)
+        #expect(saved.count == 1)
+        #expect(saved[0].transition == .cut)
+        #expect(saved[0].fadeSeconds == 0.5)
+        #expect(saved[0].links.isEmpty)
+        #expect(saved[0].ranges.map(\.end) == [4])
+    }
+
+    /// 次の区間へ carries on to the range after the one that just played: the player seeks to
+    /// the next range's start instead of stopping (user, 2026-11-20, goal 3).
+    @Test(.timeLimit(.minutes(1))) func theNextModeJumpsThePlayerToTheFollowingRange() async throws
+    {
+        let fixture = try BGMFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        let movie = fixture.root.appending(path: "next.mp4")
+        try await writeSyntheticMovie(movie, seconds: 30)
+        let session = PlaybackSession()
+        defer {
+            session.player.pause()
+            session.stopObserving()
+            session.player.replaceCurrentItem(with: nil)
+        }
+        session.videos = [
+            VideoTranscript(title: "next", movieURL: movie, transcriptURL: movie, cues: [])
+        ]
+        session.selectedVideoID = movie
+        session.openSelection()
+        await session.legibleSelection?.value
+        let model = session.export
+        model.workspace = TestWorkspace()
+        model.open(movie)
+        model.ranges = [ExportRange(start: 2, end: 4), ExportRange(start: 10, end: 12)]
+        let panel = ExportPanel(session: session)
+        let first = model.ranges[0]
+        // A seek before the item is ready is dropped, so wait for the movie itself.
+        if let item = session.player.currentItem {
+            try await Self.waitUntil(seconds: 30) { item.status != .unknown }
+            #expect(item.status == .readyToPlay)
+        }
+        session.play(panel.preview(from: first, mode: .next), repeatMode: .next)
+        // The playhead reaches the first range's end.
+        session.updateCue(at: 4.1)
+        // The player keeps reporting the pre-seek time for a tick: not a seek away.
+        session.updateCue(at: 4.2)
+        #expect(session.clips.cursor?.index == 1)
+        // The player leaves the first range for the second one (10 s in, or further once it
+        // plays on: a loaded machine may get there first).
+        try await Self.waitUntil(seconds: 30) { session.player.currentTime().seconds > 4.5 }
+        #expect(session.player.currentTime().seconds > 4.5)
+        #expect(session.clips.cursor?.index == 1)
+        // この区間で停止 stays put: the same playhead ends the range and pauses.
+        session.play(panel.preview(from: first, mode: .stop), repeatMode: .stop)
+        session.updateCue(at: 4.1)
+        #expect(session.clips.cursor == nil)
+    }
+
+    /// The range being played is tinted, Cmd-click picks ranges and the context menu turns the
+    /// picked ones into a new clip group (user, 2026-11-20, goals 4 and 5).
+    @Test func thePlayingRangeIsTintedAndPickedRangesBecomeAGroup() throws {
+        let fixture = try BGMFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        let movie = fixture.root.appending(path: "pick.mp4")
+        try Data("movie".utf8).write(to: movie)
+        let session = PlaybackSession()
+        defer {
+            session.player.pause()
+            session.stopObserving()
+        }
+        let model = session.export
+        model.workspace = TestWorkspace()
+        model.open(movie)
+        model.ranges = [
+            ExportRange(start: 0, end: 10), ExportRange(start: 20, end: 30),
+            ExportRange(start: 40, end: 50),
+        ]
+        let panel = ExportPanel(session: session)
+        let ranges = model.ranges
+        // Nothing plays yet, nothing is picked.
+        session.currentSeconds = 5
+        #expect(!panel.isPlaying(ranges[0]))
+        #expect(panel.fill(ranges[0]) == Color.clear)
+        // While the movie plays, the range holding the playhead is tinted.
+        session.player.rate = 1
+        #expect(panel.isPlaying(ranges[0]))
+        #expect(!panel.isPlaying(ranges[1]))
+        #expect(panel.fill(ranges[0]) == Color.accentColor.opacity(0.22))
+        session.player.pause()
+        #expect(!panel.isPlaying(ranges[0]))
+        // Cmd-click picks and unpicks; the picks keep the group's order.
+        model.togglePick(ranges[2])
+        model.togglePick(ranges[0])
+        #expect(model.pickedInOrder.map(\.start) == [0, 40])
+        #expect(panel.fill(ranges[0]) == Color.accentColor.opacity(0.12))
+        model.togglePick(ranges[2])
+        #expect(model.pickedInOrder.map(\.start) == [0])
+        // The context menu's new group holds the picked ranges in that order.
+        model.newGroup(from: model.pickedInOrder)
+        #expect(model.groups.count == 2)
+        #expect(model.groups.last?.ranges.map(\.start) == [0])
+        #expect(model.selectedGroupIndex == 1)
+        #expect(model.ranges.map(\.start) == [0])
+        #expect(throws: Never.self) { try panel.rangeMenu(ranges[0]).inspect() }
+    }
+
+    /// A synthetic movie of `seconds` with a tone, so a seek has something to land on.
+    private func writeSyntheticMovie(_ url: URL, seconds: Int) async throws {
+        let process = Process()
+        process.executableURL = ExportModel.ffmpeg
+        process.arguments = [
+            "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+            "testsrc=size=320x240:rate=30:duration=\(seconds)", "-f", "lavfi", "-i",
+            "sine=frequency=440:duration=\(seconds)", "-shortest", "-pix_fmt", "yuv420p",
+            url.path,
+        ]
+        try process.run()
+        process.waitUntilExit()
+        #expect(process.terminationStatus == 0)
+    }
+
+    static func waitUntil(seconds: Double = 10, _ done: () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !done(), Date() < deadline {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
     }
 }

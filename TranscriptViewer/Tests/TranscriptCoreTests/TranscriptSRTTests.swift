@@ -16,6 +16,15 @@ struct TranscriptSRTTests {
         #expect(cues.map(\.text) == ["こんにちは\n字幕です", "次の発話"])
     }
 
+    @Test func speakerTagsNameTheCueAndNeverReadAsSpeech() throws {
+        let text =
+            "1\n00:00:00,000 --> 00:00:01,000\n[left] はい大変お待たせ\n\n2\n00:00:01,000 --> 00:00:02,000\n[unassigned] うわー\n\n3\n00:00:02,000 --> 00:00:03,000\n[at 2:00] [not a tag\n"
+
+        let cues = try TranscriptSRT.cues(from: text)
+
+        #expect(cues.map(\.text) == ["はい大変お待たせ", "うわー", "[at 2:00] [not a tag"])
+    }
+
     @Test func emptySubtitleHasNoCues() throws {
         #expect(try TranscriptSRT.cues(from: "\n  \n").isEmpty)
     }

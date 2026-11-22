@@ -151,7 +151,8 @@ struct SpeakerCaptionsTests {
         #expect(throws: Never.self) { try options.inspect().find(text: "話者ごとの位置") }
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    // A real FFmpeg export: three minutes covers it while other encodes run beside it.
+    @Test(.timeLimit(.minutes(3)))
     func theOverlayAndTheExportDrawTheShownSpeakersOverTheirIcons() async throws {
         let fixture = try CaptionPlanFixture(speakers: true)
         defer { #expect(throws: Never.self) { try fixture.remove() } }
@@ -178,8 +179,8 @@ struct SpeakerCaptionsTests {
     }
 }
 
-/// No caption or export control is a pop-up menu: AppKit traps in the Swift runtime when it
-/// highlights a menu item titled with a non-ASCII Swift string (TranscriptViewer crash of
+/// No caption, export or video-order control is a pop-up menu: AppKit traps in the Swift runtime
+/// when it highlights a menu item titled with a non-ASCII Swift string (TranscriptViewer crash of
 /// 2026-11-03, `-[NSMenuItem _description:]`). The menus are never opened here.
 @MainActor
 struct MenuFreeControlsTests {
@@ -212,6 +213,38 @@ struct MenuFreeControlsTests {
         #expect(!whole.isEnabled(forSegment: 1))
         #expect(whole.isEnabled(forSegment: 2))
         #expect(segments.last?.label(forSegment: 0) == "全体と同じ")
+    }
+
+    /// The popover's controls all lie inside its width (the clipped panel of 2026-11-12: the
+    /// segments ran off the right edge and the speaker names wrapped one letter per line).
+    @Test func theStyleOptionsFitTheirWidth() async throws {
+        let fixture = try CaptionPlanFixture(speakers: true)
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        let model = CaptionsModel()
+        model.open(fixture.movie)
+        await model.loading?.value
+        let host = NSHostingView(rootView: CaptionStyleOptions(model: model))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 460, height: 640), styleMask: [.titled],
+            backing: .buffered, defer: false)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        let controls = Self.all(host).filter { $0 is NSSegmentedControl || $0 is NSTextField }
+        #expect(controls.count > 10)
+        let outside = controls.map { $0.convert($0.bounds, to: host) }
+            .filter { $0.minX < 0 || $0.maxX > 460 }
+        #expect(outside == [])
+    }
+
+    @Test func videoOrderIsChosenFromSegmentsNotAMenu() {
+        let controls = VideoOrderControls(key: .constant(.broadcast), newestFirst: .constant(true))
+        let views = Self.all(Self.hosted(controls.frame(width: 320)))
+        #expect(!views.contains { $0 is NSPopUpButton })
+        let segments = views.compactMap { $0 as? NSSegmentedControl }
+        #expect(
+            segments.map { control in
+                (0..<control.segmentCount).map { control.label(forSegment: $0) }
+            } == [["配信日", "ファイル作成日"], ["新しい順", "古い順"]])
     }
 
     @Test func clipsAreAddedFromButtonsNotAMenu() throws {

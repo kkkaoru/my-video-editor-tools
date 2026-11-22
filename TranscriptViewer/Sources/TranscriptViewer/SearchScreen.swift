@@ -13,11 +13,11 @@ struct SearchScreen: View {
     var body: some View {
         NavigationStack {
             VStack(alignment: .leading, spacing: 16) {
-                TextField("字幕の文言", text: $session.searchQuery)
+                TextField("字幕の文言・ファイル名", text: $session.searchQuery)
                     .textFieldStyle(.roundedBorder)
                     .frame(minHeight: Chrome.hit)
-                    .accessibilityLabel("字幕の文言を検索")
-                    .accessibilityHint("一致した発話の先頭から再生できます")
+                    .accessibilityLabel("字幕の文言またはファイル名を検索")
+                    .accessibilityHint("一致した発話の先頭、またはそのファイルの先頭から再生できます")
                 Picker("検索範囲", selection: $session.searchScope) {
                     Text("この動画").tag(SearchScope.currentVideo)
                     Text("すべての動画").tag(SearchScope.allVideos)
@@ -74,7 +74,7 @@ struct SearchScreen: View {
             ContentUnavailableView(
                 "文言を入力",
                 systemImage: "magnifyingglass",
-                description: Text("この動画、またはすべての動画の最終発話から検索します")
+                description: Text("字幕の文言、または動画のファイル名で検索します")
             )
             .frame(maxWidth: .infinity, minHeight: Chrome.hit)
         } else if session.isSearching {
@@ -92,8 +92,17 @@ struct SearchScreen: View {
                         Text(hit.videoTitle)
                             .font(.headline)
                             .foregroundStyle(.secondary)
-                        Text(PlaybackClock.label(hit.cue.startSeconds))
-                            .font(.title2.monospacedDigit())
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(PlaybackClock.label(hit.cue.startSeconds))
+                                .font(.title2.monospacedDigit())
+                            // The hit's video length, so a result can be judged without opening it.
+                            if let length = session.durations.label(for: hit.videoID) {
+                                Text("/ \(length)")
+                                    .font(.callout.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityLabel("長さ \(length)")
+                            }
+                        }
                         Text(hit.cue.text)
                             .font(.title2)
                             .multilineTextAlignment(.leading)
@@ -104,7 +113,7 @@ struct SearchScreen: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(
-                    "\(hit.videoTitle) \(PlaybackClock.label(hit.cue.startSeconds)) \(hit.cue.text)"
+                    "\(hit.videoTitle) \(session.durations.label(for: hit.videoID).map { "長さ \($0) " } ?? "")\(PlaybackClock.label(hit.cue.startSeconds)) \(hit.cue.text)"
                 )
                 .accessibilityHint("発話の先頭から再生します")
             }

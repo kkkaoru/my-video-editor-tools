@@ -20,6 +20,15 @@ struct PlaybackClockTests {
     @Test func rangesJoinBothEnds() {
         #expect(PlaybackClock.range(1, 2.5) == "00:01.000 – 00:02.500")
     }
+
+    @Test(arguments: [
+        (0.0, "00:00"), (1.99, "00:01"), (62.3, "01:02"), (599.999, "09:59"),
+        (3599.999, "59:59"), (3600, "1:00:00"), (3723.456, "1:02:03"),
+        (36_000.5, "10:00:00"), (-3, "00:00"), (.nan, "00:00"), (.infinity, "00:00"),
+    ])
+    func shortLabelsDropMillisecondsFromLengths(seconds: Double, expected: String) {
+        #expect(PlaybackClock.shortLabel(seconds) == expected)
+    }
 }
 
 @MainActor
@@ -52,7 +61,7 @@ struct PlaybackTimeReadoutTests {
         #expect(session.duration > 0)
     }
 
-    @Test func readoutShowsThePlayheadAndLengthToTheMillisecond() throws {
+    @Test func readoutShowsThePlayheadWithMillisecondsAndTheLengthWithout() throws {
         let fixture = try SummaryFixture()
         defer { #expect(throws: Never.self) { try fixture.remove() } }
         let session = PlaybackSession()
@@ -65,14 +74,38 @@ struct PlaybackTimeReadoutTests {
         session.openSelection()
         session.updateCue(at: 0.25)
         #expect(session.displaySeconds == 0.25)
-        let readout = try PlaybackTimeReadout(session: session).inspect().text()
-        #expect(try readout.string() == "00:00.250 / 00:01.000")
-        #expect(try readout.accessibilityLabel().string() == "再生位置 00:00.250 / 00:01.000")
+        let copied = Mutex<[String]>([])
+        let confirmation = PlaybackTimeConfirmation()
+        let readout = PlaybackTimeReadout(
+            session: session,
+            copy: { text in copied.withLock { $0.append(text) } },
+            confirmation: confirmation)
+        let inspected = try readout.inspect()
+        #expect(try inspected.find(text: "00:00.250 / 00:01").string() == "00:00.250 / 00:01")
+        let button = try inspected.find(viewWithAccessibilityIdentifier: "playback-time").button()
+        #expect(try button.accessibilityLabel().string() == "再生位置 00:00.250 / 00:01")
+        try button.tap()
+        #expect(copied.withLock { $0 } == ["00:00.250"])
+        #expect(confirmation.copied)
+        #expect(
+            try readout.inspect().find(text: "コピーしました").string() == "コピーしました")
         let root = try TranscriptRootView(session: session).inspect()
         #expect(throws: Never.self) {
             try root.find(viewWithAccessibilityIdentifier: "playback-time")
         }
-        #expect(throws: Never.self) { try root.find(text: "00:00.000 – 00:01.000") }
+    }
+
+    @Test func theCopiedConfirmationHidesItselfAgain() async throws {
+        let confirmation = PlaybackTimeConfirmation()
+        confirmation.show(hideAfter: .milliseconds(10))
+        #expect(confirmation.copied)
+        for _ in 0..<100 where confirmation.copied {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(!confirmation.copied)
+        confirmation.cancel()
+        confirmation.show(hideAfter: .seconds(5))
+        confirmation.cancel()
     }
 }
 

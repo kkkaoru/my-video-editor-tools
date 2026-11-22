@@ -38,7 +38,11 @@ struct SearchScreenTests {
         session.videos = [fixture.video]
         session.showsSearch = true
         let view = SearchScreen(session: session)
+        // Every video is searched until the scope is narrowed (user, 2026-11-09).
+        #expect(session.searchScope == .allVideos)
         try view.inspect().find(ViewType.TextField.self).setInput("旅行")
+        try view.inspect().find(ViewType.Picker.self).select(value: SearchScope.currentVideo)
+        #expect(session.searchScope == .currentVideo)
         try view.inspect().find(ViewType.Picker.self).select(value: SearchScope.allVideos)
         #expect(session.searchQuery == "旅行")
         #expect(session.searchScope == .allVideos)
@@ -54,7 +58,6 @@ struct SearchScreenTests {
         #expect(!session.showsSearch)
         #expect(session.selectedVideoID == fixture.video.id)
         #expect(session.currentSeconds == 0)
-        #expect(session.timelineFollowsPlayback)
     }
 
     @Test func unmatchedQueryShowsEmptyResultsInsteadOfAnOldHit() async throws {

@@ -71,7 +71,7 @@ struct ClipPointsTests {
         #expect(empty.range == nil)
         #expect(empty.step(at: 0) == .finish)
 
-        var loop = ClipCursor(clip: twoRangeClip, index: 1, loop: true)
+        var loop = ClipCursor(clip: twoRangeClip, index: 1, repeatMode: .group)
         #expect(loop.step(at: 310) == .keep)
         #expect(loop.step(at: 320) == .jump(to: 100))
         #expect(loop.index == 0)
@@ -84,6 +84,23 @@ struct ClipPointsTests {
                 summary: ""
             ).patternLabel == "引き→山場")
         #expect(twoRangeClip.patternLabel == nil)
+    }
+
+    /// A range button in a clip group: loop that range, carry on with the next one, or stop
+    /// after it (user, 2026-11-20).
+    @Test func aRangeLoopsCarriesOnOrStopsAsThePanelAsks() {
+        var looping = ClipCursor(clip: twoRangeClip, index: 0, repeatMode: .range)
+        #expect(looping.step(at: 100.5) == .keep)
+        #expect(looping.step(at: 120) == .jump(to: 100))
+        #expect(looping.index == 0)
+        var next = ClipCursor(clip: twoRangeClip, index: 0, repeatMode: .next)
+        #expect(next.step(at: 100.5) == .keep)
+        #expect(next.step(at: 120) == .jump(to: 300))
+        #expect(next.index == 1)
+        #expect(next.step(at: 320) == .finish)
+        var stop = ClipCursor(clip: twoRangeClip, index: 0, repeatMode: .stop)
+        #expect(stop.step(at: 120) == .finish)
+        #expect(stop.index == 0)
     }
 
     @Test func readsTheApiFromTheCheckoutAndSendsTheBearer() throws {
@@ -166,7 +183,8 @@ struct ClipsModelTests {
         // Opened before the Mac made its clips (missing), then for a republished movie
         // (mismatch): the open video keeps asking and shows every clip when they exist.
         let replies = Replies([
-            (#"{"status":"missing"}"#, 404), (#"{"status":"mismatch"}"#, 200), (Self.readyBody, 200),
+            (#"{"status":"missing"}"#, 404), (#"{"status":"mismatch"}"#, 200),
+            (Self.readyBody, 200),
         ])
         let model = Self.model(replies)
         model.settledInterval = .milliseconds(1)
@@ -245,7 +263,7 @@ struct ClipsModelTests {
         failed.recompute = { _ in (2, "boom") }
         failed.open(URL(fileURLWithPath: "/m/v1.mp4"))
         try await Self.waitUntil { failed.clips.count == 1 }
-        failed.reload()
+        try ClipsPanel(model: failed) { _, _, _ in }.inspect().find(button: "切り抜きを再計算").tap()
         try await Self.waitUntil { failed.state != .pending }
         #expect(failed.state == .failed("Macでの再計算に失敗しました（終了コード 2）"))
     }
@@ -270,7 +288,7 @@ struct ClipsModelTests {
         model.stop()
         #expect(model.cursor == nil)
         #expect(model.step(at: 1) == .keep)
-        session.play(twoRangeClip, range: 0, loop: false)
+        session.play(twoRangeClip, range: 0, repeatMode: .next)
         #expect(model.cursor?.index == 0)
         session.updateCue(at: 110)
         session.updateCue(at: 120)
@@ -279,15 +297,15 @@ struct ClipsModelTests {
         session.updateCue(at: 320)
         #expect(model.cursor == nil)
         #expect(session.player.rate == 0)
-        session.play(twoRangeClip, range: 1, loop: false)
+        session.play(twoRangeClip, range: 1, repeatMode: .next)
         session.updateCue(at: 305)
         session.updateCue(at: 10)
         #expect(model.cursor == nil)
-        session.play(twoRangeClip, range: 1, loop: true)
+        session.play(twoRangeClip, range: 1, repeatMode: .group)
         session.updateCue(at: 310)
         session.updateCue(at: 320)
         #expect(model.cursor?.index == 0)
-        #expect(model.cursor?.loop == true)
+        #expect(model.cursor?.repeatMode == .group)
     }
 
     @Test func thePanelListsClipsWithTheirLengthsAndRanges() async throws {
@@ -295,29 +313,45 @@ struct ClipsModelTests {
         model.open(URL(fileURLWithPath: "/m/v1.mp4"))
         try await Self.waitUntil { model.clips.count == 1 }
         var played: [String] = []
-        let panel = ClipsPanel(model: model) { _, index, loop in played.append("\(index) \(loop)") }
+        let panel = ClipsPanel(model: model) { _, index, mode in
+            played.append("\(index) \(mode)")
+        }
         #expect(panel.note == "1件")
         try panel.inspect().find(viewWithAccessibilityLabel: "山場をループ再生（40.0秒）").button().tap()
         try panel.inspect().find(viewWithAccessibilityLabel: "山場を1回だけ再生").button().tap()
         try panel.inspect().find(button: "2. 05:00.000〜（20.0秒）").tap()
-        #expect(played == ["0 true", "0 false", "1 true"])
+        // A range button follows the panel's mode, which starts at looping that range.
+        #expect(played == ["0 group", "0 next", "1 range"])
         // The second line: where the clip plays, its length, band and ranges.
         #expect(
             try panel.inspect().find(text: "01:40.000–05:20.000・40.0秒・長尺 30〜90秒・2区間").string()
                 == "01:40.000–05:20.000・40.0秒・長尺 30〜90秒・2区間")
-        _ = model.start(twoRangeClip, range: 1, loop: false)
+        _ = model.start(twoRangeClip, range: 1, repeatMode: .next)
         #expect(panel.note == "再生中: 山場（40.0秒・区間2/2、20.0秒の区間）")
-        _ = model.start(twoRangeClip, range: 0, loop: true)
+        _ = model.start(twoRangeClip, range: 0, repeatMode: .group)
         #expect(panel.note == "ループ再生中: 山場（40.0秒・区間1/2、20.0秒の区間）")
+        _ = model.start(twoRangeClip, range: 0, repeatMode: .range)
+        #expect(panel.note == "区間ループ再生中: 山場（40.0秒・区間1/2、20.0秒の区間）")
         model.stop()
         var sought: [Double] = []
         var selected = 0
-        let row = ClipRow(clip: twoRangeClip, cursor: nil, play: { _, _, _ in }, selected: true) {
-            selected += 1
-        }
+        let row = ClipRow(
+            clip: twoRangeClip, cursor: nil, play: { _, _, _ in }, selected: true,
+            select: { selected += 1 })
         try row.inspect().vStack().callOnTapGesture()
         #expect(selected == 1)
         #expect(row.fill == Color.secondary.opacity(0.16))
+        let hovered = ClipRow(clip: twoRangeClip, cursor: nil, play: { _, _, _ in }, hovering: true)
+        #expect(hovered.fill == Color.secondary.opacity(0.16))
+        let resting = ClipRow(clip: twoRangeClip, cursor: nil) { _, _, _ in }
+        #expect(resting.fill == Color.secondary.opacity(0.08))
+        // A range button follows the row's mode: stopping after the range it plays.
+        var stopped: [String] = []
+        let stopping = ClipRow(
+            clip: twoRangeClip, cursor: nil,
+            play: { _, index, mode in stopped.append("\(index) \(mode)") }, rangeMode: .stop)
+        try stopping.inspect().find(button: "2. 05:00.000〜（20.0秒）").tap()
+        #expect(stopped == ["1 stop"])
         let seeking = ClipsPanel(model: model, play: { _, _, _ in }, seek: { sought.append($0) })
         try seeking.inspect().find(ClipRow.self).vStack().callOnTapGesture()
         #expect(sought == [100])
@@ -336,9 +370,11 @@ struct ClipsModelTests {
             ClipRow(clip: climax, cursor: nil) { _, _, _ in }.detailLabel
                 == "12:56.000–13:21.000・20.0秒・15〜30秒・山場→経緯・2区間")
         #expect(
-            ClipRow(clip: ClipPoint(
-                id: "e", kind: "short", duration: 0, ranges: [], title: "t", summary: "s"),
-                cursor: nil) { _, _, _ in }.detailLabel == "0.0秒・短尺 10〜30秒")
+            ClipRow(
+                clip: ClipPoint(
+                    id: "e", kind: "short", duration: 0, ranges: [], title: "t", summary: "s"),
+                cursor: nil
+            ) { _, _, _ in }.detailLabel == "0.0秒・短尺 10〜30秒")
         let notes = [
             ClipsModel.State.idle, .loading, .ready([]), .pending, .mismatch, .missing,
             .noExcitement, .unavailable,
@@ -356,14 +392,18 @@ struct ClipsModelTests {
     }
 }
 
-@Test func theClipsTabKeepsTheTimelineBetweenItsBounds() {
-    // 10-30: the clips list squeezed the timeline to nothing; it keeps its heading and line.
-    let open = Chrome.timelineHeights(clipsOpen: true)
-    #expect(open.min == 110)
-    #expect(open.max == 150)
-    let closed = Chrome.timelineHeights(clipsOpen: false)
+@Test func theTimelineIsNeverTallerThanItsContent() {
+    // 10-30: the clips list squeezed the timeline to nothing; with a list open it keeps its height.
+    let open = Chrome.timelineHeights(content: 300, clipsOpen: true)
+    #expect(open.min == 123)
+    #expect(open.max == 123)
+    let short = Chrome.timelineHeights(content: 60, clipsOpen: true)
+    #expect(short.min == 60)
+    #expect(short.max == 60)
+    // 11-09: on the summary and transcript tabs a blank space opened under the timeline.
+    let closed = Chrome.timelineHeights(content: 300, clipsOpen: false)
     #expect(closed.min == nil)
-    #expect(closed.max == nil)
+    #expect(closed.max == 300)
 }
 
 actor Asked {

@@ -40,8 +40,9 @@ public enum TranscriptSRT {
             guard end >= start else {
                 throw TranscriptError.invalidClock(startLabel)
             }
-            let cueText = block.dropFirst(2).joined(separator: "\n").trimmingCharacters(
-                in: .whitespacesAndNewlines)
+            let cueText = withoutSpeakerTag(
+                block.dropFirst(2).joined(separator: "\n").trimmingCharacters(
+                    in: .whitespacesAndNewlines))
             guard !cueText.isEmpty else {
                 throw TranscriptError.malformedSRT(index + 1)
             }
@@ -58,6 +59,21 @@ public enum TranscriptSRT {
 
     public static func cues(contentsOf url: URL) throws -> [TranscriptCue] {
         try cues(from: String(contentsOf: url, encoding: .utf8))
+    }
+
+    /// A multi-speaker transcript names its speaker as a leading `[left] ` tag, which the
+    /// viewers colour and name from `.srt.speakers.json` (docs/operations.md). The text is the
+    /// words only, so the tag never reads as speech.
+    private static func withoutSpeakerTag(_ text: String) -> String {
+        guard text.hasPrefix("["), let close = text.firstIndex(of: "]"),
+            text.index(after: close) < text.endIndex,
+            text[text.index(after: close)] == " "
+        else { return text }
+        let tag = text[text.index(after: text.startIndex)..<close]
+        guard !tag.isEmpty,
+            tag.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" })
+        else { return text }
+        return String(text[text.index(close, offsetBy: 2)...])
     }
 
     private static func seconds(from value: String) throws -> Double {

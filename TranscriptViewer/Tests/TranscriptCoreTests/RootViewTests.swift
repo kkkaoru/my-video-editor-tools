@@ -9,7 +9,7 @@ import ViewInspector
 
 @MainActor
 struct RootViewTests {
-    @Test func fileMenuRevealsTheExactMovieAndOnlyInteractiveScrollingSuspendsFollow() throws {
+    @Test func fileMenuRevealsAndCopiesTheExactMovie() throws {
         let fixture = try SummaryFixture()
         defer { #expect(throws: Never.self) { try fixture.remove() } }
         var revealed: URL?
@@ -21,12 +21,80 @@ struct RootViewTests {
         #expect(revealed == fixture.video.movieURL)
         try view.fileMenu(for: fixture.video).inspect().find(button: "Copy Path").tap()
         #expect(copied == fixture.video.movieURL.path)
-        view.handleScrollPhase(.idle, .animating)
-        #expect(session.timelineFollowsPlayback)
-        view.handleScrollPhase(.idle, .interacting)
-        #expect(!session.timelineFollowsPlayback)
-        view.handleScrollPhase(.interacting, .decelerating)
-        #expect(!session.timelineFollowsPlayback)
+    }
+
+    @Test func commandCCopiesTheSelectedVideosPath() async throws {
+        let fixture = try SummaryFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        let session = PlaybackSession()
+        let view = TranscriptRootView(session: session)
+        #expect(view.copiedSelection().isEmpty)
+        session.videos = [fixture.video]
+        session.selectedVideoID = fixture.video.id
+        let providers = view.copiedSelection()
+        #expect(providers.count == 1)
+        let copied = try await providers[0].loadItem(forTypeIdentifier: "public.utf8-plain-text")
+        let text = (copied as? Data).flatMap { String(data: $0, encoding: .utf8) }
+        #expect(text == fixture.video.movieURL.path)
+    }
+
+    @Test func videoListFollowsTheOrderSegmentsAndKeepsTheChoice() throws {
+        let root = try transcriptTestWorkRoot().appending(path: "video-list-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: "TranscriptViewer.videoOrder")
+        defaults.removeObject(forKey: "TranscriptViewer.videoNewestFirst")
+        defer {
+            defaults.removeObject(forKey: "TranscriptViewer.videoOrder")
+            defaults.removeObject(forKey: "TranscriptViewer.videoNewestFirst")
+            #expect(throws: Never.self) { try FileManager.default.removeItem(at: root) }
+        }
+        let older = root.appending(path: "older.mp4")
+        let newer = root.appending(path: "newer.mp4")
+        try Data().write(to: older)
+        try Data().write(to: newer)
+        try FileManager.default.setAttributes(
+            [.creationDate: Date(timeIntervalSince1970: 1_791_000_000)], ofItemAtPath: older.path)
+        try FileManager.default.setAttributes(
+            [.creationDate: Date(timeIntervalSince1970: 1_793_000_000)], ofItemAtPath: newer.path)
+        let session = PlaybackSession()
+        session.videos = [
+            VideoTranscript(
+                title: "latest broadcast", movieURL: older,
+                transcriptURL: root.appending(path: "older.srt"), cues: [],
+                broadcastStartJST: "2026-11-08_21-59-42"),
+            VideoTranscript(
+                title: "offloaded", movieURL: root.appending(path: "offloaded.mp4"),
+                transcriptURL: root.appending(path: "offloaded.srt"), cues: [],
+                broadcastStartJST: "2026-11-01_18-30-00"),
+            VideoTranscript(
+                title: "first broadcast", movieURL: newer,
+                transcriptURL: root.appending(path: "newer.srt"), cues: [],
+                broadcastStartJST: "2026-10-01_18-30-00"),
+        ]
+        let view = TranscriptRootView(session: session)
+        #expect(
+            view.listedVideos.map(\.title) == ["latest broadcast", "offloaded", "first broadcast"])
+        let direction = try view.inspect().find(ViewType.Picker.self) {
+            try $0.labelView().text().string() == "並びの向き"
+        }
+        try direction.select(value: false)
+        #expect(
+            view.listedVideos.map(\.title) == ["first broadcast", "offloaded", "latest broadcast"])
+        let key = try view.inspect().find(ViewType.Picker.self) {
+            try $0.labelView().text().string() == "動画の並び順"
+        }
+        try key.select(value: VideoOrder.Key.fileCreation)
+        #expect(
+            view.listedVideos.map(\.title) == ["latest broadcast", "first broadcast", "offloaded"])
+        try direction.select(value: true)
+        #expect(
+            view.listedVideos.map(\.title) == ["first broadcast", "latest broadcast", "offloaded"])
+        #expect(defaults.string(forKey: "TranscriptViewer.videoOrder") == "fileCreation")
+        #expect(defaults.bool(forKey: "TranscriptViewer.videoNewestFirst"))
+        // The summary batch still reads the catalog's newest-first order.
+        #expect(
+            session.videos.map(\.title) == ["latest broadcast", "offloaded", "first broadcast"])
     }
 
     @Test func activationRefreshesTheSelectedLibraryWithoutSelectingAnotherFolder() {
@@ -58,7 +126,6 @@ struct RootViewTests {
         session.selectedVideoID = fixture.video.id
         await model.load(video: fixture.video)
         session.currentSeconds = 5
-        session.beginTimelineBrowse()
         let summary = try TranscriptRootView(session: session).inspect().find(
             NarrativeSummaryView.self)
         let section = try summary.find(ViewType.Button.self) {
@@ -66,7 +133,6 @@ struct RootViewTests {
         }
         try section.tap()
         #expect(session.currentSeconds == 0)
-        #expect(session.timelineFollowsPlayback)
     }
 
     @Test(.timeLimit(.minutes(1))) func stopBatchClearsItsTaskIdentityAndDisplaysCancellation()
@@ -105,7 +171,26 @@ struct RootViewTests {
         #expect(!FileManager.default.fileExists(atPath: fixture.current.path))
     }
 
-    @Test func timelineSliderAndTranscriptButtonResumeFollowAndSeekTheDisplayedCue() async throws {
+    /// 2026-11-12: one row of playback controls (about 930 pt) beside a 580 pt list overflowed a
+    /// 1200 pt window and pushed the list and the caption buttons off screen.
+    @Test func thePlaybackControlsFitBesideTheWidestListInTheSmallestWindow() throws {
+        let fixture = try SummaryFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        let session = PlaybackSession()
+        defer { session.stopObserving() }
+        let view = TranscriptRootView(session: session)
+        let wrapped = NSHostingView(
+            rootView: VStack(alignment: .leading) {
+                HStack { view.playbackSpeed(fixture.video) }
+                HStack { view.playbackButtons(fixture.video) }
+            })
+        let room = Chrome.windowMinWidth - Chrome.sidebarWidths.max
+        #expect(wrapped.fittingSize.width <= room - 32)
+        #expect(Chrome.sidebarWidths.min < Chrome.sidebarWidths.ideal)
+        #expect(Chrome.sidebarWidths.ideal < Chrome.sidebarWidths.max)
+    }
+
+    @Test func theTranscriptButtonSeeksAndTheTimelineHasNoSeekBar() async throws {
         let fixture = try SummaryFixture()
         defer { #expect(throws: Never.self) { try fixture.remove() } }
         var presented = 0
@@ -126,26 +211,27 @@ struct RootViewTests {
         session.stopObserving()
         session.detailTab = .utterances
         let view = TranscriptRootView(session: session)
+        // The cue under the playhead is only in the transcript list: the timeline's current line
+        // and nearby strip were removed (user, 2026-11-08).
+        #expect(session.selectedUtteranceID != nil)
         #expect(
-            try view.inspect().findAll(ViewType.Text.self).contains {
+            try view.inspect().findAll(ViewType.Text.self) {
                 try $0.string() == "旅行の準備を説明する。"
-            })
-        session.beginTimelineBrowse()
-        let slider = try view.inspect().find(ViewType.Slider.self)
-        #expect(try slider.value() == 0)
-        try slider.setValue(0.5)
-        #expect(session.currentSeconds == 0.5)
-        #expect(session.timelineFollowsPlayback)
-        #expect(
-            try view.inspect().find(ViewType.Slider.self).accessibilityValue().string() == "0時間0分0秒"
-        )
+            }.count == 1)
+        #expect(throws: (any Error).self) {
+            try view.inspect().find(ViewType.ScrollView.self) {
+                try $0.accessibilityLabel().string() == "付近の発話"
+            }
+        }
+        // The player seeks: the timeline's own seek bar was removed (user, 2026-11-09).
+        #expect(throws: (any Error).self) {
+            try view.inspect().find(ViewType.Slider.self) {
+                try $0.accessibilityLabel().string() == "再生位置"
+            }
+        }
+        session.seek(to: 0.5)
         let list = try view.inspect().find(UtteranceListView.self).find(ViewType.List.self)
         try list.find(ViewType.Button.self).tap()
-        #expect(session.currentSeconds == 0)
-        let nearby = try view.inspect().find(ViewType.ScrollView.self) {
-            try $0.accessibilityLabel().string() == "付近の発話"
-        }
-        try nearby.find(ViewType.Button.self).tap()
         #expect(session.currentSeconds == 0)
         let detached = try view.inspect().find(ViewType.Button.self) {
             try $0.accessibilityLabel().string() == "認識結果を別ウィンドウで開く"
@@ -243,7 +329,7 @@ struct RootViewTests {
         #expect(!session.showsError)
     }
 
-    @Test func skipButtonsMoveTenSecondsAndTheSpeedButtonCycles() throws {
+    @Test func skipButtonsMoveTenSecondsTheSpeedPickerRemainsAndTheIconCycleIsGone() throws {
         let fixture = try SummaryFixture()
         defer { #expect(throws: Never.self) { try fixture.remove() } }
         let session = PlaybackSession()
@@ -252,21 +338,55 @@ struct RootViewTests {
         let view = TranscriptRootView(session: session)
         let back = try view.inspect().find(button: "10秒戻す")
         let forward = try view.inspect().find(button: "10秒送る")
-        let speed = try view.inspect().find(button: "速度を切り替え")
 
         try forward.tap()
         #expect(session.currentSeconds == session.sliderUpperBound)
         #expect(session.player.rate == 0)
         try back.tap()
         #expect(session.currentSeconds == 0)
-        try speed.tap()
+        // The speedometer-only cycle button was removed; the segmented picker still switches.
+        #expect(throws: (any Error).self) {
+            try view.inspect().find(button: "速度を切り替え")
+        }
+        let speed = try view.inspect().find(ViewType.Picker.self) {
+            try $0.labelView().text().string() == "再生速度"
+        }
+        try speed.select(value: PlaybackSpeed.oneAndHalf)
         #expect(session.playbackSpeed == .oneAndHalf)
-        try speed.tap()
-        try speed.tap()
-        #expect(session.playbackSpeed == .half)
-        #expect(session.player.defaultRate == 0.5)
-        try speed.tap()
-        #expect(session.playbackSpeed == .normal)
+        let position = try view.inspect()
+            .find(viewWithAccessibilityIdentifier: "playback-time").button()
+        let disabled = position.isDisabled()
+        #expect(!disabled)
+    }
+
+    @Test func oneSecondButtonsStepOneSecondEachWay() async throws {
+        let fixture = try SummaryFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        try await writeCaptionMovie(fixture.video.movieURL, seconds: 4)
+        let session = PlaybackSession()
+        defer { session.stopObserving() }
+        session.videos = [fixture.video]
+        session.selectedVideoID = fixture.video.id
+        session.openSelection()
+        // The movie's own length replaces the transcript's once the item reports it.
+        for _ in 0..<500 where session.sliderUpperBound < 4 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(session.sliderUpperBound == 4)
+        let view = TranscriptRootView(session: session)
+        let back = try view.inspect().find(button: "1秒戻す")
+        let forward = try view.inspect().find(button: "1秒送る")
+
+        try forward.tap()
+        #expect(session.currentSeconds == 1)
+        try forward.tap()
+        #expect(session.currentSeconds == 2)
+        try back.tap()
+        #expect(session.currentSeconds == 1)
+        try back.tap()
+        try back.tap()
+        #expect(session.currentSeconds == 0)
+        session.player.pause()
     }
 
     @Test func selectedVideoExposesPlaybackSpeedAndSwitchesBetweenSummaryAndTranscript() throws {
@@ -293,7 +413,8 @@ struct RootViewTests {
         try content.select(value: DetailTab.utterances)
         #expect(session.detailTab == .utterances)
         #expect(try view.inspect().findAll(UtteranceListView.self).count == 1)
-        #expect(try view.inspect().find(text: "発話なし").string() == "発話なし")
+        // No cue is under the playhead, and the removed current line no longer says so.
+        #expect(throws: (any Error).self) { try view.inspect().find(text: "発話なし") }
         try view.inspect().find(button: "新しい順にすべて要約").tap()
         #expect(session.summaryBatchRun != nil)
     }

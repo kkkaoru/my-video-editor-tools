@@ -523,6 +523,7 @@ struct TranscriptCatalogTests {
         let subtitle = Data("1\n00:00:00,000 --> 00:00:01,000\nsynthetic\n".utf8)
         for stem in [
             "2026-09-28_21-58-42_JST_youtube-abcdefghijk-edit-old",
+            "2026-09-28_21-58-42_JST_youtube-abcdefghijk-review-clip",
             "2026-09-28_21-58-42_JST_youtube-abcdefghijk-review",
         ] {
             try Data().write(to: delivery.appending(path: "\(stem).mp4"))
@@ -570,6 +571,55 @@ struct TranscriptCatalogTests {
             TranscriptCatalog.excerptStartJST(
                 movie: URL(fileURLWithPath: "/x/2026-11-02_18-30-45_JST_replay-123-loop.mp4"),
                 title: "replay-123-loop") == nil)
+        try FileManager.default.removeItem(at: root)
+    }
+
+    @Test func aGeneratedVariantYouTubeClipIsListedBesideItsSRT() throws {
+        let root = try Self.makeRoot("lib-youtube-excerpt")
+        let label = "youtube-abcdefghijk-columns-loop-4934"
+        let delivery = root.appending(path: "\(label)/delivery", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: delivery, withIntermediateDirectories: true)
+        let stem = "2026-11-02_18-30-45_JST_\(label)-review"
+        try Data().write(to: delivery.appending(path: "\(stem).mp4"))
+        try Data("1\n00:00:00,067 --> 00:00:00,500\nにゃん\n".utf8)
+            .write(to: delivery.appending(path: "\(stem).srt"))
+
+        let scan = try TranscriptCatalog.scan(in: root)
+        #expect(scan.videos.map(\.title) == [label])
+        #expect(scan.videos.map(\.cues.count) == [1])
+        #expect(scan.videos.map(\.broadcastStartJST) == ["2026-11-02 18:30:45 JST"])
+        #expect(scan.issues.isEmpty)
+        try FileManager.default.removeItem(at: root)
+    }
+
+    @Test func aPostIsListedWithItsPublicationDateFromItsCanonicalMovie() throws {
+        let root = try Self.makeRoot("lib-x-post")
+        let label = "x-SpaceX-2121715216597827756"
+        let folder = root.appending(path: label, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let stem = "2026-11-15_06-21-41_JST_\(label)"
+        try Data().write(to: folder.appending(path: "\(stem).mp4"))
+        try Data("1\n00:00:00,067 --> 00:00:00,500\nにゃん\n".utf8)
+            .write(to: folder.appending(path: "\(stem).srt"))
+
+        let scan = try TranscriptCatalog.scan(in: root)
+        #expect(scan.videos.map(\.title) == [label])
+        #expect(scan.videos.map(\.cues.count) == [1])
+        #expect(scan.videos.map(\.broadcastStartJST) == ["2026-11-15 06:21:41 JST"])
+        #expect(scan.issues.isEmpty)
+
+        #expect(
+            TranscriptCatalog.canonicalStartJST(
+                movie: URL(fileURLWithPath: "/x/2026-11-15_06-21-41_JST_\(label).mp4"),
+                title: label) == "2026-11-15 06:21:41 JST")
+        #expect(
+            TranscriptCatalog.canonicalStartJST(
+                movie: URL(fileURLWithPath: "/x/2026-11-15_06-21-41_JST_\(label)-x.mp4"),
+                title: label) == nil)
+        #expect(
+            TranscriptCatalog.canonicalStartJST(
+                movie: URL(fileURLWithPath: "/x/2026-11-15_06-21-41_JST_\(label).mp4"),
+                title: "x-Tesla-1") == nil)
         try FileManager.default.removeItem(at: root)
     }
 

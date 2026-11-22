@@ -24,12 +24,25 @@ public enum LaunchLibrary {
         -> URL?
     {
         let options = arguments.filter { !$0.hasPrefix("-psn_") }
-        guard !options.isEmpty else { return nil }
-        guard options.count == 2, options[0] == "--library", options[1].hasPrefix("/") else {
+        // This app's own `--self-check-…` switches and the paths after them are not a library
+        // request: a check run used to open the 読み込みエラー alert over its own window.
+        var rest: [String] = []
+        var inSelfCheck = false
+        for option in options {
+            if option.hasPrefix("--self-check") {
+                inSelfCheck = true
+                continue
+            }
+            if inSelfCheck, !option.hasPrefix("--") { continue }
+            inSelfCheck = false
+            rest.append(option)
+        }
+        guard !rest.isEmpty else { return nil }
+        guard rest.count == 2, rest[0] == "--library", rest[1].hasPrefix("/") else {
             throw LaunchLibraryError.arguments
         }
         return try resolve(
-            url: URL(fileURLWithPath: options[1], isDirectory: true),
+            url: URL(fileURLWithPath: rest[1], isDirectory: true),
             fileManager: fileManager)
     }
 

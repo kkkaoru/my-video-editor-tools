@@ -86,6 +86,45 @@ struct YouTubeOriginalTests {
         #expect(video.recordingID == nil)
     }
 
+    @Test func aTikTokOriginalsRootListsItsOriginalsUntilDelivered() throws {
+        let root = try Self.makeRoot("tiktok-originals")
+        defer { #expect(throws: Never.self) { try FileManager.default.removeItem(at: root) } }
+        for file in [
+            "2026-11-13_18-30-58_JST_replay-7707586074763250484.mp4",
+            "2026-11-11_18-30-19_JST_replay-7706843730221402886.mp4", "VRChatで雑談.mp4",
+            "README.md", "2026-13-01_18-30-00_JST_replay-1.mp4",
+        ] {
+            try Data().write(to: root.appending(path: file))
+        }
+        // Older layouts and link-only folders inside the store are not scanned.
+        _ = try Self.original(
+            "replay-7692371430331304725", in: root,
+            files: ["2026-10-03_18-30-24_JST_replay-7692371430331304725.mp4"])
+
+        let scan = try TranscriptCatalog.scan(in: root)
+
+        #expect(scan.issues.isEmpty)
+        #expect(
+            scan.videos.map(\.title) == [
+                "replay-7707586074763250484 [未編集・字幕なし]",
+                "replay-7706843730221402886 [未編集・字幕なし]",
+            ])
+        #expect(scan.videos.allSatisfy { $0.isOriginalOnly })
+        #expect(scan.videos.first?.broadcastStartJST == "2026-11-13 18:30:58 JST")
+
+        var deliveries = CatalogScan()
+        deliveries.videos = [
+            Self.delivery(
+                "replay-7706843730221402886",
+                movie: "2026-11-11_18-30-19_JST_replay-7706843730221402886-review")
+        ]
+        deliveries.merge(scan)
+        #expect(
+            deliveries.videos.filter(\.isOriginalOnly).map(\.title) == [
+                "replay-7707586074763250484 [未編集・字幕なし]"
+            ])
+    }
+
     @Test func anOriginalFolderWithATranscriptStaysAnOrdinaryFolder() throws {
         let root = try Self.makeRoot("youtube-original-transcript")
         defer { #expect(throws: Never.self) { try FileManager.default.removeItem(at: root) } }

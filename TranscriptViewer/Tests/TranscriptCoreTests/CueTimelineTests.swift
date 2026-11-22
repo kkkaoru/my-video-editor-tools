@@ -42,24 +42,4 @@ struct CueTimelineTests {
         #expect(CueTimeline.index(at: 1, in: []) == nil)
         #expect(CueTimeline.index(at: .nan, in: cues) == nil)
     }
-
-    @Test func windowAroundMiddle() {
-        let slice = CueTimeline.window(around: 1, in: cues, radius: 1)
-        #expect(slice.count == 3)
-        #expect(slice[0].text == "a")
-        #expect(slice[1].text == "b")
-        #expect(slice[2].text == "c")
-    }
-
-    @Test func windowEmptyAndClamped() {
-        #expect(CueTimeline.window(around: 0, in: [], radius: 2) == [])
-        #expect(CueTimeline.window(around: 0, in: cues, radius: -1) == [])
-        let first = CueTimeline.window(around: nil, in: cues, radius: 0)
-        #expect(first.count == 1)
-        #expect(first[0].text == "a")
-        let clamped = CueTimeline.window(around: 99, in: cues, radius: 1)
-        #expect(clamped.count == 2)
-        #expect(clamped[0].text == "b")
-        #expect(clamped[1].text == "c")
-    }
 }

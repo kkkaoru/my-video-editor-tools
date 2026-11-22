@@ -136,3 +136,38 @@ struct NarrativeSummaryView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
+
+/// The summary in its own window, following the main window's selected video; while it is open the
+/// summary tab shows only where it is, so one model run serves both (2026-11-09).
+struct SummaryWindow: View {
+    @Bindable var session: PlaybackSession
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let video = session.selectedVideo, !video.isOriginalOnly {
+                    NarrativeSummaryView(video: video, model: session.narrativeSummary) {
+                        seconds in
+                        session.seek(to: seconds)
+                    }
+                    .id(video.id)
+                    .padding(12)
+                } else if session.selectedVideo != nil {
+                    ContentUnavailableView(
+                        "要約はありません",
+                        systemImage: "sparkles",
+                        description: Text("未編集の原本には要約がありません")
+                    )
+                } else {
+                    ContentUnavailableView(
+                        "動画が選ばれていません",
+                        systemImage: "sparkles",
+                        description: Text("メインウィンドウで動画を選ぶと要約が表示されます")
+                    )
+                }
+            }
+            .navigationTitle(session.selectedVideo?.title ?? "Summary")
+        }
+        .frame(minWidth: 420, minHeight: 320)
+    }
+}

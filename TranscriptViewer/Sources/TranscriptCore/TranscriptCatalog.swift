@@ -153,6 +153,22 @@ public enum TranscriptCatalog {
             throw TranscriptError.unreadableDirectory(root.path(percentEncoded: false))
         }
         var scan = CatalogScan()
+        // A TikTok originals root (top-level `<stamp>_JST_replay-<id>.mp4` files) is source media:
+        // each original is listed playable-only and nothing else is scanned or reported.
+        let replayOriginals = contents.filter { originalReplayRecording($0) != nil }
+            .filter { isPlayableFile($0, fileManager: fileManager) }
+        if !replayOriginals.isEmpty {
+            scan.videos = replayOriginals.sorted { $0.lastPathComponent > $1.lastPathComponent }
+                .compactMap { movie in
+                    guard let recording = originalReplayRecording(movie) else { return nil }
+                    let stamp = String(movie.lastPathComponent.prefix(19))
+                    return VideoTranscript(
+                        title: "\(recording) [未編集・字幕なし]", movieURL: movie,
+                        transcriptURL: URL(fileURLWithPath: "/dev/null"), cues: [],
+                        broadcastStartJST: jstLabel(stamp: stamp), isOriginalOnly: true)
+                }
+            return scan
+        }
         let rootName = root.lastPathComponent
         // Match the repository's record-ID contract. A source root is one record,
         // so its revisions must not also enter as independent generic folders.
@@ -340,6 +356,13 @@ public enum TranscriptCatalog {
                     scan.unknownBroadcastDateLabels.append(title)
                 }
             } else {
+                // A post's folder carries its publication time the way a record does: the movie is
+                // named `<stamp>_JST_<folder>.mp4`, the same canonical stamp as a delivery.
+                if broadcastStartJST == nil {
+                    broadcastStartJST =
+                        discoveredMovies.lazy
+                        .compactMap { canonicalStartJST(movie: $0, title: title) }.first
+                }
                 movies = discoveredMovies
             }
             let movieStems = Set(movies.map { $0.deletingPathExtension().lastPathComponent })
@@ -374,7 +397,9 @@ public enum TranscriptCatalog {
                             broadcastStartJST: candidate?.identity.broadcastStartJST
                                 ?? broadcastStartJST
                                 ?? youtubeStartJST(movie: movieURL, title: title),
-                            isUnverifiedCandidate: candidate != nil)
+                            isUnverifiedCandidate: candidate != nil,
+                            originalMovieURL: originalSource(
+                                of: movieURL, in: folder, config: config))
                     )
                 } catch let error as TranscriptError {
                     scan.unreadableTranscriptLabels.append(
@@ -496,6 +521,14 @@ public enum TranscriptCatalog {
         return jstLabel(stamp: String(name.dropLast(suffix.count)))
     }
 
+    /// The start of a folder's own `<stamp>_JST_<title>` movie: a post that is not a replay.
+    static func canonicalStartJST(movie: URL, title: String) -> String? {
+        let name = movie.deletingPathExtension().lastPathComponent
+        let suffix = "_JST_\(title)"
+        guard name.hasSuffix(suffix) else { return nil }
+        return jstLabel(stamp: String(name.dropLast(suffix.count)))
+    }
+
     /// `youtube-<id>` of a canonical `<stamp>_JST_youtube-<id>` original folder name.
     static func originalYouTubeRecording(_ name: String) -> String? {
         let stamp = String(name.prefix(19))
@@ -506,20 +539,84 @@ public enum TranscriptCatalog {
         return recording
     }
 
+    /// The downloaded originals of a checkout: its `downloads` top level only, one entry per
+    /// `<stamp>_JST_replay-<id>.mp4`/`.mov`, listed playable-only. A video is fetched here before
+    /// any pipeline runs, so it appears in the list as soon as it lands; nothing else in that
+    /// folder is read, and it is never a library root (user, 2026-11-18).
+    public static func downloadedOriginals(
+        in downloads: URL, fileManager: FileManager = .default
+    ) -> [VideoTranscript] {
+        guard
+            let contents = try? fileManager.contentsOfDirectory(
+                at: downloads, includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles])
+        else { return [] }
+        return
+            contents
+            .filter { originalReplayRecording($0) != nil }
+            .filter { movie in
+                var isDirectory: ObjCBool = false
+                return fileManager.fileExists(
+                    atPath: movie.path(percentEncoded: false), isDirectory: &isDirectory)
+                    && !isDirectory.boolValue
+            }
+            .sorted { $0.lastPathComponent > $1.lastPathComponent }
+            .compactMap { movie in
+                guard let recording = originalReplayRecording(movie) else { return nil }
+                return VideoTranscript(
+                    title: "\(recording) [未編集・字幕なし]", movieURL: movie,
+                    // A device node: no summary, lock or estimate can be created beside it.
+                    transcriptURL: URL(fileURLWithPath: "/dev/null"), cues: [],
+                    broadcastStartJST: jstLabel(stamp: String(movie.lastPathComponent.prefix(19))),
+                    isOriginalOnly: true)
+            }
+    }
+
+    /// `replay-<id>` of a canonical `<stamp>_JST_replay-<id>.mp4`/`.mov` TikTok original file.
+    /// Public so the video list can match a downloaded original to a delivery by recording.
+    public static func originalReplayRecording(_ movie: URL) -> String? {
+        guard ["mp4", "mov"].contains(movie.pathExtension) else { return nil }
+        let name = movie.deletingPathExtension().lastPathComponent
+        let stamp = String(name.prefix(19))
+        let recording = String(name.dropFirst(stamp.count + "_JST_".count))
+        guard name.dropFirst(stamp.count).hasPrefix("_JST_"), recording.hasPrefix("replay-"),
+            RecordingIdentity.isRecordingID(recording), jstLabel(stamp: stamp) != nil
+        else { return nil }
+        return recording
+    }
+
     /// The original's own `<folder>.mp4` or `.mov`; a matroska original is not playable here.
     private static func originalMovie(in folder: URL, fileManager: FileManager) -> URL? {
         let movies = ["mp4", "mov"].map {
             folder.appending(path: "\(folder.lastPathComponent).\($0)")
-        }.filter { movie in
-            var isDirectory: ObjCBool = false
-            return fileManager.fileExists(
-                atPath: movie.path(percentEncoded: false), isDirectory: &isDirectory)
-                && !isDirectory.boolValue
-                && !movie.resolvingSymlinksInPath().pathComponents.contains(where: {
-                    ["private", "downloads"].contains($0)
-                })
-        }
+        }.filter { isPlayableFile($0, fileManager: fileManager) }
         return movies.count == 1 ? movies.first : nil
+    }
+
+    private static func isPlayableFile(_ movie: URL, fileManager: FileManager) -> Bool {
+        var isDirectory: ObjCBool = false
+        return fileManager.fileExists(
+            atPath: movie.path(percentEncoded: false), isDirectory: &isDirectory)
+            && !isDirectory.boolValue
+            && !movie.resolvingSymlinksInPath().pathComponents.contains(where: {
+                ["private", "downloads"].contains($0)
+            })
+    }
+
+    /// The delivery's source movie: its `<stem>.source.json` movie, else the absolute path its
+    /// folder's `evidence/source-probe.json` (else `edit-config.json` `source`) names, when that
+    /// is a reachable `.mp4`/`.mov` outside `private`/`downloads`.
+    private static func originalSource(
+        of movie: URL, in folder: URL, config: EditConfig?
+    ) -> URL? {
+        if let map = SourceMap.load(beside: movie) { return map.movie }
+        let probe = folder.appending(path: "evidence/source-probe.json")
+        let probed =
+            (try? Data(contentsOf: probe)).flatMap { $0.count <= 1_048_576 ? $0 : nil }
+            .flatMap { try? JSONDecoder().decode(SourceProbe.self, from: $0).format.filename }
+        guard let path = probed ?? config?.source, path.hasPrefix("/") else { return nil }
+        let original = URL(fileURLWithPath: path)
+        return SourceMap.playableOriginal(original) ? original : nil
     }
 
     private static func editConfig(in folder: URL) -> EditConfig? {

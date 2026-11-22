@@ -6,12 +6,13 @@ import TranscriptCore
 /// Inline transport (seek, time) for audio; the thumbnail is shown beside it, not video.
 struct AudioControls: NSViewRepresentable {
     let player: AVPlayer
+    var label = "BGM再生コントロール"
 
     func makeNSView(context _: Context) -> AVPlayerView {
         let view = AVPlayerView()
         view.controlsStyle = .inline
         view.player = player
-        view.setAccessibilityLabel("BGM再生コントロール")
+        view.setAccessibilityLabel(label)
         return view
     }
 

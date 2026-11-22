@@ -5,11 +5,13 @@ import TranscriptCore
 /// band, ranges and generated summary. Reload asks the Worker to compute them again.
 struct ClipsPanel: View {
     let model: ClipsModel
-    /// Clip, first range, loop.
-    let play: (ClipPoint, Int, Bool) -> Void
+    /// Clip, first range, what the range does when it ends.
+    let play: (ClipPoint, Int, ClipCursor.Repeat) -> Void
     /// Seeks the player without playing a clip (a click on a row).
     var seek: (Double) -> Void = { _ in }
     @State private var selectedID: String?
+    /// What a range button does at the range's end (user, 2026-11-20).
+    @State private var rangeMode: ClipCursor.Repeat = .range
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -17,6 +19,14 @@ struct ClipsPanel: View {
                 Text("切り抜き").font(.headline).accessibilityAddTraits(.isHeader)
                 Text(note).foregroundStyle(.secondary)
                 Spacer(minLength: 0)
+                Picker("区間を再生", selection: $rangeMode) {
+                    Text("この区間をループ").tag(ClipCursor.Repeat.range)
+                    Text("次の区間へ").tag(ClipCursor.Repeat.next)
+                    Text("この区間で停止").tag(ClipCursor.Repeat.stop)
+                }
+                .pickerStyle(.segmented)
+                .fixedSize()
+                .help("区間ボタンを押したときの動き: 同じ区間を繰り返す・次の区間へ進む・この区間で止める")
                 Button("切り抜きを再計算", action: model.reload)
                     .disabled(!model.canReload)
                     .frame(minHeight: Chrome.hit)
@@ -25,7 +35,7 @@ struct ClipsPanel: View {
             LazyVStack(alignment: .leading, spacing: 10) {
                 ForEach(model.clips) { clip in
                     ClipRow(
-                        clip: clip, cursor: model.cursor, play: play,
+                        clip: clip, cursor: model.cursor, play: play, rangeMode: rangeMode,
                         selected: selectedID == clip.id
                     ) {
                         selectedID = clip.id
@@ -42,8 +52,14 @@ struct ClipsPanel: View {
             let parts =
                 cursor.clip.ranges.count > 1
                 ? "・区間\(cursor.index + 1)/\(cursor.clip.ranges.count)" : ""
+            let mode: String
+            switch cursor.repeatMode {
+            case .range: mode = "区間ループ再生中"
+            case .group: mode = "ループ再生中"
+            case .next, .stop: mode = "再生中"
+            }
             return
-                "\(cursor.loop ? "ループ再生中" : "再生中"): \(cursor.clip.title)（\(ClipPoint.seconds(cursor.clip.duration))\(parts)、\(ClipPoint.seconds(range.duration))の区間）"
+                "\(mode): \(cursor.clip.title)（\(ClipPoint.seconds(cursor.clip.duration))\(parts)、\(ClipPoint.seconds(range.duration))の区間）"
         }
         return Self.note(for: model.state)
     }
@@ -68,10 +84,13 @@ struct ClipsPanel: View {
 struct ClipRow: View {
     let clip: ClipPoint
     let cursor: ClipCursor?
-    let play: (ClipPoint, Int, Bool) -> Void
+    let play: (ClipPoint, Int, ClipCursor.Repeat) -> Void
+    /// What a range button does at its range's end.
+    var rangeMode: ClipCursor.Repeat = .range
     var selected = false
     var select: () -> Void = {}
-    @State private var hovering = false
+    /// Settable when the row is made, so a hovered row's fill can be checked.
+    @State var hovering = false
 
     var playing: Bool { cursor?.clip.id == clip.id }
 
@@ -87,7 +106,7 @@ struct ClipRow: View {
             Text(clip.summary).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {
                 Button {
-                    play(clip, 0, true)
+                    play(clip, 0, .group)
                 } label: {
                     Label("再生", systemImage: "repeat")
                         .frame(minWidth: Chrome.hit, minHeight: Chrome.hit)
@@ -96,7 +115,7 @@ struct ClipRow: View {
                 .accessibilityLabel("\(clip.title)をループ再生（\(ClipPoint.seconds(clip.duration))）")
                 .help("切り抜きを繰り返し再生します")
                 Button {
-                    play(clip, 0, false)
+                    play(clip, 0, .next)
                 } label: {
                     Label("1回再生", systemImage: "play.fill")
                         .frame(minWidth: Chrome.hit, minHeight: Chrome.hit)
@@ -106,7 +125,7 @@ struct ClipRow: View {
                 ScrollView(.horizontal) {
                     HStack(spacing: 6) {
                         ForEach(Array(clip.ranges.enumerated()), id: \.offset) { index, range in
-                            Button(rangeLabel(index, range)) { play(clip, index, true) }
+                            Button(rangeLabel(index, range)) { play(clip, index, rangeMode) }
                                 .frame(minHeight: Chrome.hit)
                         }
                     }

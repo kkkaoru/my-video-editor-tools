@@ -24,6 +24,32 @@ struct BGMMixTests {
         #expect(VideoBGMSetting.key(for: plain) == "clip.mp4")
     }
 
+    @Test func aSavedSettingWithoutKeysTakesTheDefaults() throws {
+        let setting = try JSONDecoder().decode(
+            VideoBGMSetting.self, from: Data("{}".utf8))
+        #expect(setting.selection == .libraryDefault)
+        #expect(setting.mode == .automatic)
+        #expect(setting.volume == 0.3)
+        #expect(setting.offsetDB == -18)
+        #expect(setting.compressorEnabled)
+    }
+
+    @Test func theSeparatedBedBesideAMovieIsATrackAndTheSettingKeepsIt() throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let movie = folder.appending(path: "2026-11-16_18-30-39_JST_replay-1-review.mp4")
+        try Data().write(to: movie)
+        #expect(BGMLibrary.separatedBed(beside: movie) == nil)
+        try Data().write(
+            to: folder.appending(path: "2026-11-16_18-30-39_JST_replay-1-review.bgm.m4a"))
+        let bed = try #require(BGMLibrary.separatedBed(beside: movie))
+        #expect(bed.id == BGMLibrary.separatedBedID)
+        #expect(bed.audioURL.lastPathComponent.hasSuffix(".bgm.m4a"))
+        #expect(bed.loops == false)
+        #expect(try JSONDecoder().decode(VideoBGMSetting.self, from: Data("{}".utf8)).separatedBed)
+    }
+
     @Test func levelsAreSmoothedHeldThroughPausesAndMappedToAClampedGain() {
         #expect(BGMLevel.smoothed([]).isEmpty)
         #expect(BGMLevel.smoothed([-90, -80]).isEmpty)

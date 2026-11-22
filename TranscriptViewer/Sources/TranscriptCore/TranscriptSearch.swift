@@ -68,11 +68,29 @@ public enum TranscriptSearch {
         }
         var results: [SearchHit] = []
         for video in selected {
+            if let named = filenameHit(video, needle: needle) {
+                results.append(named)
+            }
             for cue in CueTimeline.utterances(from: video.cues)
             where cue.text.localizedStandardContains(needle) {
                 results.append(SearchHit(videoID: video.id, videoTitle: video.title, cue: cue))
             }
         }
         return results
+    }
+
+    /// One hit at the start of a video whose file name or list title contains `needle`.
+    private static func filenameHit(_ video: VideoTranscript, needle: String) -> SearchHit? {
+        let name = video.movieURL.lastPathComponent
+        let stem = video.movieURL.deletingPathExtension().lastPathComponent
+        guard
+            name.localizedStandardContains(needle) || stem.localizedStandardContains(needle)
+                || video.title.localizedStandardContains(needle)
+        else { return nil }
+        return SearchHit(
+            videoID: video.id, videoTitle: video.title,
+            cue: TranscriptCue(
+                id: Int.min, startSeconds: 0, endSeconds: 0,
+                startLabel: "00:00:00,000", endLabel: "00:00:00,000", text: name))
     }
 }

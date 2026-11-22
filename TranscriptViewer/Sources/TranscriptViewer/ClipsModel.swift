@@ -112,7 +112,8 @@ final class ClipsModel {
             ["bun", "run", "clips:mac", "--", "--force", videoID],
             in: checkout.appending(path: "web-viewer", directoryHint: .isDirectory),
             environment: [
-                "HOME": home, "PATH": "\(home)/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+                "HOME": home,
+                "PATH": "\(home)/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
             ])
     }
 
@@ -154,8 +155,10 @@ final class ClipsModel {
     }
 
     /// Starts `clip` at range `index`; returns where to seek.
-    func start(_ clip: ClipPoint, range index: Int = 0, loop: Bool = true) -> Double? {
-        let cursor = ClipCursor(clip: clip, index: index, loop: loop)
+    func start(
+        _ clip: ClipPoint, range index: Int = 0, repeatMode: ClipCursor.Repeat = .group
+    ) -> Double? {
+        let cursor = ClipCursor(clip: clip, index: index, repeatMode: repeatMode)
         self.cursor = cursor
         return cursor.range?.start
     }

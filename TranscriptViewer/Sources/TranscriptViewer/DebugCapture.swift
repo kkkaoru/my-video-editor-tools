@@ -3,8 +3,9 @@ import Foundation
 
 /// Development aid: on request, writes each visible window's accessibility elements (role,
 /// name, value, frame) and flags small or unnamed targets, without any click or focus change.
-/// `scripts/viewer-debug-capture.sh` posts the request, adds a real screenshot of each listed
-/// window (`screencapture -l`: in-app drawing misses translucent materials) and prints the folder.
+/// Each window's PNG is the window server's own composite of it, materials included (in-app
+/// drawing paints them white), which an app may take of its own windows without Screen
+/// Recording. `scripts/viewer-debug-capture.sh` posts the request and prints the folder.
 @MainActor
 enum DebugCapture {
     static let request = Notification.Name("works.kkkaoru.TranscriptViewer.debugCapture")
@@ -32,6 +33,8 @@ enum DebugCapture {
         let width: Double
         let height: Double
         let interactive: Bool
+        /// Whether the control can be used at all: a grayed button is still a target.
+        let enabled: Bool
     }
 
     struct Report: Codable, Equatable {
@@ -44,6 +47,9 @@ enum DebugCapture {
         /// Interactive elements below `minimumTarget` in either direction, or with no name.
         let smallTargets: [Element]
         let unlabeled: [Element]
+        /// Interactive elements that cannot be used: a button left grayed out by the window's own
+        /// state, which a report of names and frames alone could not tell apart (2026-11-21).
+        let disabledTargets: [Element]
     }
 
     /// `edits/work/viewer-debug` of this dist app's checkout; nil outside one.
@@ -68,10 +74,30 @@ enum DebugCapture {
         _ = try? capture(windows.filter(\.isVisible), into: root)
     }
 
-    /// Writes `<stamp>/<n>-<title>.json` per window, `windows.tsv` (window number, name) and
-    /// last `done.json` listing them, so a waiting script never reads a half-written capture.
+    typealias WindowImage = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+
+    /// `CGWindowListCreateImage`, looked up at run time: the macOS 15 SDK marks it obsolete in
+    /// favour of ScreenCaptureKit, which asks for Screen Recording even for the app's own windows.
+    static let windowImage: WindowImage? = dlsym(dlopen(nil, RTLD_NOW), "CGWindowListCreateImage")
+        .map { unsafeBitCast($0, to: WindowImage.self) }
+
+    /// The window as on screen at its backing scale, frame and shadow left out; nil off screen.
+    static func snapshot(_ window: NSWindow) -> CGImage? {
+        let options = CGWindowImageOption([.boundsIgnoreFraming, .bestResolution])
+        return windowImage?(
+            .null, CGWindowListOption.optionIncludingWindow.rawValue,
+            CGWindowID(window.windowNumber), options.rawValue
+        )?.takeRetainedValue()
+    }
+
+    /// Writes `<stamp>/<n>-<title>.json` and `.png` per window, `windows.tsv` (window number,
+    /// name) and last `done.json` listing the reports, so a waiting script never reads a
+    /// half-written capture. A window with no image (off screen) has no PNG.
     @discardableResult
-    static func capture(_ windows: [NSWindow], into root: URL, now: Date = Date()) throws -> URL {
+    static func capture(
+        _ windows: [NSWindow], into root: URL, now: Date = Date(),
+        snapshot: @MainActor (NSWindow) -> CGImage? = snapshot
+    ) throws -> URL {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyyMMdd-HHmmss-SSS"
@@ -85,6 +111,12 @@ enum DebugCapture {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
             try encoder.encode(report(window)).write(to: folder.appending(path: "\(name).json"))
+            if let image = snapshot(window),
+                let png = NSBitmapImageRep(cgImage: image).representation(
+                    using: .png, properties: [:])
+            {
+                try png.write(to: folder.appending(path: "\(name).png"))
+            }
             files.append("\(name).json")
         }
         try Data(table.utf8).write(to: folder.appending(path: "windows.tsv"))
@@ -112,7 +144,8 @@ enum DebugCapture {
             smallTargets: targets.filter {
                 $0.width < minimumTarget || $0.height < minimumTarget
             },
-            unlabeled: targets.filter { $0.label.isEmpty })
+            unlabeled: targets.filter { $0.label.isEmpty },
+            disabledTargets: targets.filter { !$0.enabled })
     }
 
     /// Accessibility children plus subviews: a hosting view lists its SwiftUI elements as the
@@ -124,6 +157,7 @@ enum DebugCapture {
         let subviews: [Any] =
             (node as? NSView)?.subviews ?? (node as? NSWindow)?.contentView
             .map { [$0] } ?? []
+        // SwiftUI keeps a row of buttons out of `accessibilityChildren()` in its own process.
         for child in (node.accessibilityChildren() ?? []) + subviews {
             guard elements.count < elementLimit, let child = child as? NSAccessibilityProtocol,
                 seen.insert(ObjectIdentifier(child)).inserted
@@ -154,7 +188,18 @@ enum DebugCapture {
             value: describe(node.accessibilityValue()),
             x: frame.minX, y: window.frame.height - frame.maxY, width: frame.width,
             height: frame.height,
-            interactive: role.map(interactiveRoles.contains) == true)
+            interactive: role.map(interactiveRoles.contains) == true,
+            enabled: enabled(node))
+    }
+
+    /// AppKit's own answer where it has one (`isAccessibilityEnabled` is the getter KVC finds for
+    /// `accessibilityEnabled`); anything else counts as usable, so only a control that says it is
+    /// off is reported as disabled.
+    private static func enabled(_ node: NSAccessibilityProtocol) -> Bool {
+        guard let object = node as? NSObject,
+            object.responds(to: NSSelectorFromString("isAccessibilityEnabled"))
+        else { return true }
+        return (object.value(forKey: "accessibilityEnabled") as? Bool) ?? true
     }
 
     private static func describe(_ value: Any?) -> String {

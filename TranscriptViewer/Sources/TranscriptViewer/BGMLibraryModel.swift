@@ -10,7 +10,7 @@ final class BGMLibraryModel {
     /// Runs `python -m replay.bgm_library add URL` and returns its exit status and output.
     typealias Downloader = @Sendable (String, URL) async -> (status: Int32, output: String)
     static let volumeKey = "TranscriptViewer.bgmVolume"
-    static let defaultKey = "TranscriptViewer.defaultBGM"
+    nonisolated static let defaultKey = "TranscriptViewer.defaultBGM"
 
     let root: URL?
     let player = AVPlayer()
@@ -184,6 +184,9 @@ final class BGMLibraryModel {
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
+        // A run started from a shell must not stop on the terminal's stdin (SIGTTIN): ffmpeg
+        // reads keys from stdin, and a background process that reads a tty is stopped forever.
+        process.standardInput = FileHandle.nullDevice
         do {
             try process.run()
         } catch {

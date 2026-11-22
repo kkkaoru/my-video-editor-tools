@@ -19,73 +19,99 @@ struct VideoBGMControls: View {
     @Bindable var model: VideoBGMModel
     @State private var choosing = false
 
-    /// Two rows that wrap instead of squeezing, with 44pt targets and spoken values.
+    /// One row: the chooser, its stop/resume button and the volume controls to its right
+    /// (user, 2026-11-11), wrapping as little as possible.
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Text("BGM")
-                    .font(.headline)
-                    .accessibilityAddTraits(.isHeader)
-                Button {
-                    choosing = true
-                } label: {
-                    HStack(spacing: 8) {
-                        Group {
-                            if let track = model.track {
-                                BGMThumbnail(track: track)
-                            } else {
-                                Image(systemName: "music.note.slash")
-                            }
-                        }
-                        .frame(width: 64, height: 36)
-                        .accessibilityHidden(true)
-                        Text(chosenLabel)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 0)
-                        Image(systemName: "chevron.down")
-                            .foregroundStyle(.secondary)
-                            .accessibilityHidden(true)
-                    }
-                    .frame(maxWidth: 480, minHeight: Chrome.hit, alignment: .leading)
-                    .contentShape(Rectangle())
-                }
-                .help("この動画で流すBGMを検索して選びます")
-                .accessibilityLabel("BGMを選択")
-                .accessibilityValue(chosenLabel)
-                .accessibilityHint("検索とサムネイル付きの候補を開きます")
-                // A popover is its own window, so typing there never triggers S, ← or →.
-                .popover(isPresented: $choosing, content: picker)
-                Button {
-                    model.stopped.toggle()
-                } label: {
-                    Label(
-                        model.stopped ? "BGMを再開" : "BGMを止める",
-                        systemImage: model.stopped ? "play.circle" : "pause.circle"
-                    )
-                    .frame(minHeight: Chrome.hit)
-                    .contentShape(Rectangle())
-                }
-                .disabled(model.track == nil)
-                .help("BGMの選択と音量はそのままで、BGMだけを止めます／再開します")
+        HStack(spacing: 8) {
+            Text("BGM")
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
+            chooserButton
+            stopButton
+            Picker("BGM音量の調整方法", selection: $model.setting.mode) {
+                Text("自動").tag(VideoBGMSetting.Mode.automatic)
+                Text("手動").tag(VideoBGMSetting.Mode.manual)
             }
-            HStack(spacing: 12) {
-                Picker("BGM音量の調整方法", selection: $model.setting.mode) {
-                    Text("自動").tag(VideoBGMSetting.Mode.automatic)
-                    Text("手動").tag(VideoBGMSetting.Mode.manual)
-                }
-                .pickerStyle(.segmented)
-                .controlSize(.large)
-                .labelsHidden()
-                .fixedSize()
-                .frame(minHeight: Chrome.hit)
-                .accessibilityLabel("BGM音量の調整方法")
-                .help("自動: 再生位置の動画の音量に合わせます / 手動: 指定した音量で流します")
-                volumeSlider
+            .pickerStyle(.segmented)
+            .controlSize(.large)
+            .labelsHidden()
+            .fixedSize()
+            .frame(minHeight: Chrome.hit)
+            .accessibilityLabel("BGM音量の調整方法")
+            .help("自動: 再生位置の動画の音量に合わせます / 手動: 指定した音量で流します")
+            volumeSlider
+            Toggle("コンプレッサー", isOn: $model.setting.compressorEnabled)
+                .toggleStyle(.checkbox)
+                .help("有効にすると、声の大きさに応じてコンプレッサーがBGM音量を自動で抑えます")
+                .accessibilityLabel("BGMコンプレッサー")
+            if model.hasSeparatedBed {
+                Toggle(
+                    "分離BGM",
+                    isOn: Binding(
+                        get: { model.setting.separatedBed },
+                        set: { on in
+                            model.setting.separatedBed = on
+                            // Turning the bed on takes the default choice back, so a chosen
+                            // library track never leaves the checkbox doing nothing.
+                            if on { model.select(.libraryDefault) }
+                        })
+                )
+                .toggleStyle(.checkbox)
+                .help("この動画から分離したBGMを再生し、書き出しにも含めます（ライブラリのBGMを選ぶと、そちらが優先されます）")
+                .accessibilityLabel("分離BGMを再生")
             }
+            Spacer(minLength: 0)
         }
         .disabled(model.library.tracks.isEmpty)
+    }
+
+    var chooserButton: some View {
+        Button {
+            choosing = true
+        } label: {
+            HStack(spacing: 8) {
+                Group {
+                    if let track = model.track {
+                        BGMThumbnail(track: track)
+                    } else {
+                        Image(systemName: "music.note.slash")
+                    }
+                }
+                .frame(width: 64, height: 36)
+                .accessibilityHidden(true)
+                Text(chosenLabel)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.down")
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
+            .frame(minWidth: 140, maxWidth: 420, minHeight: Chrome.hit, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .help("この動画で流すBGMを検索して選びます")
+        .accessibilityLabel("BGMを選択")
+        .accessibilityValue(chosenLabel)
+        .accessibilityHint("検索とサムネイル付きの候補を開きます")
+        // A popover is its own window, so typing there never triggers S, ← or →.
+        .popover(isPresented: $choosing, content: picker)
+    }
+
+    var stopButton: some View {
+        Button {
+            model.stopped.toggle()
+        } label: {
+            Label(
+                model.stopped ? "再開" : "BGMを止める",
+                systemImage: model.stopped ? "play.circle" : "pause.circle"
+            )
+            .frame(minHeight: Chrome.hit)
+            .contentShape(Rectangle())
+        }
+        .disabled(model.track == nil)
+        .help("BGMの選択と音量はそのままで、BGMだけを止めます／再開します")
     }
 
     func picker() -> VideoBGMPicker { VideoBGMPicker(model: model, done: close) }
@@ -104,23 +130,23 @@ struct VideoBGMControls: View {
         if model.setting.mode == .automatic {
             Slider(value: $model.setting.offsetDB, in: -36...0, step: 1)
                 .controlSize(.large)
-                .frame(minWidth: 120, maxWidth: 240, minHeight: Chrome.hit)
+                .frame(minWidth: 100, maxWidth: 200, minHeight: Chrome.hit)
                 .accessibilityLabel("動画の音声に対するBGMの大きさ")
                 .accessibilityValue(automaticLabel)
             Text(automaticLabel)
                 .font(.callout.monospacedDigit())
-                .fixedSize()
+                .lineLimit(1)
                 .accessibilityHidden(true)
                 .help("動画の音声より何dB小さく流すか。事前計算した音量データを使います。データがない動画は標準的な音量を仮定します")
         } else {
             Slider(value: $model.setting.volume, in: 0...1)
                 .controlSize(.large)
-                .frame(minWidth: 120, maxWidth: 240, minHeight: Chrome.hit)
+                .frame(minWidth: 100, maxWidth: 200, minHeight: Chrome.hit)
                 .accessibilityLabel("BGM音量")
                 .accessibilityValue(manualLabel)
             Text(manualLabel)
                 .font(.callout.monospacedDigit())
-                .fixedSize()
+                .lineLimit(1)
                 .accessibilityHidden(true)
         }
     }
@@ -129,16 +155,17 @@ struct VideoBGMControls: View {
 
     var automaticLabel: String {
         let offset = "声との差 \(Int(model.setting.offsetDB))dB"
-        if model.isLoading { return "\(offset)・読込中" }
-        return model.lacksLevels ? "\(offset)・音量データなし" : offset
+        return model.isLoading ? "\(offset)・読込中" : offset
     }
 
 }
 
-/// The chooser's content: the default, none, and every track, filtered as you type.
+/// The chooser's content: the default, none, and every track, filtered as you type. Up and down
+/// move through the shown list and audition each choice while the list is open (user, 2026-11-11).
 struct VideoBGMPicker: View {
     @Bindable var model: VideoBGMModel
     let done: () -> Void
+    @State private var keyMonitor: Any?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -146,16 +173,86 @@ struct VideoBGMPicker: View {
                 .textFieldStyle(.roundedBorder)
                 .accessibilityLabel("BGMを検索")
                 .padding(8)
-            List {
-                row(.libraryDefault, title: "デフォルト", detail: model.defaultTrack?.title ?? "未設定")
-                row(.off, title: "BGMなし", detail: nil)
-                ForEach(model.results) { track in
-                    row(.track(track.id), title: track.title, detail: track.channel, track: track)
+            // Opens scrolled to the chosen track and follows the arrows (user, 2026-11-13).
+            ScrollViewReader { proxy in
+                List {
+                    row(.libraryDefault, title: "デフォルト", detail: model.defaultTrack?.title ?? "未設定")
+                    row(.off, title: "BGMなし", detail: nil)
+                    ForEach(model.results) { track in
+                        row(
+                            .track(track.id), title: track.title, detail: track.channel,
+                            track: track)
+                    }
+                }
+                .accessibilityLabel("BGM候補")
+                .onAppear { proxy.scrollTo(model.setting.selection, anchor: .center) }
+                .onChange(of: model.setting.selection) { _, selection in
+                    proxy.scrollTo(selection)
                 }
             }
-            .accessibilityLabel("BGM候補")
         }
         .frame(width: 420, height: 480)
+        .onAppear(perform: watchArrows)
+        .onDisappear(perform: stopWatchingArrows)
+    }
+
+    /// Arrows switch the choice and play it even while the search field has focus.
+    func watchArrows() {
+        guard keyMonitor == nil else { return }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: .keyDown, handler: arrowEvent)
+    }
+
+    /// The local monitor's handler: an arrow is consumed, anything else goes on.
+    func arrowEvent(_ event: NSEvent) -> NSEvent? {
+        let code = event.keyCode
+        let handled = MainActor.assumeIsolated { handleArrow(code: code) }
+        return handled ? nil : event
+    }
+
+    func stopWatchingArrows() {
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        keyMonitor = nil
+        model.endAudition()
+    }
+
+    /// True when `code` is an arrow this list uses (up 126, down 125).
+    func handleArrow(code: UInt16) -> Bool {
+        switch code {
+        case 126:
+            step(-1)
+            return true
+        case 125:
+            step(1)
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// The choices in the list's order.
+    var candidates: [VideoBGMSetting.Selection] {
+        [.libraryDefault, .off] + model.results.map { .track($0.id) }
+    }
+
+    func step(_ delta: Int) {
+        guard
+            let next = Self.stepped(
+                model.setting.selection, in: candidates, by: delta)
+        else { return }
+        model.select(next)
+        model.audition()
+    }
+
+    /// The choice `delta` entries from `current`, wrapping at either end.
+    static func stepped(
+        _ current: VideoBGMSetting.Selection, in candidates: [VideoBGMSetting.Selection],
+        by delta: Int
+    ) -> VideoBGMSetting.Selection? {
+        guard !candidates.isEmpty else { return nil }
+        let index = candidates.firstIndex(of: current) ?? (delta >= 0 ? -1 : 0)
+        let count = candidates.count
+        return candidates[((index + delta) % count + count) % count]
     }
 
     func row(
@@ -182,6 +279,7 @@ struct VideoBGMPicker: View {
         }
         .buttonStyle(.plain)
         .frame(minHeight: Chrome.hit)
+        .id(selection)
         .accessibilityLabel("BGM候補 \(title)")
     }
 }

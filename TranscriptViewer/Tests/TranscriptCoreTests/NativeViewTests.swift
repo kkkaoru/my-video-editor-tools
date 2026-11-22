@@ -19,6 +19,7 @@ struct NativeViewTests {
         #expect(native.player === first)
         #expect(native.controlsStyle == .inline)
         #expect(native.showsFullScreenToggleButton)
+        #expect(native.showsFrameSteppingButtons)
         #expect(native.videoGravity == .resizeAspect)
         host.rootView = PlayerSurface(player: second)
         host.layoutSubtreeIfNeeded()

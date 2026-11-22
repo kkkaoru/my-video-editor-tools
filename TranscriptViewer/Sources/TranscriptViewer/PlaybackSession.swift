@@ -26,23 +26,43 @@ final class PlaybackSession {
         ) -> Void
     static let catalogRefreshInterval: Duration = .seconds(30)
     static let positionsKey = "TranscriptViewer.playbackPositions"
+    static let originalsKey = "TranscriptViewer.originalShown"
+    /// The last watched movie's `PlaybackResume` key, reopened on the next launch.
+    nonisolated static let lastVideoKey = "TranscriptViewer.lastVideo"
     /// Playback saves its position at most this often (and on pause, seek, switch and quit).
     static let positionSaveInterval = 5.0
     /// The readout's own observer: periodic observers fire only while time moves, so a paused
     /// player costs nothing, and only the readout reads `displaySeconds`.
     static let clockInterval = CMTime(value: 1, timescale: 30)
 
-    var videos: [VideoTranscript] = []
-    var selectedVideoID: URL?
+    var videos: [VideoTranscript] = [] {
+        // Read once per listing, not each time the list is drawn.
+        didSet {
+            movieCreationDates = VideoOrder.creationDates(of: videos)
+            let listed = videos
+            Task { await durations.load(listed) }
+        }
+    }
+    /// The listed movies' file creation dates, for the list's ファイル作成日 order.
+    private(set) var movieCreationDates: [URL: Date] = [:]
+    /// The listed movies' lengths, for the sidebar rows and the search results.
+    let durations = VideoDurations()
+    /// The listed entry chosen in the sidebar; every change is remembered as the last watched
+    /// movie, which the next launch reopens.
+    var selectedVideoID: URL? {
+        didSet {
+            guard selectedVideoID != oldValue, let selectedVideoID else { return }
+            positionDefaults?.set(
+                PlaybackResume.key(for: selectedVideoID), forKey: Self.lastVideoKey)
+        }
+    }
     private(set) var utterances: [TranscriptCue] = []
     var selectedUtteranceID: Int?
-    var browseAnchorID: Int?
-    var timelineFollowsPlayback = true
     var currentSeconds = 0.0
     /// The playhead for the millisecond readout, refreshed every `clockInterval` while playing.
     private(set) var displaySeconds = 0.0
     var searchQuery = ""
-    var searchScope = SearchScope.currentVideo
+    var searchScope = SearchScope.allVideos
     var searchHits: [SearchHit] = []
     var isSearching = false
     private(set) var catalogRevision = 0
@@ -62,6 +82,22 @@ final class PlaybackSession {
             applyLoop()
         }
     }
+    /// The joined order the export panel's 順に再生 plays: this movie's ranges and the movies
+    /// its saved groups link to, in the order the join export writes (user, 2026-11-19).
+    private(set) var joinPlaying: (movie: URL, ranges: [ClipRange], piece: Int)?
+    private var joinCursor: ClipCursor?
+    /// Which range of the joined piece is playing; the app's own self-check reads it.
+    var joinRangeIndex: Int? { joinCursor?.index }
+    private var joinPieces: [ExportJoin.Piece] = []
+    private var joinIndex = 0
+    /// Whether the joined order starts each piece's BGM over, as only 順に再生 asks for.
+    private var joinRestartsBGM = false
+    private var joinBGMStarted = false
+    /// A piece that switched movies plays once its item has taken the piece's seek: replacing the
+    /// item pauses, so a `play()` issued before that leaves the piece stopped at its start.
+    private var pendingJoinPlay = false
+    /// Set while the join itself switches movies, so that switch does not end the join.
+    private var joinSwitching = false
     let narrativeSummary: NarrativeSummaryModel
     let videoBGM: VideoBGMModel
     let clips: ClipsModel
@@ -81,13 +117,35 @@ final class PlaybackSession {
     private var scanningRoot: URL?
     private var scanGeneration = 0
     private var openedVideoID: URL?
+    /// The movie whose BGM is open, so a join piece of another movie does not reopen it.
+    private var bgmMovie: URL?
+    /// The movie the player has loaded; a join piece of another movie opens it here while the
+    /// sidebar selection stays on the selected movie. The app's own self-check reads it.
+    var playingVideoID: URL? { openedVideoID }
+    /// The opened movie's own stamp: a re-rendered delivery replaces the file in place, so the
+    /// same path can hold a different movie (a new first cut, another length).
+    private var openedStamp: String?
     /// Last position per movie (`PlaybackResume.key`); persisted only with `positionDefaults`.
     private(set) var positions: [String: Double]
+    /// Deliveries (`PlaybackResume.key`) shown as their original; saved with `positionDefaults`.
+    private(set) var originalShown: Set<String>
     private let positionDefaults: UserDefaults?
     /// The opened movie whose saved position is still being applied: its player time is not
     /// its position yet, so nothing is recorded for it meanwhile.
     private var pendingResume: URL?
+    /// Where the next opened movie starts once its length is known: the moment just shown in the
+    /// other of a delivery and its original.
+    private var mappedStart: Double?
+    /// Where a skip or seek is taking the player: its own time moves only once the seek lands, so
+    /// steps pressed in a row (1秒送る twice) count from here.
+    @ObservationIgnored private var seekingTo: Double?
+    /// Where a clip jump started, and how many reports from that old position to drop: the
+    /// player keeps reporting it for a tick or two, which would read as a seek away.
+    @ObservationIgnored private var jumpFrom: Double?
+    @ObservationIgnored private var staleAfterJump = 0
     private var lastSavedSeconds = 0.0
+    /// Set once the first catalog has chosen a movie: a refresh must not reopen the last one.
+    private var didRestoreLastVideo = false
     /// Volumes (standardized paths) that went away while holding listed videos.
     private(set) var missingVolumes: Set<String> = []
     private let isMountPoint: (URL) -> Bool
@@ -103,6 +161,11 @@ final class PlaybackSession {
     /// Captions are burned into the video; an embedded subtitle track would show twice.
     private(set) var legibleSelection: Task<Void, Never>?
     private var utterancePanel: NSWindow?
+    private var summaryPanel: NSWindow?
+    /// The summary shows in one place at a time, since showing it starts its model: in its own
+    /// window while that is open, otherwise in the summary tab.
+    private(set) var summaryWindowIsOpen = false
+    @ObservationIgnored private var summaryClosing: NSObjectProtocol?
     private let readLibraryRoot: () -> URL?
     private let saveLibraryRoot: (URL) -> Void
     private let defaultLibrary: URL
@@ -163,6 +226,7 @@ final class PlaybackSession {
         self.launchArguments = launchArguments
         self.positionDefaults = positionDefaults
         positions = positionDefaults.map(Self.savedPositions) ?? [:]
+        originalShown = Set(positionDefaults?.stringArray(forKey: Self.originalsKey) ?? [])
         self.isMountPoint = isMountPoint
         self.videoBGM.follow(player)
         observe(workspace: workspace, application: application)
@@ -210,6 +274,17 @@ final class PlaybackSession {
         } catch {
             return false
         }
+    }
+
+    /// `/Volumes/<name>` when that external volume is not mounted. A missing folder on a
+    /// mounted volume is not this case.
+    nonisolated static func absentVolume(of url: URL, fileManager: FileManager = .default) -> URL? {
+        let path = url.standardizedFileURL.path
+        guard path.hasPrefix("/Volumes/") else { return nil }
+        let name = path.dropFirst("/Volumes/".count).split(separator: "/").first
+        guard let name, !name.isEmpty else { return nil }
+        let volume = URL(fileURLWithPath: "/Volumes/\(name)", isDirectory: true)
+        return fileManager.fileExists(atPath: volume.path) ? nil : volume
     }
 
     /// The opened movie's position, saved for the next time it opens. Skipped while its saved
@@ -276,8 +351,47 @@ final class PlaybackSession {
         refreshLibrary()
     }
 
-    var selectedVideo: VideoTranscript? {
+    /// The listed entry; `selectedVideo` is what plays, its original while that is shown.
+    var selectedEntry: VideoTranscript? {
         videos.first { $0.id == selectedVideoID }
+    }
+
+    var selectedVideo: VideoTranscript? {
+        guard let entry = selectedEntry, showsOriginal, let original = entry.originalMovieURL
+        else { return selectedEntry }
+        // Playback only, like a listed original: the delivery's captions, clips and BGM follow
+        // the edited clock, and no map to the source clock exists.
+        return VideoTranscript(
+            title: "\(entry.title) [元動画]", movieURL: original,
+            transcriptURL: URL(fileURLWithPath: "/dev/null"), cues: [],
+            broadcastStartJST: entry.broadcastStartJST, isOriginalOnly: true)
+    }
+
+    /// Plays the selected delivery's original instead of the delivery, remembered per delivery.
+    /// With a `<stem>.source.json` map the other movie opens at the same moment; without one
+    /// each movie resumes at its own saved position.
+    var showsOriginal: Bool {
+        get {
+            selectedEntry.map { originalShown.contains(PlaybackResume.key(for: $0.movieURL)) }
+                ?? false
+        }
+        set {
+            guard let entry = selectedEntry, entry.originalMovieURL != nil,
+                newValue != showsOriginal
+            else { return }
+            let key = PlaybackResume.key(for: entry.movieURL)
+            if newValue { originalShown.insert(key) } else { originalShown.remove(key) }
+            positionDefaults?.set(originalShown.sorted(), forKey: Self.originalsKey)
+            let now = seekingTo ?? player.currentTime().seconds
+            if openedVideoID != nil, now.isFinite, let map = SourceMap.load(beside: entry.movieURL),
+                map.movie == entry.originalMovieURL
+            {
+                mappedStart =
+                    newValue
+                    ? map.sourceSeconds(atDelivery: now) : map.deliverySeconds(atSource: now)
+            }
+            openSelection()
+        }
     }
 
     private var loadedDuration: Double?
@@ -298,21 +412,10 @@ final class PlaybackSession {
         max(duration, 0.001)
     }
 
-    var currentUtterance: TranscriptCue? {
-        utterances.first { $0.id == selectedUtteranceID }
-    }
-
-    var nearbyUtterances: [TranscriptCue] {
-        let anchor = TimelineFollow.anchorID(
-            followsPlayback: timelineFollowsPlayback,
-            playbackID: selectedUtteranceID,
-            browseID: browseAnchorID
-        )
-        let index = utterances.firstIndex { $0.id == anchor }
-        return CueTimeline.window(around: index, in: utterances, radius: 24)
-    }
-
     func loadDefaultLibrary() {
+        // A `--self-check-…` run supplies its own movies and its own BGM; the saved library
+        // would replace the list the check is measuring.
+        guard !launchArguments.contains(where: { $0.hasPrefix("--self-check") }) else { return }
         do {
             let launchRoot = try LaunchLibrary.resolve(arguments: launchArguments)
             // A directory Open Document event can arrive before this view's task.
@@ -444,6 +547,12 @@ final class PlaybackSession {
         }) {
             roots.append(addition)
         }
+        // A cold start never listed these videos, so an unmount notice would not fire.
+        // Remember the absent volume so plugging it back in rescans.
+        for root in roots {
+            guard let volume = Self.absentVolume(of: root), !isMountPoint(volume) else { continue }
+            missingVolumes.insert(Self.prefix(volume))
+        }
         scanAll(roots: roots, merged: initial) { [weak self] result in
             guard let self, self.scanGeneration == generation, self.libraryRoot == root else {
                 return
@@ -491,17 +600,52 @@ final class PlaybackSession {
         }
     }
 
+    /// The checkout's downloaded originals, beside the library's deliveries: a video the intake
+    /// just fetched is in the list without waiting for its pipeline to publish anything.
+    var downloadedOriginalsRoot: URL? {
+        guard let libraryRoot, libraryRoot.lastPathComponent == "edits" else { return nil }
+        let downloads = libraryRoot.deletingLastPathComponent().appending(path: "downloads")
+        var isDirectory: ObjCBool = false
+        guard
+            FileManager.default.fileExists(
+                atPath: downloads.path(percentEncoded: false), isDirectory: &isDirectory),
+            isDirectory.boolValue
+        else { return nil }
+        return downloads
+    }
+
+    /// `videos` plus every downloaded original whose recording is not in the library yet.
+    ///
+    /// A delivery's name carries its recording too, so the two sides are matched on the file
+    /// name rather than on `recordingID`, which only a `-review` delivery has.
+    private func withDownloadedOriginals(_ videos: [VideoTranscript]) -> [VideoTranscript] {
+        guard let downloads = downloadedOriginalsRoot else { return videos }
+        let known = Set(
+            videos.compactMap { TranscriptCatalog.originalReplayRecording($0.movieURL) })
+        let added = TranscriptCatalog.downloadedOriginals(in: downloads).filter { entry in
+            guard let recording = TranscriptCatalog.originalReplayRecording(entry.movieURL) else {
+                return true
+            }
+            return !known.contains(recording)
+        }
+        return added.isEmpty ? videos : videos + added
+    }
+
     private func apply(scan: CatalogScan, keepSelection: Bool) {
         scanIssues = scan.issues
         let previousID = selectedVideoID
-        let previousVideo = selectedVideo
-        videos = scan.videos
+        let previousVideo = selectedEntry
+        let listed = withDownloadedOriginals(scan.videos)
+        videos = listed
         catalogRevision += 1
-        if keepSelection, let previousID,
-            let selected = scan.videos.first(where: { $0.id == previousID })
+        if keepSelection, let previousID, listed.contains(where: { $0.id == previousID }),
+            let selected = selectedVideo
         {
-            // A movie released while its volume was away opens again.
-            guard openedVideoID == selected.id else {
+            // A movie released while its volume was away opens again, and so does one a render
+            // replaced under the same name.
+            guard openedVideoID == selected.id,
+                openedStamp == Self.stamp(of: selected.movieURL)
+            else {
                 openSelection()
                 return
             }
@@ -510,7 +654,7 @@ final class PlaybackSession {
             return
         }
         if keepSelection, let previousVideo, let recordID = previousVideo.recordingID,
-            let current = scan.videos.first(where: {
+            let current = listed.first(where: {
                 $0.recordingID == recordID
                     && $0.broadcastStartJST == previousVideo.broadcastStartJST
             })
@@ -521,43 +665,140 @@ final class PlaybackSession {
             openSelection()
             return
         }
-        selectedVideoID = scan.videos.first?.id
+        // The last watched movie opens again on launch, once; a later refresh keeps whatever
+        // is selected rather than pulling the user back to it.
+        let restored =
+            didRestoreLastVideo ? nil : Self.lastVideo(in: listed, defaults: positionDefaults)
+        didRestoreLastVideo = true
+        // Nothing watched before: open the newest broadcast, so a video that just landed (the
+        // import, a new delivery) is what the list shows instead of an arbitrary first row.
+        selectedVideoID = restored?.id ?? Self.newest(in: listed)?.id
         openSelection()
+    }
+
+    /// The entry with the latest validated broadcast date; its label sorts chronologically.
+    nonisolated static func newest(in videos: [VideoTranscript]) -> VideoTranscript? {
+        videos.max { ($0.broadcastStartJST ?? "") < ($1.broadcastStartJST ?? "") }
+    }
+
+    /// The entry the last session was watching, by its standardized movie path, else by its
+    /// recording and broadcast date (a delivery replaced under a new revision keeps the day).
+    nonisolated static func lastVideo(
+        in videos: [VideoTranscript], defaults: UserDefaults?
+    ) -> VideoTranscript? {
+        guard let key = defaults?.string(forKey: lastVideoKey), !key.isEmpty else { return nil }
+        if let exact = videos.first(where: { PlaybackResume.key(for: $0.movieURL) == key }) {
+            return exact
+        }
+        guard
+            let recording = key.split(separator: "/").last(where: {
+                $0.hasPrefix("youtube-") || $0.hasPrefix("replay-")
+            })
+        else { return nil }
+        let name = recording.split(separator: "_JST_").last.map(String.init) ?? ""
+        let recordID = name.split(separator: "-").prefix(2).joined(separator: "-")
+        let day = key.split(separator: "_JST_").first.map {
+            $0.split(separator: "/").last.map(String.init) ?? ""
+        }
+        guard !recordID.isEmpty, let day, !day.isEmpty else { return nil }
+        return videos.first {
+            $0.recordingID == recordID && ($0.broadcastStartJST ?? "").hasPrefix(day)
+        }
     }
 
     func handleVideoChange() {
         // All windows share this session. Repeated view notifications must not
         // replace an already opened item or reset a search/summary seek.
-        guard openedVideoID != selectedVideo?.id else { return }
+        if openedVideoID == selectedVideo?.id,
+            openedStamp == selectedVideo.flatMap({ Self.stamp(of: $0.movieURL) })
+        {
+            return
+        }
         openSelection()
     }
 
-    func openSelection(startingAt seconds: Double? = nil) {
+    /// What tells one rendering of a movie from another at the same path; nil when unreadable.
+    /// The file's cached values are dropped first, or a replaced movie would read as unchanged.
+    static func stamp(of movie: URL) -> String? {
+        var url = movie
+        url.removeAllCachedResourceValues()
+        guard
+            let values = try? url.resourceValues(forKeys: [
+                .contentModificationDateKey, .fileSizeKey,
+            ]),
+            let modified = values.contentModificationDate, let size = values.fileSize
+        else { return nil }
+        return "\(modified.timeIntervalSince1970)-\(size)"
+    }
+
+    /// Opens `movie` in the viewer: the movie another group's link names, listed or not
+    /// (user, 2026-11-19). Returns false only when the file cannot be played.
+    @discardableResult
+    func moveToMovie(_ movie: URL) -> Bool {
+        if !FileManager.default.isReadableFile(atPath: movie.path(percentEncoded: false)) {
+            return false
+        }
+        if let listed = videos.first(where: { $0.movieURL == movie }) {
+            if selectedVideoID != listed.id { selectedVideoID = listed.id }
+            openSelection()
+            return true
+        }
+        // Not in the library (another delivery, offloaded or a movie opened from the list):
+        // listed for this session so its group's ranges play, without inventing captions.
+        videos.append(
+            VideoTranscript(
+                title: movie.deletingPathExtension().lastPathComponent, movieURL: movie,
+                transcriptURL: movie, cues: []))
+        selectedVideoID = movie
+        openSelection()
+        return true
+    }
+
+    /// Opens the selected movie, or `playing` while a join shows another movie's piece: the
+    /// sidebar selection and the clip group panel stay on the selected movie, and only the player
+    /// shows the piece's own footage (user, 2026-11-21).
+    func openSelection(startingAt seconds: Double? = nil, playing: VideoTranscript? = nil) {
+        // Choosing another movie in the sidebar leaves a join that was playing.
+        if !joinSwitching { endJoin() }
         recordPosition()
         stopObserving()
         loopsVideo = false
-        openedVideoID = selectedVideo?.id
-        utterances = CueTimeline.utterances(from: selectedVideo?.cues ?? [])
+        let target = playing ?? selectedVideo
+        openedVideoID = target?.id
+        openedStamp = target.flatMap { Self.stamp(of: $0.movieURL) }
+        utterances = CueTimeline.utterances(from: target?.cues ?? [])
         selectedUtteranceID = nil
-        browseAnchorID = nil
-        timelineFollowsPlayback = true
         currentSeconds = seconds ?? 0
-        videoBGM.open(selectedVideo)
-        // An unedited original has no clips, so no lookup or Mac recompute can start for it.
-        clips.open(selectedVideo?.isOriginalOnly == true ? nil : selectedVideo?.movieURL)
-        guard let video = selectedVideo, !isUnavailable(video) else {
+        // The order keeps the selected movie's BGM for every piece, other movies' footage
+        // included (user, 2026-11-21): only the picture changes with the piece.
+        let bgm = playing == nil ? target : selectedVideo
+        if bgm?.movieURL != bgmMovie { videoBGM.open(bgm) }
+        bgmMovie = bgm?.movieURL
+        // The timeline shows the video's volume levels without waiting for a BGM choice.
+        videoBGM.loadVideoLevels()
+        // A join piece leaves the clip group panel on the selected movie's groups.
+        if playing == nil {
+            // An unedited original has no clips, so no lookup or Mac recompute can start for it.
+            clips.open(selectedVideo?.isOriginalOnly == true ? nil : selectedVideo?.movieURL)
+        }
+        guard let video = target, !isUnavailable(video) else {
             // Not opened: the returning volume reopens it.
             openedVideoID = nil
+            openedStamp = nil
             player.replaceCurrentItem(with: nil)
             captions.open(nil)
             return
         }
         captions.open(video.isOriginalOnly ? nil : video.movieURL)
-        export.open(video.movieURL)
-        // An explicit start (search hit) wins over the saved position.
+        // The export panel keeps the selected movie's groups while a join plays other footage.
+        if playing == nil { export.open(video.movieURL) }
+        // An explicit start (search hit, join piece) wins over the saved position. Both are
+        // applied once the item is ready: a seek issued before that is dropped.
         loadedDuration = nil
+        let mapped = seconds ?? mappedStart
+        mappedStart = nil
         pendingResume =
-            seconds == nil && positions[PlaybackResume.key(for: video.movieURL)] != nil
+            mapped != nil || positions[PlaybackResume.key(for: video.movieURL)] != nil
             ? video.id : nil
         let asset = AVURLAsset(url: video.movieURL)
         let item = AVPlayerItem(asset: asset)
@@ -586,7 +827,12 @@ final class PlaybackSession {
                 self?.showsError = true
                 return
             }
-            await self?.resume(asset, movie: video.id)
+            await self?.resume(asset, movie: video.id, mapped: mapped)
+            // An item applies its default (forced) subtitle option when it becomes ready, so the
+            // deselect has to follow that; done before it, the track comes back on (2026-11-19).
+            while item.status == .unknown {
+                guard (try? await Task.sleep(for: .milliseconds(10))) != nil else { return }
+            }
             do {
                 if let group = try await asset.loadMediaSelectionGroup(for: .legible) {
                     item.select(nil, in: group)
@@ -615,18 +861,16 @@ final class PlaybackSession {
             [weak self] time in
             Task { @MainActor in self?.displaySeconds = time.seconds }
         }
-        if let seconds {
-            seek(to: seconds)
-        } else {
+        if seconds == nil {
             player.pause()
             player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
             updateCue(at: 0)
         }
     }
 
-    /// Opens the movie paused at its saved position once its duration is known, unless the
-    /// user sought or switched meanwhile.
-    private func resume(_ asset: AVURLAsset, movie: URL) async {
+    /// Opens the movie paused at its mapped or saved position once its duration is known, unless
+    /// the user sought or switched meanwhile.
+    private func resume(_ asset: AVURLAsset, movie: URL, mapped: Double? = nil) async {
         let duration: Double
         do {
             duration = try await asset.load(.duration).seconds
@@ -638,62 +882,92 @@ final class PlaybackSession {
         if openedVideoID == movie { loadedDuration = duration }
         guard pendingResume == movie else { return }
         pendingResume = nil
-        let start = PlaybackResume.start(
-            saved: positions[PlaybackResume.key(for: movie)], duration: duration)
-        guard start > 0 else { return }
-        updateCue(at: start)
+        let start =
+            mapped.map { min($0, duration) }
+            ?? PlaybackResume.start(
+                saved: positions[PlaybackResume.key(for: movie)], duration: duration)
+        guard start > 0 else {
+            playPendingJoin()
+            return
+        }
+        // A join piece settles its cursor on the seek's own report: announcing the target here
+        // would let the item's reports from before the seek read as a seek away and end the order.
+        if joinCursor == nil {
+            updateCue(at: start)
+        } else {
+            currentSeconds = start
+            displaySeconds = start
+            videoBGM.update(at: start)
+        }
+        // A seek on an item that is still unknown is dropped, so wait for it to be ready.
+        for _ in 0..<600 where player.currentItem?.status == .unknown {
+            guard (try? await Task.sleep(for: .milliseconds(10))) != nil else { return }
+        }
         _ = await player.seek(
             to: CMTime(seconds: start, preferredTimescale: 600), toleranceBefore: .zero,
             toleranceAfter: .zero)
+        playPendingJoin()
+    }
+
+    /// Starts a join piece that switched movies once its seek has landed (see `pendingJoinPlay`).
+    private func playPendingJoin() {
+        guard pendingJoinPlay, joinPlaying != nil else { return }
+        pendingJoinPlay = false
+        player.play()
     }
 
     func seek(toUtterance identifier: Int) {
         guard let utterance = utterances.first(where: { $0.id == identifier }) else {
             return
         }
-        resumeTimelineFollow()
         seek(to: utterance.startSeconds)
-    }
-
-    func beginTimelineBrowse() {
-        timelineFollowsPlayback = false
-        browseAnchorID = TimelineFollow.anchorID(
-            followsPlayback: false,
-            playbackID: selectedUtteranceID,
-            browseID: browseAnchorID
-        )
-    }
-
-    func resumeTimelineFollow() {
-        timelineFollowsPlayback = true
-        browseAnchorID = nil
     }
 
     /// Moves by `offset` seconds within the movie, keeping play or pause as it is.
     func skip(by offset: Double) {
-        let now = player.currentTime().seconds
+        let now = seekingTo ?? player.currentTime().seconds
         let target = min(max(0, (now.isFinite ? now : currentSeconds) + offset), sliderUpperBound)
         pendingResume = nil
-        player.seek(
-            to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero,
-            toleranceAfter: .zero)
+        exactSeek(to: target)
         updateCue(at: target)
         recordPosition(at: target)
     }
 
+    /// Seeks to `seconds` exactly, remembering the target until the player gets there.
+    private func exactSeek(to seconds: Double) {
+        seekingTo = seconds
+        player.seek(
+            to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: .zero,
+            toleranceAfter: .zero
+        ) { [weak self] _ in
+            Task { @MainActor in
+                if self?.seekingTo == seconds { self?.seekingTo = nil }
+            }
+        }
+    }
+
     func seek(to seconds: Double) {
+        // A plain seek leaves the joined order, as it leaves a clip.
+        endJoin()
+        seekCore(to: seconds)
+    }
+
+    private func seekCore(to seconds: Double) {
         let clamped = min(max(0, seconds), sliderUpperBound)
-        let time = CMTime(seconds: clamped, preferredTimescale: 600)
+        // A seek the user asked for is not a stale report.
+        staleAfterJump = 0
+        jumpFrom = nil
         pendingResume = nil
-        player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
+        exactSeek(to: clamped)
         player.play()
+        // A plain seek is not a clip sequence: the BGM follows the movie's time again.
+        videoBGM.endSequence()
         updateCue(at: clamped)
         recordPosition(at: clamped)
     }
 
     func play(_ hit: SearchHit) {
         showsSearch = false
-        resumeTimelineFollow()
         if selectedVideoID != hit.videoID {
             selectedVideoID = hit.videoID
             openSelection(startingAt: hit.cue.startSeconds)
@@ -705,37 +979,163 @@ final class PlaybackSession {
     /// Plays `clip` from range `index`; its later ranges follow on their own, over and over
     /// when `loop` is set.
     /// Clips loop by default: a clip is short, and watched again and again.
-    func play(_ clip: ClipPoint, range index: Int = 0, loop: Bool = true) {
-        guard let start = clips.start(clip, range: index, loop: loop) else { return }
-        resumeTimelineFollow()
+    func play(
+        _ clip: ClipPoint, range index: Int = 0, repeatMode: ClipCursor.Repeat = .group
+    ) {
+        guard let start = clips.start(clip, range: index, repeatMode: repeatMode) else { return }
         seek(to: start)
+        // One cut section keeps the BGM running where the movie's time put it; only 順に再生
+        // starts the BGM over (user, 2026-11-20).
+    }
+
+    /// Plays `pieces` in order, switching the opened movie at each boundary: the export's own
+    /// order. `restartBGM` starts the BGM from its beginning once, at the order's start; the
+    /// whole order then plays over that one track, which only the panel's 順に再生 asks for.
+    func playJoin(_ pieces: [ExportJoin.Piece], restartBGM: Bool = false) {
+        joinRestartsBGM = restartBGM
+        joinBGMStarted = false
+        joinPieces = pieces.filter { !$0.ranges.isEmpty }
+        joinIndex = 0
+        joinCursor = nil
+        guard !joinPieces.isEmpty else {
+            endJoin()
+            return
+        }
+        startJoinPiece()
+    }
+
+    private func endJoin() {
+        joinCursor = nil
+        joinPieces = []
+        joinIndex = 0
+        joinPlaying = nil
+        joinRestartsBGM = false
+        joinBGMStarted = false
+        pendingJoinPlay = false
+        videoBGM.endSequence()
+        // The panels stay on the selected movie: a join that ended on another movie's footage
+        // puts its captions back (the clip group panel never left them).
+        if let selected = selectedVideo, openedVideoID != selected.id {
+            captions.open(selected.isOriginalOnly ? nil : selected.movieURL)
+        }
+    }
+
+    private func startJoinPiece() {
+        guard joinPieces.indices.contains(joinIndex) else {
+            player.pause()
+            endJoin()
+            return
+        }
+        let piece = joinPieces[joinIndex]
+        let ranges = piece.ranges.map { ClipRange(start: $0.start, end: $0.end) }
+        guard let first = ranges.first else {
+            joinIndex += 1
+            startJoinPiece()
+            return
+        }
+        let clip = ClipPoint(
+            id: "join", kind: "join", duration: piece.seconds, ranges: ranges, title: "連結",
+            summary: "")
+        joinPlaying = (piece.movie, ranges, joinIndex)
+        if let video = videos.first(where: { $0.movieURL == piece.movie }),
+            openedVideoID != video.id
+        {
+            joinSwitching = true
+            // The sidebar selection and the clip group panel stay on the selected movie: only
+            // the player shows this piece's own footage (user, 2026-11-21).
+            if ProcessInfo.processInfo.environment["TV_JOIN_SELECT"] != nil {
+                selectedVideoID = video.id
+            }
+            // Opens the other movie and seeks to the piece's first range.
+            if ProcessInfo.processInfo.environment["TV_JOIN_BREAK"] == nil {
+                openSelection(startingAt: first.start, playing: video)
+            }
+            joinSwitching = false
+            joinCursor = ClipCursor(clip: clip)
+            pendingJoinPlay = true
+            player.play()
+            startBGMFor()
+            return
+        }
+        // Not listed (offloaded or gone): the rest of the order still plays.
+        guard (openedVideoID ?? selectedVideo?.movieURL) == piece.movie else {
+            joinIndex += 1
+            startJoinPiece()
+            return
+        }
+        clips.stop()
+        seekCore(to: first.start)
+        joinCursor = ClipCursor(clip: clip)
+        player.play()
+        startBGMFor()
+    }
+
+    /// Every piece of a join carries the delivery's BGM on, another movie's clip group
+    /// included: only 順に再生 starts that track from its beginning (user, 2026-11-21).
+    private func startBGMFor() {
+        // TV_JOIN_BGM=1 brings back the per-piece restart, which the self-check must report as a
+        // jump back to 0 s (user, 2026-11-21).
+        let control = ProcessInfo.processInfo.environment["TV_JOIN_BGM"] == "1"
+        let restart = joinRestartsBGM && (!joinBGMStarted || control)
+        joinBGMStarted = joinBGMStarted || restart
+        videoBGM.beginSequence(restart: restart)
+    }
+
+    private func advanceJoin(at seconds: Double) {
+        guard var cursor = joinCursor else { return }
+        switch cursor.step(at: seconds) {
+        case .jump(let start):
+            joinCursor = cursor
+            jump(to: start)
+        case .finish:
+            joinCursor = nil
+            joinIndex += 1
+            startJoinPiece()
+        case .keep:
+            joinCursor = cursor
+        case .leave:
+            endJoin()
+        }
+    }
+
+    private func jump(to start: Double) {
+        // The player keeps reporting the time from before this seek for a tick or two; the
+        // clip sequence would read that as a seek away and end (2026-11-20).
+        jumpFrom = currentSeconds
+        staleAfterJump = 2
+        player.seek(
+            to: CMTime(seconds: start, preferredTimescale: 600), toleranceBefore: .zero,
+            toleranceAfter: .zero)
     }
 
     func updateCue(at seconds: Double) {
+        if staleAfterJump > 0 {
+            if let from = jumpFrom, abs(seconds - from) <= 1 {
+                staleAfterJump -= 1
+                return
+            }
+            staleAfterJump = 0
+            jumpFrom = nil
+        }
         currentSeconds = seconds
         displaySeconds = seconds
         videoBGM.update(at: seconds)
-        switch clips.step(at: seconds) {
-        case .jump(let start):
-            player.seek(
-                to: CMTime(seconds: start, preferredTimescale: 600), toleranceBefore: .zero,
-                toleranceAfter: .zero)
-        case .finish: player.pause()
-        case .keep, .leave: break
+        if joinCursor != nil {
+            advanceJoin(at: seconds)
+        } else {
+            switch clips.step(at: seconds) {
+            case .jump(let start):
+                jump(to: start)
+            case .finish:
+                player.pause()
+                videoBGM.endSequence()
+            case .keep, .leave: break
+            }
         }
         if let index = CueTimeline.index(at: seconds, in: utterances) {
             selectedUtteranceID = utterances[index].id
         } else {
             selectedUtteranceID = nil
-        }
-        let visible = Set(nearbyUtterances.map(\.id))
-        if TimelineFollow.shouldFollowPlayback(
-            browsing: !timelineFollowsPlayback,
-            currentID: selectedUtteranceID,
-            visibleIDs: visible
-        ) {
-            timelineFollowsPlayback = true
-            browseAnchorID = nil
         }
     }
 
@@ -753,6 +1153,31 @@ final class PlaybackSession {
         window.isReleasedWhenClosed = false
         presentWindow(window)
         utterancePanel = window
+    }
+
+    func showSummaryWindow() {
+        if let summaryPanel, summaryPanel.isVisible {
+            presentWindow(summaryPanel)
+            return
+        }
+        let hosting = NSHostingController(rootView: SummaryWindow(session: self))
+        let window = NSWindow(contentViewController: hosting)
+        window.title = "Summary"
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        window.setContentSize(NSSize(width: 640, height: 760))
+        window.minSize = NSSize(width: 420, height: 320)
+        window.isReleasedWhenClosed = false
+        if let summaryClosing {
+            NotificationCenter.default.removeObserver(summaryClosing)
+        }
+        summaryClosing = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification, object: window, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.summaryWindowIsOpen = false }
+        }
+        summaryPanel = window
+        summaryWindowIsOpen = true
+        presentWindow(window)
     }
 
     /// Watches the opened movie's end while looping: it starts again from its first frame at
@@ -775,6 +1200,9 @@ final class PlaybackSession {
     func restartLoop() {
         player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
         player.rate = playbackSpeed.rawValue
+        // Sequential playback starts the BGM over with the picture, so a loop is heard the way
+        // the first pass was (user, 2026-11-19).
+        videoBGM.restartForLoop()
         updateCue(at: 0)
     }
 
@@ -786,4 +1214,5 @@ final class PlaybackSession {
         timeObserver = nil
         clockObserver = nil
     }
+
 }
