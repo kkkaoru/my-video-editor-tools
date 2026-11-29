@@ -9,8 +9,15 @@ import TranscriptCore
 final class BGMLibraryModel {
     /// Runs `python -m replay.bgm_library add URL` and returns its exit status and output.
     typealias Downloader = @Sendable (String, URL) async -> (status: Int32, output: String)
+    /// Runs `add-channel`; the second argument is the length limit in minutes.
+    typealias ChannelDownloader =
+        @Sendable (String, Int, URL) async -> (
+            status: Int32, output: String
+        )
     static let volumeKey = "TranscriptViewer.bgmVolume"
     nonisolated static let defaultKey = "TranscriptViewer.defaultBGM"
+    /// Sixty minutes unless the person asks for another limit.
+    nonisolated static let defaultMaxMinutes = 60
 
     let root: URL?
     let player = AVPlayer()
@@ -46,6 +53,8 @@ final class BGMLibraryModel {
         }
     }
     var newURL = ""
+    /// Videos this long or longer stay out of a channel's registration.
+    var maxMinutes = BGMLibraryModel.defaultMaxMinutes
     private(set) var isAdding = false
     private(set) var addMessage = ""
     @ObservationIgnored var storeVolume: (Float) -> Void = {
@@ -59,6 +68,11 @@ final class BGMLibraryModel {
     @ObservationIgnored var defaultChanged: () -> Void = {}
     @ObservationIgnored var download: Downloader = { url, root in
         await BGMLibraryModel.runCheckoutDownloader(url, root, checkout: BGMLibraryModel.checkout)
+    }
+    @ObservationIgnored var downloadChannel: ChannelDownloader = { url, minutes, root in
+        await BGMLibraryModel.runCheckoutChannel(
+            url, minutes, root, checkout: BGMLibraryModel.checkout
+        )
     }
     @ObservationIgnored var reveal: (URL) -> Void = {
         NSWorkspace.shared.activateFileViewerSelecting([$0])
@@ -139,10 +153,18 @@ final class BGMLibraryModel {
 
     func copyPath(_ track: BGMTrack) { copy(track.audioURL.path(percentEncoded: false)) }
 
-    /// Saves one canonical YouTube URL through the repository's downloader, then reloads.
+    /// Saves the URL's video, or every video of its channel within the length limit.
     func add() async {
         let url = newURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let root, !url.isEmpty, !isAdding else { return }
+        if BGMLibrary.isChannelURL(url) {
+            await addChannel(url, root: root)
+        } else {
+            await addVideo(url, root: root)
+        }
+    }
+
+    private func addVideo(_ url: String, root: URL) async {
         isAdding = true
         addMessage = "保存中: \(url)"
         let result = await download(url, root)
@@ -153,6 +175,25 @@ final class BGMLibraryModel {
             addMessage = "保存しました"
         } else {
             addMessage = "保存できませんでした: \(result.output)"
+        }
+    }
+
+    /// Saves each video of a channel through `add`, leaving out the long ones, then reloads.
+    private func addChannel(_ url: String, root: URL) async {
+        guard maxMinutes > 0 else {
+            addMessage = "長さの上限が不正です: \(maxMinutes)"
+            return
+        }
+        isAdding = true
+        addMessage = "取得中: \(url)（\(maxMinutes)分以上は除外）"
+        let result = await downloadChannel(url, maxMinutes, root)
+        isAdding = false
+        reload()
+        if result.status == 0 {
+            newURL = ""
+            addMessage = "チャンネルを登録しました"
+        } else {
+            addMessage = "登録できませんでした: \(result.output)"
         }
     }
 
@@ -172,28 +213,93 @@ final class BGMLibraryModel {
             in: checkout, environment: ["PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"])
     }
 
+    /// The same locked Python, for a channel's whole listing at one length limit.
+    nonisolated static func runCheckoutChannel(
+        _ url: String, _ minutes: Int, _ root: URL, checkout: URL?
+    ) async -> (status: Int32, output: String) {
+        guard let checkout else { return (-1, "checkout not found") }
+        return await run(
+            checkout.appending(path: ".venv/bin/python"),
+            [
+                "-B", "-m", "replay.bgm_library", "add-channel", url,
+                "--max-minutes", String(minutes), "--root", root.path,
+            ],
+            in: checkout, environment: ["PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"])
+    }
+
     /// One checkout command without a shell; its output and errors come back together.
     nonisolated static func run(
         _ executable: URL, _ arguments: [String], in directory: URL, environment: [String: String]
     ) async -> (status: Int32, output: String) {
-        let process = Process()
-        process.executableURL = executable
-        process.arguments = arguments
-        process.currentDirectoryURL = directory
-        process.environment = environment
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-        // A run started from a shell must not stop on the terminal's stdin (SIGTTIN): ffmpeg
-        // reads keys from stdin, and a background process that reads a tty is stopped forever.
-        process.standardInput = FileHandle.nullDevice
-        do {
-            try process.run()
-        } catch {
-            return (-1, error.localizedDescription)
+        let child = Child(executable, arguments, in: directory, environment: environment)
+        if let failure = child.start() { return (-1, failure) }
+        return await child.collect()
+    }
+
+    /// The same, but a cancelled export ends its child instead of leaving it running on its own
+    /// with nothing on screen (user, 2026-11-23).
+    nonisolated static func runCancellable(
+        _ executable: URL, _ arguments: [String], in directory: URL, environment: [String: String]
+    ) async -> (status: Int32, output: String) {
+        let child = Child(executable, arguments, in: directory, environment: environment)
+        if let failure = child.start() { return (-1, failure) }
+        return await withTaskCancellationHandler {
+            await child.collect()
+        } onCancel: {
+            child.terminate()
         }
-        let data = await Task.detached { pipe.fileHandleForReading.readDataToEndOfFile() }.value
-        process.waitUntilExit()
-        return (process.terminationStatus, String(decoding: data, as: UTF8.self))
+    }
+
+    /// A child command and its pipe. The wait blocks, so it runs on a thread of its own: on the
+    /// cooperative pool it starved the task that drains the pipe, the child filled the pipe, and
+    /// both waited forever — an export that never finished with no CPU used (user, 2026-11-23).
+    private final class Child: @unchecked Sendable {
+        private let process = Process()
+        private let pipe = Pipe()
+
+        init(
+            _ executable: URL, _ arguments: [String], in directory: URL,
+            environment: [String: String]
+        ) {
+            process.executableURL = executable
+            process.arguments = arguments
+            process.currentDirectoryURL = directory
+            process.environment = environment
+            process.standardOutput = pipe
+            process.standardError = pipe
+            // A run started from a shell must not stop on the terminal's stdin (SIGTTIN): ffmpeg
+            // reads keys from stdin, and a background process that reads a tty is stopped forever.
+            process.standardInput = FileHandle.nullDevice
+        }
+
+        /// Starts it, or says why it could not start.
+        func start() -> String? {
+            do {
+                try process.run()
+            } catch {
+                return error.localizedDescription
+            }
+            return nil
+        }
+
+        /// Reads its output to the end and reaps it, off the cooperative pool.
+        func collect() async -> (status: Int32, output: String) {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let data = self.pipe.fileHandleForReading.readDataToEndOfFile()
+                    self.process.waitUntilExit()
+                    continuation.resume(
+                        returning: (
+                            self.process.terminationStatus,
+                            String(decoding: data, as: UTF8.self)
+                        ))
+                }
+            }
+        }
+
+        func terminate() {
+            guard process.isRunning else { return }
+            process.terminate()
+        }
     }
 }

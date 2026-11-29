@@ -939,6 +939,31 @@ def test_asr_prepares_runs_and_excludes_silence(tmp_path: Path) -> None:
     ]  # fmt: skip
 
 
+def test_asr_skips_a_recording_without_speech(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = configure(tmp_path)
+    clocked(path, tmp_path)
+    upstream(tmp_path, "separation")
+    monkeypatch.setattr(steps, "has_speech", lambda *_args, **_kwargs: False)
+    producers = Producers(tmp_path)
+
+    receipt = steps.execute("asr", path, run=producers)
+
+    prepared = tmp_path / "replay-123/asr-v1/prepared"
+    assert modules(producers) == [
+        "replay.metal_asr_config",
+        "replay.asr_context_streams",
+        "replay.asr_silence_exclude",
+        "replay.asr_hallucination",
+    ]
+    assert json.loads((prepared / "labels.json").read_text("utf-8")) == {
+        "summary": {"noSpeech": True},
+        "labels": [],
+    }
+    assert sorted(json.loads(receipt.read_text("utf-8"))["outputs"]) == ["labels", "mono"]
+
+
 def glossary_pipeline(tmp_path: Path, value: object) -> Path:
     path = configure(tmp_path)
     data = json.loads(path.read_text(encoding="utf-8"))

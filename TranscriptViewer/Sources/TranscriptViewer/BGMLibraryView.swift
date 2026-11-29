@@ -93,9 +93,13 @@ struct BGMLibraryView: View {
     var addForm: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                TextField("YouTube URL", text: $model.newURL)
+                TextField("YouTube URL（動画またはチャンネル）", text: $model.newURL)
                     .onSubmit(startAdding)
-                Button("保存", action: startAdding)
+                TextField("分", value: $model.maxMinutes, format: .number)
+                    .frame(width: 48)
+                    .accessibilityLabel("この長さ以上の動画は除外")
+                    .help("チャンネル URL のとき、この長さ以上の動画は登録しない")
+                Button("登録", action: startAdding)
                     .disabled(model.isAdding || model.root == nil)
             }
             Text(model.addMessage).font(.caption).foregroundStyle(.secondary)

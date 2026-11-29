@@ -337,15 +337,15 @@ enum CropCheck {
             ? [
                 ExportJoin.Piece(
                     movie: output, ranges: [ExportRange(start: 0, end: 1.5)], transition: nil,
-                    fadeSeconds: 0),
+                    fadeSeconds: 0, imageAnchor: .center),
                 ExportJoin.Piece(
                     movie: other, ranges: [ExportRange(start: 0, end: otherSeconds)],
-                    transition: .cut, fadeSeconds: 0),
+                    transition: .cut, fadeSeconds: 0, imageAnchor: .center),
             ]
             : [
                 ExportJoin.Piece(
                     movie: output, ranges: [ExportRange(start: 0, end: 1.5)], transition: nil,
-                    fadeSeconds: 0)
+                    fadeSeconds: 0, imageAnchor: .center)
             ]
         let joinJob = ExportJob(
             movie: output, plan: nil,

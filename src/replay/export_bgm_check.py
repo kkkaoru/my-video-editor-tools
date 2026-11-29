@@ -36,6 +36,9 @@ HOP_SECONDS = 2.0
 STEP = 16
 # The smallest fitted scale that counts as a signal being audible in the export.
 AUDIBLE = 0.1
+# The smallest share of its track a bed may sit at and still be under the export, when the
+# export records no gain to compare against: -46 dB, quieter than any mixed bed.
+SCALE_FLOOR = 0.005
 # A source bed fitted at this scale or more is still in the export at full level.
 PRESENT = 0.3
 # Seconds the bed's measured position may drift from the export's own clock.
@@ -163,6 +166,7 @@ def judge(
     expect_bgm: bool = False,
     loop: float | None = None,
     bed_start: float | None = None,
+    bed_gain: float | None = None,
 ) -> tuple[bool, list[str]]:
     """Whether the export holds one music bed, and one line of evidence per window.
 
@@ -183,6 +187,11 @@ def judge(
     starts = list(range(0, max(0, len(export) - window), hop))
     if len(export) >= window and starts[-1:] != [len(export) - window]:
         starts.append(len(export) - window)
+    # With the bed's place recorded the library is taken from the export's own clock instead of
+    # searched for, so a bed mixed at the configured level is measured rather than lost under the
+    # fixed AUDIBLE scale: an automatic -18 dB bed sits at about 0.02 of its track (user,
+    # 2026-11-28).
+    placed = bed_start is not None and loop is not None
     for start in starts:
         if not speech_free(start / RATE, (start + window) / RATE, cues):
             continue
@@ -213,10 +222,13 @@ def judge(
             f" source_at={source_lag / RATE:.2f}s"
             + (f" bed_at={bed / RATE:.2f}s match={bed_match:+.2f}" if bed is not None else "")
         )
-    if not fits:
+    if not fits and not placed:
+        if expect_bgm:
+            # An export told to carry the BGM, with nothing measured, is not evidence of a bed.
+            return False, ["no window to judge the BGM the export was told to mix"]
         return True, ["no speech-free window to judge"]
     doubled = [index for index, (a, b) in enumerate(fits) if a > PRESENT and b > AUDIBLE]
-    heard = [index for index, (_, b) in enumerate(fits) if b > AUDIBLE]
+    heard = [index for index, (_, b) in enumerate(fits) if abs(b) > AUDIBLE]
     lines.append(
         f"windows={len(fits)} doubled={len(doubled)}"
         + (f" at {[lines[index].split()[0] for index in doubled]}" if doubled else "")
@@ -230,14 +242,52 @@ def judge(
         off = misplaced(export, library, bed_start, loop)
         if off:
             return False, lines + [off]
-    else:
-        restarted = restarts(export, positions, window, loop)
-        if restarted:
-            return False, lines + restarted
+        # One bed, one level: the whole export projected onto the loop where its clock puts it is
+        # the bed's own level, because the voice is not the bed and averages out of the
+        # projection (user, 2026-11-28).
+        scale = bed_scale(export, library, bed_start, loop)
+        if expect_bgm:
+            if scale is None:
+                return False, lines + ["no window to judge the BGM the export was told to mix"]
+            if bed_gain:
+                if not 0.5 * bed_gain <= abs(scale) <= 2 * bed_gain:
+                    return False, lines + [
+                        f"the bed is mixed at {abs(scale):.3f} of the track, not the"
+                        f" {bed_gain:.3f} it was configured with"
+                    ]
+            elif abs(scale) < SCALE_FLOOR:
+                lines.append("no library BGM heard under the export")
+                return False, lines
+        if scale is not None:
+            lines.append(f"bed={abs(scale):.3f} of the track")
+        return True, lines
+    restarted = restarts(export, positions, window, loop)
+    if restarted:
+        return False, lines + restarted
     if expect_bgm and not heard:
         lines.append("no library BGM heard under the export")
         return False, lines
     return True, lines
+
+
+def bed_scale(
+    export: NDArray[np.float32],
+    library: NDArray[np.float32],
+    start: float,
+    length: float,
+) -> float | None:
+    """How much of the library at the recorded place the whole export carries.
+
+    The bed is one signal under the export and the voice is not it: projecting the export onto
+    the loop at the offset its clock gives measures the bed's level without needing the voice's
+    own alignment, which a window under speech cannot give (user, 2026-11-28).
+    """
+    first = int(round(start * RATE))
+    size = int(round(length * RATE))
+    if size <= 0 or first < 0 or first + size > len(library) or len(export) < size:
+        return None
+    clock = np.resize(library[first : first + size].astype(np.float64), len(export))
+    return float(np.dot(export, clock) / np.dot(clock, clock))
 
 
 def misplaced(
@@ -375,6 +425,12 @@ def bed_start_of(export: Path) -> float | None:
     return float(start) if isinstance(start, (int, float)) and start >= 0 else None
 
 
+def bed_gain_of(export: Path) -> float | None:
+    """The bed's gain the app recorded for the export, as the level the export was mixed at."""
+    gain = _mark(export).get("gain")
+    return float(gain) if isinstance(gain, (int, float)) and gain > 0 else None
+
+
 def _mark(export: Path) -> dict[str, object]:
     mark = export.with_suffix(".bgm.json")
     if not mark.is_file():
@@ -427,6 +483,7 @@ def main(argv: list[str] | None = None) -> int:
         expect_bgm=arguments.expect_bgm,
         loop=loop_of(arguments.export),
         bed_start=bed_start_of(arguments.export),
+        bed_gain=bed_gain_of(arguments.export),
     )
     for line in lines:
         print(line)

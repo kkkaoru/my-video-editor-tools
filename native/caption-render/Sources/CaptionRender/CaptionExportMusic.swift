@@ -15,16 +15,52 @@ public struct CaptionExportMusic: Equatable, Sendable {
   /// Where in that loop this export starts, in seconds: a join's elapsed time, so the bed keeps
   /// its place across a piece switch instead of beginning the loop again.
   public let from: Double
+  /// Where the track itself starts, in seconds: its volume-free opening is skipped, and the loop
+  /// is chosen from there on (user, 2026-11-23).
+  public let start: Double
+  /// Repeats the loop under the movie (default on); off plays the track once and leaves the rest
+  /// of the movie without it.
+  public let loops: Bool
+  /// Per output segment, in the export's own segment order: whether the bed sounds during that
+  /// segment and how long it takes to come in and go out at that segment's edges. Empty leaves
+  /// the bed at one gain throughout (user, 2026-11-26).
+  public var segments: [CaptionExportMusicSegment]
 
   public init(
     file: URL, gain: Float, compressorEnabled: Bool = true, fit: CaptionExportMusicFit? = nil,
-    from: Double = 0
+    from: Double = 0, start: Double = 0, loops: Bool = true,
+    segments: [CaptionExportMusicSegment] = []
   ) {
     self.file = file
     self.gain = gain
     self.compressorEnabled = compressorEnabled
     self.fit = fit
     self.from = from
+    self.start = start
+    self.loops = loops
+    self.segments = segments
+  }
+
+  /// The same music with the loop on or off (the export bar's switch).
+  public func looping(_ loops: Bool) -> CaptionExportMusic {
+    CaptionExportMusic(
+      file: file, gain: gain, compressorEnabled: compressorEnabled, fit: fit, from: from,
+      start: start, loops: loops, segments: segments)
+  }
+
+  /// The same music at another gain, so a cut group's own level is what it is written at
+  /// (user, 2026-11-29).
+  public func withGain(_ gain: Float) -> CaptionExportMusic {
+    CaptionExportMusic(
+      file: file, gain: gain, compressorEnabled: compressorEnabled, fit: fit, from: from,
+      start: start, loops: loops, segments: segments)
+  }
+
+  /// The same music with its per-segment bed settings.
+  public func segmenting(_ segments: [CaptionExportMusicSegment]) -> CaptionExportMusic {
+    var music = self
+    music.segments = segments
+    return music
   }
 
   /// The same music with the loop `seconds` of it must wrap within: one fit for a whole join.
@@ -32,14 +68,37 @@ public struct CaptionExportMusic: Equatable, Sendable {
     guard fit == nil else { return self }
     return CaptionExportMusic(
       file: file, gain: gain, compressorEnabled: compressorEnabled,
-      fit: try await MusicLoopFit.fit(self, seconds: seconds), from: from)
+      fit: try await MusicLoopFit.fit(self, seconds: seconds), from: from, start: start,
+      loops: loops, segments: segments)
   }
 
   /// The same music starting `seconds` into its loop.
   public func starting(at seconds: Double) -> CaptionExportMusic {
     CaptionExportMusic(
-      file: file, gain: gain, compressorEnabled: compressorEnabled, fit: fit, from: seconds)
+      file: file, gain: gain, compressorEnabled: compressorEnabled, fit: fit, from: seconds,
+      start: start, loops: loops, segments: segments)
   }
+}
+
+/// One output segment's bed: whether the BGM sounds during it, how loud it is, and the seconds it
+/// takes to go out at the segment's end and come back in at the segment's start. Zero fade is a
+/// hard edge (user, 2026-11-26).
+public struct CaptionExportMusicSegment: Codable, Equatable, Sendable {
+  public let muted: Bool
+  /// The bed's level while it sounds, 0...1, so a segment can sit under the speech.
+  public let level: Double
+  public let fadeIn: Double
+  public let fadeOut: Double
+
+  public init(muted: Bool = false, level: Double = 1, fadeIn: Double = 0, fadeOut: Double = 0) {
+    self.muted = muted
+    self.level = min(max(level, 0), 1)
+    self.fadeIn = max(0, fadeIn)
+    self.fadeOut = max(0, fadeOut)
+  }
+
+  /// The bed's gain during this segment.
+  public var gain: Float { muted ? 0 : Float(level) }
 }
 
 /// Margin-aware sidechain compressor that keeps the BGM rock-steady during normal speech and
@@ -426,21 +485,25 @@ enum MusicLoopFit {
         "\(music.file.lastPathComponent) is too short to loop under \(seconds) seconds")
     }
     let samples = try await samples(music.file)
-    let track = Double(samples.count) / Double(rate)
+    let head = min(max(0, music.start), Double(samples.count) / Double(rate))
+    let opening = samples.count - Int((head * Double(rate)).rounded())
+    let body = head > 0 && opening > 0 ? Array(samples.suffix(opening)) : samples
+    let track = Double(body.count) / Double(rate)
     // A track that covers the movie plays through once: no seam, and no part of it heard again
     // and again, which is what a loop shorter than the movie sounds like (user, 2026-11-21).
     if track >= seconds {
-      return CaptionExportMusicFit(start: 0, length: seconds, similarity: 1)
+      return CaptionExportMusicFit(start: head, length: seconds, similarity: 1)
     }
     // A track the movie outlasts repeats whole, so one phrase of it is not what the movie hears.
     if track <= wholeTrackLoop {
-      return CaptionExportMusicFit(start: 0, length: track, similarity: 1)
+      return CaptionExportMusicFit(start: head, length: track, similarity: 1)
     }
-    guard let found = fit(features: features(samples), seconds: seconds) else {
+    guard let found = fit(features: features(body), seconds: seconds) else {
       throw CaptionRenderError.invalid(
         "\(music.file.lastPathComponent) is too short to loop under \(seconds) seconds")
     }
-    return found
+    return CaptionExportMusicFit(
+      start: head + found.start, length: found.length, similarity: found.similarity)
   }
 
   /// Renders the BGM under `seconds` to `file` at the music's gain: the fitted part, whose first
@@ -463,9 +526,10 @@ enum MusicLoopFit {
         withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
     else { throw CaptionRenderError.unavailable("Cannot compose the BGM") }
     let channels = CaptionExport.audioChannels
-    let count = Int((fit.length * Double(scale)).rounded())
+    let requested = Int((fit.length * Double(scale)).rounded())
+    var count = requested
     let folded = Int((seam * Double(scale)).rounded())
-    guard count > folded * 2 else {
+    guard requested > folded * 2 else {
       throw CaptionRenderError.invalid(
         "\(music.file.lastPathComponent) has no loop of \(fit.length) seconds")
     }
@@ -473,7 +537,7 @@ enum MusicLoopFit {
     // repeats as written: a whole-track loop and a track played through once both end there
     // (user, 2026-11-21).
     let available = (try? await asset.load(.duration).seconds).map { $0 - fit.start } ?? .infinity
-    let foldable = available >= fit.length + seam + 0.05
+    var foldable = available >= fit.length + seam + 0.05
     // The part and the sound just past it: the fold's second half, and what the loop runs on into.
     let total = foldable ? fit.length + seam + 0.05 : fit.length
     try track.insertTimeRange(
@@ -491,9 +555,16 @@ enum MusicLoopFit {
       stream += try floats(of: sample)
     }
     try CaptionExport.readerFinished(reader)
-    guard stream.count >= (count + (foldable ? folded : 0)) * channels else {
+    // A decoder returns a few frames fewer than the range asked for, because the encoder's
+    // priming and padding are trimmed: the loop is what the track actually holds, so the fold
+    // goes first and then the loop's own tail, rather than the export failing on a few frames
+    // (user, 2026-11-23).
+    let frames = stream.count / channels
+    if frames < count + folded { foldable = false }
+    count = min(count, frames)
+    guard count > folded * 2 else {
       throw CaptionRenderError.unavailable(
-        "The BGM ended before the loop: \(stream.count / channels) of \(count + folded)")
+        "The BGM ended before the loop: \(frames) of \(requested)")
     }
     guard
       let format = AVAudioFormat(
@@ -520,6 +591,8 @@ enum MusicLoopFit {
         AVNumberOfChannelsKey: channels, AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true,
       ])
     var remaining = Int((seconds * Double(scale)).rounded())
+    // Off, the track sounds once and the movie's rest is heard without it.
+    if !music.loops { remaining = min(remaining, count) }
     // A joined piece begins where the join has got to in the loop, so the bed carries on across
     // the switch instead of sounding the loop's start again (user, 2026-11-21).
     var cursor = Int((from * Double(scale)).rounded()) % count
@@ -560,7 +633,8 @@ enum MusicLoopFit {
   /// the composition's reading: a track holds its asset weakly.
   static func mix(
     loop: AVURLAsset, total: CMTime, voice: AVMutableCompositionTrack,
-    segments: [CaptionExportSegment], rate: Int, into composition: AVMutableComposition
+    segments: [CaptionExportSegment], rate: Int, into composition: AVMutableComposition,
+    bed: [CaptionExportMusicSegment] = []
   ) async throws -> (tracks: [AVCompositionTrack], audioMix: AVAudioMix) {
     guard
       let source = try await loop.loadTracks(withMediaType: .audio).first,
@@ -586,7 +660,87 @@ enum MusicLoopFit {
         timeRange: CMTimeRange(start: time(join), duration: time(fade)))
     }
     let audioMix = AVMutableAudioMix()
-    audioMix.inputParameters = [speech]
+    let music = AVMutableAudioMixInputParameters(track: track)
+    bedGains(bed, segments: segments, rate: rate, into: music)
+    audioMix.inputParameters = [speech, music]
     return ([track], audioMix)
+  }
+
+  /// Writes the bed's per-segment gains onto `params`: silent through the segments marked off,
+  /// back on at the next one, each segment using its own fade lengths at its start and end. A
+  /// fade of zero is a hard edge, so the export sounds what the settings say (user, 2026-11-26).
+  static func bedGains(
+    _ bed: [CaptionExportMusicSegment], segments: [CaptionExportSegment], rate: Int,
+    into params: AVMutableAudioMixInputParameters
+  ) {
+    let scale = Int32(CaptionExport.audioRate)
+    func time(_ value: Double) -> CMTime { CMTime(seconds: value, preferredTimescale: scale) }
+    for step in bedSchedule(bed, segments: segments, rate: rate) {
+      if let from = step.rampFrom {
+        params.setVolumeRamp(
+          fromStartVolume: from, toEndVolume: step.volume,
+          timeRange: CMTimeRange(start: time(step.time), duration: time(step.rampLength)))
+      } else {
+        params.setVolume(step.volume, at: time(step.time))
+      }
+    }
+  }
+
+  /// One change in the bed's gain: where it happens, the gain it reaches, and, when it is a fade,
+  /// the gain it starts from and how long it takes.
+  struct BedGain: Equatable {
+    public let time: Double
+    public let volume: Float
+    public let rampFrom: Float?
+    public let rampLength: Double
+  }
+
+  /// The bed's gain changes for `segments`, in time order: the first segment's gain at zero, then
+  /// a step or a fade at each join whose gain differs. A fade of zero stays a hard edge, so "no
+  /// fade" means exactly that.
+  static func bedSchedule(
+    _ bed: [CaptionExportMusicSegment], segments: [CaptionExportSegment], rate: Int
+  ) -> [BedGain] {
+    guard !segments.isEmpty else { return [] }
+    let starts = segments.map { Double($0.outputFrame) / Double(rate) }
+    let lengths = segments.map { Double($0.endFrame - $0.startFrame) / Double(rate) }
+    // A setting shorter than the export leaves the remaining segments as they were (on).
+    let settings = (0..<segments.count).map { index in
+      index < bed.count ? bed[index] : CaptionExportMusicSegment()
+    }
+    var schedule: [BedGain] = []
+    // The movie's own start and end are a segment's start and end too: their fades are heard
+    // there, not only at the joins between segments (user, 2026-11-26).
+    let first = settings[0]
+    let firstFade = min(first.fadeIn, lengths[0])
+    if first.gain > 0, firstFade > 0 {
+      schedule.append(BedGain(time: 0, volume: first.gain, rampFrom: 0, rampLength: firstFade))
+    } else {
+      schedule.append(BedGain(time: 0, volume: first.gain, rampFrom: nil, rampLength: 0))
+    }
+    for index in 1..<settings.count {
+      let before = settings[index - 1].gain
+      let after = settings[index].gain
+      guard before != after else { continue }
+      let join = starts[index]
+      let out = min(settings[index - 1].fadeOut, lengths[index - 1])
+      let into = min(settings[index].fadeIn, lengths[index])
+      guard out + into > 0 else {
+        schedule.append(BedGain(time: join, volume: after, rampFrom: nil, rampLength: 0))
+        continue
+      }
+      schedule.append(
+        BedGain(
+          time: max(0, join - out), volume: after, rampFrom: before, rampLength: out + into))
+    }
+    let last = settings[settings.count - 1]
+    let lastFade = min(last.fadeOut, lengths[lengths.count - 1])
+    if last.gain > 0, lastFade > 0 {
+      let end = starts[starts.count - 1] + lengths[lengths.count - 1]
+      schedule.append(
+        BedGain(time: max(0, end - lastFade), volume: 0, rampFrom: last.gain,
+          rampLength: lastFade))
+    }
+    return schedule
   }
 }

@@ -285,10 +285,37 @@ def test_boxes_are_filled_frames_keep_their_pts_and_the_copy_is_reused(
         )
 
 
+def test_a_missing_copy_is_made_again_and_its_stale_record_set_aside(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = movie(tmp_path)
+
+    def inpainter(directory: Path, *, checkpoint_sha: str, architecture_sha: str) -> Flat:
+        return Flat()
+
+    monkeypatch.setattr("replay.source_comment_clean.subtitle_sttn.Inpainter", inpainter)
+    monkeypatch.setattr(gpu_lease, "root", lambda: tmp_path / "leases")
+    output = tmp_path / "clean" / source.name
+    first = clean.prepared(
+        source, output, sttn=STTN, ffmpeg="ffmpeg", ffprobe="ffprobe", lease="youtube-x"
+    )
+    record_path = tmp_path / "clean" / "comment-clean.json"
+    made = record_path.read_text(encoding="utf-8")
+    output.unlink()
+    again = clean.prepared(
+        source, output, sttn=STTN, ffmpeg="ffmpeg", ffprobe="ffprobe", lease="youtube-x"
+    )
+    assert (first, again) == (output, output)
+    assert output.is_file()
+    rebuilt = json.loads(record_path.read_text(encoding="utf-8"))
+    assert rebuilt["outputSHA256"] == sha256(output)
+    aside = sorted((tmp_path / "clean").glob("comment-clean.json.superseded-*"))
+    assert [json.loads(path.read_text(encoding="utf-8")) for path in aside] == [json.loads(made)]
+
+
 def rendered(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boxes: list[list[clean.Box]] | None
 ) -> tuple[Path, Path, list[list[clean.Box]], list[str]]:
-    """A 20-frame-chunk render of the test movie; (source, output, boxes, GPU events)."""
     source = movie(tmp_path)
     events: list[str] = []
 

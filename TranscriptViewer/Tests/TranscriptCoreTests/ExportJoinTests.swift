@@ -151,6 +151,36 @@ struct ExportJoinTests {
                 "xfade=transition=fade"))
     }
 
+    /// A link carries its own animation for the boundary in front of it, and follows the group it
+    /// sits in when it makes none (user, 2026-11-23).
+    @Test func aLinkChoosesItsOwnTransition() {
+        var fading = LinkedGroup.movie(other, group: "1")
+        fading.transition = .fadeThroughBlack
+        fading.fadeSeconds = 1.1
+        let groups = [
+            group("1", [(0, 5)]),
+            ExportGroup(
+                name: "2", items: [.range(ExportRange(start: 10, end: 12)), .link(fading)],
+                transition: .cut),
+        ]
+        let pieces = ExportJoin.pieces(
+            groups: groups, movie: open,
+            linkedRanges: { _, _ in [ExportRange(start: 3, end: 9)] })
+        #expect(pieces.map(\.transition) == [nil, .cut, .fadeThroughBlack])
+        #expect(pieces.map(\.fadeSeconds) == [0.5, 0.5, 1.1])
+        // With no choice of its own, the link follows its group's animation and length.
+        let plain = ExportGroup(
+            name: "2",
+            items: [
+                .range(ExportRange(start: 10, end: 12)), .link(.movie(other, group: "1")),
+            ], transition: .fade, fadeSeconds: 0.9)
+        let following = ExportJoin.pieces(
+            groups: [group("1", [(0, 5)]), plain], movie: open,
+            linkedRanges: { _, _ in [ExportRange(start: 3, end: 9)] })
+        #expect(following.map(\.transition) == [nil, .fade, .fade])
+        #expect(following.map(\.fadeSeconds) == [0.5, 0.9, 0.9])
+    }
+
     /// Each interval carries its own animation, not the group (user, 2026-11-20, goal 7): the
     /// range after a fade fades even when its group cuts, and a range with no choice follows
     /// the group.

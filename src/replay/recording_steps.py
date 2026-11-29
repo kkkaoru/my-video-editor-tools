@@ -66,6 +66,7 @@ from replay.code_dependency_inventory import capture
 from replay.core import ReplayError
 from replay.edit_completion import load_config
 from replay.recordings import record
+from replay.speech_presence import has_speech
 from replay.stages import Stage, execution_lock
 from replay.workflow import load_stages
 
@@ -863,6 +864,12 @@ def speaker_gate(pipeline: Pipeline, run: Runner, vocals: Path) -> dict[str, obj
     return {"speakerGate": pin(receipt)}
 
 
+def asr_ffmpeg(config: Path) -> str:
+    """The ffmpeg the ASR configuration names, so the speech measure uses the same decoder."""
+    settings = record(json.loads(config.read_text(encoding="utf-8")))
+    return str(record(settings["ffmpeg"])["path"])
+
+
 def asr(pipeline: Pipeline, run: Runner) -> dict[str, object]:
     work, log = pipeline.work, pipeline.logs / "asr.log"
     root = work / "asr-v1"
@@ -872,6 +879,21 @@ def asr(pipeline: Pipeline, run: Runner) -> dict[str, object]:
         root.mkdir(mode=0o700, exist_ok=True)
         reference = str(pipeline.reference("asrConfig"))
         run(module(pipeline, "metal_asr_config", reference, str(plan), str(config)), log)
+    vocals = separated_voice(work)
+    if not has_speech(vocals, ffmpeg=asr_ffmpeg(config)):
+        # Nothing to recognize: a decoded mono beside empty labels keeps every consumer's input
+        # defined, where running the model over silence would spend GPU minutes to find nothing.
+        prepared.mkdir(mode=0o700, exist_ok=True)
+        mono = prepared / "mono.wav"
+        if not mono.exists():
+            run(module(pipeline, "asr_context_streams", "mono", str(vocals),
+                       asr_ffmpeg(config), str(mono),
+                       str(prepared / "mono-receipt.json")), log)  # fmt: skip
+        (prepared / "labels.json").write_text(
+            json.dumps({"summary": {"noSpeech": True}, "labels": []}, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        return silence_excluded(pipeline, run, prepared, log)
     if ASR_METHOD == "context-streams":
         recognized(pipeline, run, config, prepared, log)
         return warped_times(

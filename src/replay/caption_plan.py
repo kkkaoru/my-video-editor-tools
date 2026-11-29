@@ -64,6 +64,7 @@ SAFE_VERTICAL_KEYS = frozenset({"safeTop", "safeBottom"})  # likewise; optional
 SAFE_KEYS = SAFE_SIDE_KEYS | SAFE_VERTICAL_KEYS
 # The caption logic that wrote the plan (``replay.caption_revision``); absent means 0.
 REVISION_KEY, REVISION = "captionRevision", 7
+PRESET_SUFFIX = ".subtitle-preset.json"  # a Viewer's subtitle preset, beside the movie
 WHITE, BLACK = "#FFFFFF", "#000000"
 SPEAKERS_VERSION = 2  # several speakers (``docs/caption-plan.md`` "Multiple speakers")
 SPEAKER_KEYS = frozenset({"id", "name", "colorTop", "colorBottom", "laneX"})
@@ -138,6 +139,22 @@ def dressed(value: object, fill: object) -> dict[str, object]:
     if not isinstance(fill, str) or COLOUR.fullmatch(fill) is None:
         raise ReplayError("A caption fill must be a #RRGGBB colour")
     return {**data, "gradientTop": fill, "gradientBottom": fill}
+
+
+def preset_style(movie: Path) -> dict[str, object] | None:
+    """The style a Viewer's subtitle preset stores beside ``movie``
+    (``<stem>.subtitle-preset.json``), validated like a plan style; None when the movie names no
+    preset (style 20 is drawn). The preset is the user's explicit choice, so it replaces the
+    recording's style and its ``video-config.json`` fill (user, 2026-11-23)."""
+    path = movie.with_name(f"{movie.stem}{PRESET_SUFFIX}")
+    if not path.exists():
+        return None
+    data = read_json(path)
+    if data.get("version") != 1:
+        raise ReplayError(f"{path.name} is not a version-1 subtitle preset")
+    if not isinstance(data.get("preset"), str) or not data["preset"]:
+        raise ReplayError(f"{path.name} names no preset")
+    return style(data.get("style"))
 
 
 def title(value: object) -> dict[str, object]:
@@ -579,6 +596,9 @@ def build(
         "style": common, "titles": titles, "nameplate": plate,
         **margins(width, height),
     })  # fmt: skip
+    preset = preset_style(movie)
+    if preset is not None:
+        plan = validate({**plan, "style": preset})
     return plan, icon
 
 

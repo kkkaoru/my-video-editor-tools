@@ -43,6 +43,54 @@ public struct CaptionExportReport: Codable, Equatable, Sendable {
 }
 
 /// A stand-in image drawn in the caption column when no caption is on screen.
+/// How a stand-in image comes in when its window opens (user, 2026-11-23).
+public enum CaptionStandInAnimation: String, Sendable {
+  case none, fade, slide, scale
+}
+
+/// The shape an animation's progress takes between its start and its end (user, 2026-11-29):
+/// `linear` is the straight ramp every animation played before easing was chosen, so a clip with
+/// no easing recorded draws exactly as it did.
+public enum CaptionStandInEasing: String, Sendable, CaseIterable {
+  case linear
+  case sineIn, sineOut, sineInOut
+  case quadIn, quadOut, quadInOut
+  case cubicIn, cubicOut, cubicInOut
+  case quartIn, quartOut, quartInOut
+  case quintIn, quintOut, quintInOut
+  case expoIn, expoOut, expoInOut
+
+  /// Where the animation is at `t` of its length (0 its start, 1 its end). The ends are exact:
+  /// a curve that stopped a hair short would leave the picture a hair off its place.
+  public func eased(_ t: Double) -> Double {
+    let t = min(1, max(0, t))
+    guard t > 0 else { return 0 }
+    guard t < 1 else { return 1 }
+    switch self {
+    case .linear: return t
+    case .sineIn: return 1 - cos(t * .pi / 2)
+    case .sineOut: return sin(t * .pi / 2)
+    case .sineInOut: return -(cos(.pi * t) - 1) / 2
+    case .quadIn: return t * t
+    case .quadOut: return 1 - (1 - t) * (1 - t)
+    case .quadInOut: return t < 0.5 ? 2 * t * t : 1 - pow(-2 * t + 2, 2) / 2
+    case .cubicIn: return t * t * t
+    case .cubicOut: return 1 - pow(1 - t, 3)
+    case .cubicInOut: return t < 0.5 ? 4 * t * t * t : 1 - pow(-2 * t + 2, 3) / 2
+    case .quartIn: return t * t * t * t
+    case .quartOut: return 1 - pow(1 - t, 4)
+    case .quartInOut: return t < 0.5 ? 8 * t * t * t * t : 1 - pow(-2 * t + 2, 4) / 2
+    case .quintIn: return t * t * t * t * t
+    case .quintOut: return 1 - pow(1 - t, 5)
+    case .quintInOut: return t < 0.5 ? 16 * t * t * t * t * t : 1 - pow(-2 * t + 2, 5) / 2
+    case .expoIn: return t == 0 ? 0 : pow(2, 10 * t - 10)
+    case .expoOut: return t == 1 ? 1 : 1 - pow(2, -10 * t)
+    case .expoInOut:
+      return t < 0.5 ? pow(2, 20 * t - 10) / 2 : (2 - pow(2, -20 * t + 10)) / 2
+    }
+  }
+}
+
 public struct CaptionExportStandIn: @unchecked Sendable {
   public let image: CGImage
   public let slot: CGRect
@@ -50,17 +98,39 @@ public struct CaptionExportStandIn: @unchecked Sendable {
   /// Windows where caption titles are hidden while the stand-in is shown (speaker underlay stays).
   public let hiddenCaptionWindows: [(start: Int, end: Int)]
   public let fadeSeconds: Double
+  /// The entry animation, and how long it takes.
+  public let animation: CaptionStandInAnimation
+  public let animationSeconds: Double
+  /// The exit animation: it plays over the last `exitSeconds` of the window.
+  public let exitAnimation: CaptionStandInAnimation
+  public let exitSeconds: Double
+  /// How long the picture takes to fade away after its window ends.
+  public let exitFadeSeconds: Double
+  /// The shapes the entry and exit ramps take (user, 2026-11-29).
+  public let easing: CaptionStandInEasing
+  public let exitEasing: CaptionStandInEasing
 
   public init(
     image: CGImage, slot: CGRect, windows: [(start: Int, end: Int)] = [],
     hiddenCaptionWindows: [(start: Int, end: Int)] = [],
-    fadeSeconds: Double = 0.35
+    fadeSeconds: Double = 0.35,
+    animation: CaptionStandInAnimation = .none, animationSeconds: Double = 0.3,
+    exitAnimation: CaptionStandInAnimation = .none, exitSeconds: Double? = nil,
+    exitFadeSeconds: Double? = nil,
+    easing: CaptionStandInEasing = .linear, exitEasing: CaptionStandInEasing = .linear
   ) {
     self.image = image
     self.slot = slot
     self.windows = windows
     self.hiddenCaptionWindows = hiddenCaptionWindows
     self.fadeSeconds = fadeSeconds
+    self.animation = animation
+    self.animationSeconds = animationSeconds
+    self.exitAnimation = exitAnimation
+    self.exitSeconds = exitSeconds ?? animationSeconds
+    self.exitFadeSeconds = exitFadeSeconds ?? fadeSeconds
+    self.easing = easing
+    self.exitEasing = exitEasing
   }
 }
 
@@ -133,11 +203,13 @@ public enum CaptionExport {
   ///   - progress: called with (frames written, frames in total) after each frame.
   public static func export(
     movie: URL, plan: CaptionPlan?, ranges: [CaptionExportRange]?, layout: CaptionLayout? = nil,
-    faces: CaptionFaces? = nil, fill: CaptionFill? = nil, shadow: CaptionShadow? = nil,
+    faces: CaptionFaces? = nil, style: MotionCaptionStyle? = nil, fill: CaptionFill? = nil,
+    shadow: CaptionShadow? = nil,
     speakerFills: [String: CaptionFill] = [:],
     nameplate: MotionCaptionBitmap? = nil, iconless: MotionCaptionBitmap? = nil,
     spanIcons: [CaptionSpanIcon] = [],
-    standIn: CaptionExportStandIn? = nil, countdown: CaptionExportCountdown? = nil,
+    standIn: CaptionExportStandIn? = nil, standIns: [CaptionExportStandIn] = [],
+    countdown: CaptionExportCountdown? = nil,
     output: URL,
     codec: CaptionVideoCodec = .h264, allowBurned: Bool = false, music: CaptionExportMusic? = nil,
     maxShortEdge: Int? = nil, crop: CaptionCropRect? = nil,
@@ -187,9 +259,11 @@ public enum CaptionExport {
         ? resolved
         : try resolved.scaled(toWidth: captionCanvas.width, height: captionCanvas.height)
       let targetShadow = captionCanvas == canvas ? shadow : shadow?.scaled(by: factor)
+      let targetStyle =
+        captionCanvas == canvas ? style : style.map { $0.scaled(by: factor) }
       var overlay = try CaptionOverlay(
-        plan: targetPlan, layout: nil, faces: nil, fill: fill, shadow: targetShadow,
-        speakerFills: speakerFills)
+        plan: targetPlan, layout: nil, faces: nil, style: targetStyle, fill: fill,
+        shadow: targetShadow, speakerFills: speakerFills)
       overlay.spanIcons =
         captionCanvas == canvas
         ? spanIcons
@@ -225,7 +299,22 @@ public enum CaptionExport {
             x: item.slot.origin.x * overlayFactor, y: item.slot.origin.y * overlayFactor,
             width: item.slot.width * overlayFactor, height: item.slot.height * overlayFactor),
           windows: item.windows, hiddenCaptionWindows: item.hiddenCaptionWindows,
-          fadeSeconds: item.fadeSeconds)
+          fadeSeconds: item.fadeSeconds, animation: item.animation,
+          animationSeconds: item.animationSeconds, exitAnimation: item.exitAnimation,
+          exitFadeSeconds: item.exitFadeSeconds)
+    }
+    let scaledStandIns = standIns.map { item in
+      outputCanvas == canvas
+        ? item
+        : CaptionExportStandIn(
+          image: item.image,
+          slot: CGRect(
+            x: item.slot.origin.x * overlayFactor, y: item.slot.origin.y * overlayFactor,
+            width: item.slot.width * overlayFactor, height: item.slot.height * overlayFactor),
+          windows: item.windows, hiddenCaptionWindows: item.hiddenCaptionWindows,
+          fadeSeconds: item.fadeSeconds, animation: item.animation,
+          animationSeconds: item.animationSeconds, exitAnimation: item.exitAnimation,
+          exitFadeSeconds: item.exitFadeSeconds)
     }
     let scaledCountdown = countdown.map { item in
       outputCanvas == canvas
@@ -247,7 +336,8 @@ public enum CaptionExport {
       let frames = try await write(
         source, segments: segments, sourceCanvas: canvas, outputCanvas: outputCanvas,
         captionCanvas: captionCanvas, crop: crop,
-        captions: &captions, standIn: scaledStandIn, countdown: scaledCountdown,
+        captions: &captions, standIn: scaledStandIn, standIns: scaledStandIns,
+        countdown: scaledCountdown,
         to: staging,
         codec: codec, music: music.flatMap { chosen in fit.map { (chosen, $0) } },
         progress: progress)
@@ -319,6 +409,20 @@ public enum CaptionExport {
       frame - segment.outputFrame < segment.endFrame - segment.startFrame
     else { return nil }
     return segment.startFrame + frame - segment.outputFrame
+  }
+
+  /// How far through its exit the picture is at `delivery`: the last `span` frames of the window
+  /// ramp to nothing when the stand-in has an exit animation, and stay whole otherwise.
+  static func standInExitProgress(
+    delivery: Int, window: (start: Int, end: Int), span: Double,
+    exitAnimation: CaptionStandInAnimation, easing: CaptionStandInEasing = .linear
+  ) -> Double {
+    guard exitAnimation != .none else { return 1 }
+    let leaving = Double(window.end - delivery)
+    guard leaving < span else { return 1 }
+    // The remaining share of the window runs through the chosen curve, so the picture leaves on
+    // the shape the clip chose; `linear` leaves it on the straight ramp it always had.
+    return 1 - easing.eased(1 - min(1, max(0, leaving / span)))
   }
 
   /// The index of the segment holding exported frame `frame`.
@@ -444,6 +548,7 @@ public enum CaptionExport {
     outputCanvas: Canvas, captionCanvas: Canvas, crop: CaptionCropRect? = nil,
     captions: inout Captions?,
     standIn: CaptionExportStandIn?,
+    standIns: [CaptionExportStandIn] = [],
     countdown: CaptionExportCountdown?, to staging: URL,
     codec: CaptionVideoCodec, music: (CaptionExportMusic, CaptionExportMusicFit)?,
     progress: (@Sendable (Int, Int) -> Void)?
@@ -496,7 +601,7 @@ public enum CaptionExport {
         loop = asset
         mix = try await MusicLoopFit.mix(
           loop: asset, total: time(total, plan.rate), voice: audio, segments: segments,
-          rate: plan.rate, into: composition)
+          rate: plan.rate, into: composition, bed: chosen.segments)
       }
       let output = AVAssetReaderAudioMixOutput(
         audioTracks: [audio] + (mix?.tracks ?? []), audioSettings: pcmSettings)
@@ -553,9 +658,27 @@ public enum CaptionExport {
     let silent = speechless(captions?.titles ?? [], in: segments).map { Set($0) }
     var drawn: [UInt8] = []
     var drawnOutput: [UInt8] = []
-    let standInBitmap = try standIn.map {
-      try bitmap(of: $0.image, in: $0.slot, aspectFill: false, canvas: outputCanvas)
+    let standInItems = (standIn.map { [$0] } ?? []) + standIns
+    // A stand-in that slides or zooms in needs its picture at each step of the way; the others
+    // are one fixed picture (user, 2026-11-23). The steps are as many as the longer animation
+    // lasts, so a clip that asks for a slow ease is not drawn as eight jumps (user, 2026-11-29).
+    func stepCount(_ item: CaptionExportStandIn) -> Int {
+      let seconds = max(item.animationSeconds, item.exitSeconds)
+      return min(48, max(8, Int((seconds * Double(plan.rate)).rounded())))
     }
+    let standInBitmaps: [[MotionCaptionBitmap]] = try standInItems.map { item in
+      try motionBitmaps(
+        of: item.image, slot: item.slot, animation: item.animation,
+        steps: stepCount(item), canvas: outputCanvas)
+    }
+    // Going out runs the same pictures the other way, so a slide-out leaves the frame and a
+    // zoom-out shrinks (user, 2026-11-23).
+    let standInExitBitmaps: [[MotionCaptionBitmap]] = try standInItems.map { item in
+      try motionBitmaps(
+        of: item.image, slot: item.slot, animation: item.exitAnimation,
+        steps: stepCount(item), canvas: outputCanvas, leaving: true)
+    }
+    var standInOpacities = [Double](repeating: 0, count: standInItems.count)
     let countdownRect: CGRect = {
       if let box = countdown?.box, box.count == 4 {
         return CGRect(x: box[0], y: box[1], width: box[2], height: box[3])
@@ -570,7 +693,6 @@ public enum CaptionExport {
     let countdownBitmaps = try (countdown?.images ?? []).map {
       try bitmap(of: $0, in: countdownRect, aspectFill: countdownFill, canvas: outputCanvas)
     }
-    var standInOpacity = 0.0
     var countdownOpacity = 0.0
     do {
       while !videoDone || !audioDone {
@@ -629,19 +751,52 @@ public enum CaptionExport {
               : try scale(buffer, crop: crop, to: outputCanvas, pool: adaptor.pixelBufferPool)
             // The stand-in is the caption column's backdrop: it stays for its whole window and
             // the captions are burned over it. Hiding it whenever a caption appeared made it
-            // blink in and out through a talking stretch (user, 2026-11-18).
-            if let standIn, let standInBitmap {
-              let inWindow =
-                standIn.windows.isEmpty
-                || standIn.windows.contains { delivery >= $0.start && delivery < $0.end }
+            // blink in and out through a talking stretch (user, 2026-11-18). A registered image
+            // belongs to one interval, so each of them fades on its own window (user, 2026-11-22).
+            for (index, item) in standInItems.enumerated() {
+              let window = item.windows.first { delivery >= $0.start && delivery < $0.end }
+              let inWindow = item.windows.isEmpty || window != nil
               let step =
-                standIn.fadeSeconds > 0
-                ? 1.0 / (standIn.fadeSeconds * Double(plan.rate)) : 1.0
-              standInOpacity =
+                item.fadeSeconds > 0
+                ? 1.0 / (item.fadeSeconds * Double(plan.rate)) : 1.0
+              let outStep =
+                item.exitFadeSeconds > 0
+                ? 1.0 / (item.exitFadeSeconds * Double(plan.rate)) : 1.0
+              standInOpacities[index] =
                 inWindow
-                ? min(1, standInOpacity + step) : max(0, standInOpacity - step)
-              if standInOpacity > 0.001 {
-                try burnOverlay(standInBitmap, opacity: Float(standInOpacity), into: outputBuffer)
+                ? min(1, standInOpacities[index] + step) : max(0, standInOpacities[index] - outStep)
+              if standInOpacities[index] > 0.001 {
+                let span = max(1, item.animationSeconds * Double(plan.rate))
+                let exitSpan = max(1, item.exitSeconds * Double(plan.rate))
+                // The last frames of the window play the exit animation, fading as they go, so
+                // the picture is gone on the frame the next interval starts on. A stand-in with
+                // no exit animation stays whole to its last frame: fading every window made a
+                // picture that runs unbroken across a cut vanish before it (user, 2026-11-24).
+                let exitProgress =
+                  window.map {
+                    standInExitProgress(
+                      delivery: delivery, window: $0, span: exitSpan,
+                      exitAnimation: item.exitAnimation, easing: item.exitEasing)
+                  } ?? 1
+                let pictures =
+                  exitProgress < 1 ? standInExitBitmaps[index] : standInBitmaps[index]
+                let picture: MotionCaptionBitmap
+                if pictures.count == 1 {
+                  picture = pictures[0]
+                } else {
+                  let progress =
+                    exitProgress < 1
+                    ? 1 - exitProgress
+                    : item.easing.eased(
+                      window.map {
+                        min(1, max(0, Double(delivery - $0.start) / Double(span)))
+                      } ?? 1)
+                  picture = pictures[
+                    min(pictures.count - 1, Int(progress * Double(pictures.count - 1)))]
+                }
+                try burnOverlay(
+                  picture, opacity: Float(standInOpacities[index] * exitProgress),
+                  into: outputBuffer)
               }
             }
             if !drawnOutput.isEmpty { try CaptionFrame.burn(drawnOutput, into: outputBuffer) }
@@ -830,6 +985,39 @@ public enum CaptionExport {
   }
 
   /// Renders `image` into `rect` on `canvas` (top-left origin), aspect-fill cropped or aspect-fit.
+  /// The pictures a stand-in animation draws: one fixed picture for `none` and `fade`, else the
+  /// slot moving through each step of the way (user, 2026-11-23). Coming in starts off screen and
+  /// ends in place; going out starts in place and ends off screen.
+  static func motionBitmaps(
+    of image: CGImage, slot: CGRect, animation: CaptionStandInAnimation, steps: Int,
+    canvas: Canvas, leaving: Bool = false
+  ) throws -> [MotionCaptionBitmap] {
+    switch animation {
+    case .none, .fade:
+      return [try bitmap(of: image, in: slot, aspectFill: false, canvas: canvas)]
+    case .slide:
+      let travel = slot.minX + slot.width
+      return try (0..<steps).map { step in
+        let progress = Double(step) / Double(steps - 1)
+        var rect = slot
+        rect.origin.x += (leaving ? progress : progress - 1) * travel
+        return try bitmap(of: image, in: rect, aspectFill: false, canvas: canvas)
+      }
+    case .scale:
+      return try (0..<steps).map { step in
+        let progress = Double(step) / Double(steps - 1)
+        let share = leaving ? 1 - 0.3 * progress : 0.7 + 0.3 * progress
+        let width = slot.width * share
+        let height = slot.height * share
+        return try bitmap(
+          of: image,
+          in: CGRect(
+            x: slot.midX - width / 2, y: slot.midY - height / 2, width: width, height: height),
+          aspectFill: false, canvas: canvas)
+      }
+    }
+  }
+
   static func bitmap(of image: CGImage, in rect: CGRect, aspectFill: Bool, canvas: Canvas) throws
     -> MotionCaptionBitmap
   {

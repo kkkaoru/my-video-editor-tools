@@ -905,3 +905,49 @@ def test_v2_a_face_lane_is_a_finite_number() -> None:
         caption_plan.validate(
             {**v2(), "speakers": [{**faced, "faceLaneX": "left"}, *v2_speakers()[1:]]}
         )
+
+
+def test_a_movie_without_a_subtitle_preset_keeps_style_20(tmp_path: Path) -> None:
+    movie = tmp_path / "a-review.mp4"
+    movie.write_bytes(b"")
+    assert caption_plan.preset_style(movie) is None
+
+
+def test_a_subtitle_preset_beside_the_movie_supplies_the_plan_style(tmp_path: Path) -> None:
+    movie = tmp_path / "a-review.mp4"
+    movie.write_bytes(b"")
+    chosen = {**STYLE, "gradientTop": "#FFD9A0", "gradientBottom": "#FF6B3D", "fontSize": 100.0}
+    put(
+        tmp_path / "a-review.subtitle-preset.json",
+        {"version": 1, "preset": "large-sunset", "name": "大きめ×夕焼け", "style": chosen,
+         "colours": {"gradient": True, "top": "#FFD9A0", "bottom": "#FF6B3D"}},
+    )  # fmt: skip
+    assert caption_plan.preset_style(movie) == chosen
+
+
+def test_a_subtitle_preset_of_another_version_is_refused(tmp_path: Path) -> None:
+    movie = tmp_path / "a-review.mp4"
+    movie.write_bytes(b"")
+    put(
+        tmp_path / "a-review.subtitle-preset.json",
+        {"version": 2, "preset": "large-sunset", "name": "x", "style": STYLE, "colours": {}},
+    )
+    with pytest.raises(ReplayError, match="version-1 subtitle preset"):
+        caption_plan.preset_style(movie)
+
+
+def test_a_subtitle_preset_needs_its_name_and_a_whole_style(tmp_path: Path) -> None:
+    movie = tmp_path / "a-review.mp4"
+    movie.write_bytes(b"")
+    put(
+        tmp_path / "a-review.subtitle-preset.json",
+        {"version": 1, "preset": "", "name": "x", "style": STYLE, "colours": {}},
+    )
+    with pytest.raises(ReplayError, match="names no preset"):
+        caption_plan.preset_style(movie)
+    put(
+        tmp_path / "a-review.subtitle-preset.json",
+        {"version": 1, "preset": "large", "name": "x", "style": {"fontName": "x"}, "colours": {}},
+    )
+    with pytest.raises(ReplayError, match="A caption style has exactly"):
+        caption_plan.preset_style(movie)

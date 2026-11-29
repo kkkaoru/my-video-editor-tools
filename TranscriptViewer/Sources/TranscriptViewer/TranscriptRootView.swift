@@ -3,6 +3,53 @@ import AppKit
 import SwiftUI
 import TranscriptCore
 
+/// The join boundary's transition, drawn over the playing picture: the incoming piece's own
+/// first frame fading in, or black dipping through, as the written movie's crossfade does
+/// (user, 2026-11-23). It never takes the mouse, so the player's controls keep working.
+final class JoinFadeView: NSView {
+    let incoming = AVPlayerLayer()
+    private let black = NSView()
+
+    init() {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+        incoming.videoGravity = .resizeAspect
+        incoming.opacity = 0
+        layer?.addSublayer(incoming)
+        black.wantsLayer = true
+        black.layer?.backgroundColor = NSColor.black.cgColor
+        black.alphaValue = 0
+        addSubview(black)
+        alphaValue = 0
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func layout() {
+        super.layout()
+        incoming.frame = bounds
+        black.frame = bounds
+    }
+
+    /// `progress` runs 0…1 across the transition; a dip through black spends its middle fully
+    /// black instead of showing the incoming piece through the outgoing one.
+    func apply(_ fade: PlaybackSession.JoinFade?) {
+        guard let fade else {
+            alphaValue = 0
+            incoming.opacity = 0
+            black.alphaValue = 0
+            return
+        }
+        alphaValue = 1
+        incoming.opacity = fade.throughBlack ? 0 : Float(fade.progress)
+        black.alphaValue = fade.throughBlack ? 1 - abs(2 * fade.progress - 1) : 0
+    }
+}
+
 struct PlayerSurface: NSViewRepresentable {
     let player: AVPlayer
     var selectedMovie: URL?
@@ -15,11 +62,16 @@ struct PlayerSurface: NSViewRepresentable {
     var cropFrame: (width: Int, height: Int)?
     var editingCrop = false
     var moveCrop: (CropWindow) -> Void = { _ in }
+    /// The join boundary's transition, and the incoming piece's muted player that supplies its
+    /// picture (user, 2026-11-23).
+    var fade: PlaybackSession.JoinFade?
+    var fadePlayer: AVPlayer?
 
     @MainActor final class Coordinator {
         let playerView = AVPlayerView()
         let zoom: CropZoomView
         let overlay = CropOverlayView()
+        let fadeView = JoinFadeView()
         let captionOverlay = CaptionOverlayView()
         let diagnostics = PlaybackDiagnostic.Field.allCases.map { field in
             // AX diagnostics have a small native frame, without visible developer text.
@@ -55,6 +107,11 @@ struct PlayerSurface: NSViewRepresentable {
         overlay.frame = context.coordinator.zoom.bounds
         overlay.autoresizingMask = [.width, .height]
         context.coordinator.zoom.addSubview(overlay)
+        // The join's transition draws over the picture, in the same box.
+        let fadeView = context.coordinator.fadeView
+        fadeView.frame = native.frame
+        fadeView.autoresizingMask = [.width, .height]
+        context.coordinator.zoom.addSubview(fadeView, positioned: .above, relativeTo: native)
         for diagnostic in context.coordinator.diagnostics {
             diagnostic.nativePlayerView = native
             diagnostic.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
@@ -108,6 +165,9 @@ struct PlayerSurface: NSViewRepresentable {
         }
         coordinator.captionOverlay.report = reportCaptionIssue
         coordinator.captionOverlay.apply(captions, player: player)
+        coordinator.fadeView.frame = coordinator.playerView.frame
+        coordinator.fadeView.incoming.player = fadePlayer
+        coordinator.fadeView.apply(fade)
         coordinator.zoom.frameSize = cropFrame
         coordinator.zoom.cropWindow = editingCrop ? nil : crop
         // The box takes the window's shape while the crop plays, so the window fills it.
@@ -210,6 +270,23 @@ struct PipelineProgressRow: View {
     }
 }
 
+/// A queued recording this list has no movie for yet: its fetch and pipeline progress, so the
+/// newest video is visible while it is being made instead of only after its delivery exists.
+struct PendingIntakeRow: View {
+    let job: VideoIntakeModel.Job
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(job.id)
+                .font(.callout.monospacedDigit())
+                .lineLimit(1)
+            PipelineProgressRow(job: job)
+        }
+        .frame(maxWidth: .infinity, minHeight: Chrome.hit, alignment: .leading)
+        .accessibilityLabel("取り込み中 \(job.id)")
+    }
+}
+
 struct TranscriptRootView: View {
     @Bindable var session: PlaybackSession
     /// The 動画 window's queue status, so a listed video shows the progress the runner reports.
@@ -227,6 +304,9 @@ struct TranscriptRootView: View {
     @AppStorage("TranscriptViewer.videoOrder") var videoOrder = VideoOrder.Key.broadcast
     @AppStorage("TranscriptViewer.videoNewestFirst") var videoNewestFirst = true
     @State var seamlessLoopMovie: SeamlessLoopMovie?
+    /// The preset picker over the player, so a preset is chosen without the sidebar
+    /// (user, 2026-11-24).
+    @State var showsSubtitlePresets = false
 
     /// The list in the chosen order; `session.videos` stays newest first for the summary batch
     /// and the first selection.
@@ -234,6 +314,11 @@ struct TranscriptRootView: View {
         VideoOrder.sorted(
             session.videos, by: videoOrder, newestFirst: videoNewestFirst,
             created: session.movieCreationDates)
+    }
+
+    /// The queues' recordings this list holds no movie for yet, so a fetch in progress is visible.
+    var pendingJobs: [VideoIntakeModel.Job] {
+        intake?.pendingJobs(held: session.videos.compactMap(\.recordingID)) ?? []
     }
 
     var body: some View {
@@ -248,60 +333,105 @@ struct TranscriptRootView: View {
                     Button("BGM") { openWindow(id: BGMLibraryView.windowID) }
                         .accessibilityLabel("BGMライブラリを開く")
                         .accessibilityHint("保存したBGMを検索して再生します")
+                    // The per-video sound effects, beside BGM and ジングル: the details panel has no
+                    // room for that surface (user, 2026-12-01). The title stays one short word
+                    // because this row truncates anything longer to an ellipsis.
+                    Button("効果音") { session.showAudioWindow() }
+                        .accessibilityLabel("効果音ウィンドウを開く")
+                        .accessibilityHint("開いている動画のBGMと効果音を編集します")
+                        .disabled(session.selectedVideo == nil)
                     Button("ジングル") { openWindow(id: JingleLibraryView.windowID) }
                         .accessibilityLabel("ジングルライブラリを開く")
                         .accessibilityHint("保存したジングルをプレビューします")
+                    Button("字幕") { openWindow(id: SubtitleLibraryView.windowID) }
+                        .accessibilityLabel("字幕プリセットを開く")
+                        .accessibilityHint("登録済みの字幕スタイルと配色を選び、開いている動画に適用します")
+                    // The running build, in one window a person can read and copy; an agent reads
+                    // the same line with `TranscriptViewer --build-id` (user, 2026-11-30).
+                    Button("ビルド") { openWindow(id: BuildInfoView.windowID) }
+                        .accessibilityLabel("ビルド情報を開く")
+                        .accessibilityHint("実行中のビルドID・ビルド時刻・コミットを表示します")
                     Spacer(minLength: 0)
                 }
                 .frame(minHeight: Chrome.hit)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 4)
                 VideoOrderControls(key: $videoOrder, newestFirst: $videoNewestFirst)
-                List(listedVideos, selection: $session.selectedVideoID) { video in
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(video.broadcastStartJST ?? "配信日時不明")
-                                .font(.callout.monospacedDigit())
-                            // The movie's own length, measured once per launch.
-                            if let length = session.durations.label(for: video.movieURL) {
-                                Text(length)
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                    .accessibilityLabel("長さ \(length)")
+                List(selection: $session.selectedVideoID) {
+                    ForEach(listedVideos) { video in
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(video.broadcastStartJST ?? "配信日時不明")
+                                    .font(.callout.monospacedDigit())
+                                // The movie's own length, measured once per launch.
+                                if let length = session.durations.label(for: video.movieURL) {
+                                    Text(length)
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                        .accessibilityLabel("長さ \(length)")
+                                }
+                            }
+                            if let streamer = session.channels.label(for: video) {
+                                Text(streamer)
+                                    .font(.caption)
+                                    .foregroundStyle(.tint)
+                            }
+                            Text(video.title)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                // A narrow list cuts a title with no break in it short.
+                                .help(video.title)
+                            // The runner's own numbers, only for a video the queues still hold.
+                            if let job = intake?.job(for: video.recordingID) {
+                                PipelineProgressRow(job: job)
                             }
                         }
-                        if let streamer = session.channels.label(for: video) {
-                            Text(streamer)
-                                .font(.caption)
-                                .foregroundStyle(.tint)
-                        }
-                        Text(video.title)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                            // A narrow list cuts a title with no break in it short.
-                            .help(video.title)
-                        // The runner's own numbers, only for a video the queues still hold.
-                        if let job = intake?.job(for: video.recordingID) {
-                            PipelineProgressRow(job: job)
+                        .frame(maxWidth: .infinity, minHeight: Chrome.hit, alignment: .leading)
+                        .contentShape(Rectangle())
+                        .tag(video.id)
+                        .contextMenu { fileMenu(for: video) }
+                        .accessibilityLabel(
+                            (["動画", video.broadcastStartJST ?? "配信日時不明"]
+                                + [
+                                    session.durations.label(for: video.movieURL).map { "長さ \($0)" },
+                                    session.channels.label(for: video), video.title,
+                                ].compactMap { $0 })
+                                .joined(separator: " "))
+                    }
+                    // A fetched video has no movie until its pipeline delivers one, so without
+                    // these rows the newest video shows no progress in this list (user, 2026-11-26).
+                    if !pendingJobs.isEmpty {
+                        Section("取り込み中") {
+                            ForEach(pendingJobs) { job in
+                                PendingIntakeRow(job: job)
+                            }
                         }
                     }
-                    .frame(maxWidth: .infinity, minHeight: Chrome.hit, alignment: .leading)
-                    .contentShape(Rectangle())
-                    .tag(video.id)
-                    .contextMenu { fileMenu(for: video) }
-                    .accessibilityLabel(
-                        (["動画", video.broadcastStartJST ?? "配信日時不明"]
-                            + [
-                                session.durations.label(for: video.movieURL).map { "長さ \($0)" },
-                                session.channels.label(for: video), video.title,
-                            ].compactMap { $0 })
-                            .joined(separator: " "))
                 }
                 .accessibilityLabel("動画一覧")
                 .onCopyCommand { copiedSelection() }
                 .task(id: session.videos.map(\.title)) {
                     await session.channels.load(titles: session.videos.map(\.title))
+                }
+                // A sidebar still scanning and a library holding no movie used to draw the same
+                // blank list, so neither could be told from a list that never loaded (user,
+                // 2026-11-23).
+                .overlay {
+                    if listedVideos.isEmpty && pendingJobs.isEmpty {
+                        ContentUnavailableView {
+                            Label(
+                                session.isScanning ? "読み込み中…" : "動画がありません",
+                                systemImage: session.isScanning ? "hourglass" : "film")
+                        } description: {
+                            Text(
+                                session.isScanning
+                                    ? "\(session.libraryPath) を読み込んでいます"
+                                    : "「フォルダを開く」でフォルダを選ぶか、「再読み込み」を押してください（\(session.libraryPath)）"
+                            )
+                        }
+                        .accessibilityIdentifier("video-list-state")
+                    }
                 }
                 .navigationTitle("動画")
                 Text("ライブラリ: \(session.libraryName)")
@@ -409,7 +539,9 @@ struct TranscriptRootView: View {
                                 crop: session.export.showsCropEditor ? nil : session.export.crop,
                                 cropFrame: session.export.frameSize,
                                 editingCrop: session.export.showsCropEditor,
-                                moveCrop: { session.export.setCrop($0) }
+                                moveCrop: { session.export.setCrop($0) },
+                                fade: session.joinFade,
+                                fadePlayer: session.fadePlayer
                             )
                             .accessibilityLabel("動画プレーヤー \(video.title)")
                             .frame(maxWidth: .infinity)
@@ -421,6 +553,14 @@ struct TranscriptRootView: View {
                             )
                             .layoutPriority(1)
                             .clipped()
+                            .overlay(alignment: .topTrailing) {
+                                if showsSubtitlePresets {
+                                    SubtitlePresetPanel(captions: session.captions) {
+                                        showsSubtitlePresets = false
+                                    }
+                                    .padding(12)
+                                }
+                            }
                             PlayerHeightHandle(height: $playerHeight)
                             if session.export.showsCropEditor {
                                 CropEditorBar(model: session.export)
@@ -471,10 +611,12 @@ struct TranscriptRootView: View {
                                 // Outside the scroll area, so the BGM stays visible however short it gets.
                                 VideoBGMControls(model: session.videoBGM)
                                 Picker("表示内容", selection: $session.detailTab) {
+                                    // 切り抜き first, and the tab a video opens on: it is what the
+                                    // window is used for (user, 2026-12-02).
+                                    Text("切り抜き").tag(DetailTab.export)
                                     Text("要約").tag(DetailTab.summary)
                                     Text("認識結果").tag(DetailTab.utterances)
                                     Text("おすすめ").tag(DetailTab.clips)
-                                    Text("切り抜き").tag(DetailTab.export)
                                 }
                                 .pickerStyle(.segmented)
                                 .controlSize(.large)
@@ -656,7 +798,10 @@ struct TranscriptRootView: View {
             model: session.export,
             onRequestWindow: { start, end, columns in
                 session.videoBGM.requestWaveformWindow(start: start, end: end, columns: columns)
-            }
+            },
+            // ⌥-drag on the strip scrubs the playhead, so the current position is placed by the
+            // mouse at whatever the zoom shows (user, 2026-11-29).
+            onScrub: { seconds in session.seek(to: seconds) }
         )
     }
 
@@ -717,6 +862,15 @@ struct TranscriptRootView: View {
             movieChoice
         }
         Button {
+            session.togglePlayback()
+        } label: {
+            iconLabel(session.transportTitle, systemImage: session.isPlaying ? "pause.fill" : "play.fill")
+        }
+        .buttonStyle(.borderless)
+        .help(session.isPlaying ? "Space: 一時停止" : "Space: 再生")
+        .accessibilityLabel(session.transportTitle)
+        .accessibilityIdentifier("play-pause")
+        Button {
             session.skip(by: -10)
         } label: {
             iconLabel("10秒戻す", systemImage: "gobackward.10")
@@ -756,6 +910,15 @@ struct TranscriptRootView: View {
         .keyboardShortcut("l", modifiers: [])
         .help("L: この動画を最後まで再生したら頭から繰り返す（シークするので一瞬途切れます）")
         .accessibilityIdentifier("loop-video")
+        // The presets are reachable from the video itself, so choosing one never needs the
+        // sidebar (user, 2026-11-24).
+        Toggle(isOn: $showsSubtitlePresets) {
+            iconLabel("字幕プリセット", systemImage: "textformat")
+        }
+        .toggleStyle(.button)
+        .buttonStyle(.borderless)
+        .help("動画の上で字幕プリセットを選び、この動画に適用します")
+        .accessibilityIdentifier("subtitle-presets")
         if LoopClipFiles.holdsBGM(video.movieURL) {
             Button {
                 session.player.pause()

@@ -5,7 +5,7 @@ struct VideoIntakeView: View {
     static let windowID = "video-intake"
     @Bindable var model: VideoIntakeModel
 
-    /// The intake's choices, each mandatory: none of the three edits starts on an assumption.
+    /// The intake's choices, each mandatory: the remaining edit starts on no assumption.
     private var intakeOptions: some View {
         VStack(alignment: .leading, spacing: 8) {
             Stepper("発話者: \(model.speakers)人", value: $model.speakers, in: 1...8)
@@ -33,14 +33,28 @@ struct VideoIntakeView: View {
             .font(.caption)
             .foregroundStyle(.secondary)
             requiredChoice(
-                "字幕除去", selection: $model.captionRemoval, identifier: "intake-caption-removal")
-            requiredChoice("無音カット", selection: $model.silenceCut, identifier: "intake-silence-cut")
-            requiredChoice(
                 "発話音声補正", selection: $model.speechCorrection, identifier: "intake-speech-correction"
             )
-            Text("BGM分離と文字起こしは常に行います。出力は縦動画です。")
+            Text("文字起こしは常に行います。出力は縦動画です。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+        }
+    }
+
+    /// The three choices every session start takes, both retrievals alike: whether the output
+    /// strips the source's own subtitles, its music, and its quiet stretches. On is what the
+    /// pipeline already did; each persists, so the window opens on the last choice.
+    private var sessionChoices: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle("字幕を除去", isOn: $model.removeSubtitles)
+                .accessibilityIdentifier("intake-include-subtitles")
+                .help("元動画の字幕を消してから納品します。切ると字幕を残します。")
+            Toggle("BGMを除去", isOn: $model.removeBGM)
+                .accessibilityIdentifier("intake-include-bgm")
+                .help("音楽を分離して声だけにします。切ると元の音声（BGM入り）のまま納品します。")
+            Toggle("無音カットを入れる", isOn: $model.silenceCut)
+                .accessibilityIdentifier("intake-silence-cut")
+                .help("無音の区間を切り詰めてテンポを上げます。切ると無音もそのまま残します。")
         }
     }
 
@@ -85,6 +99,7 @@ struct VideoIntakeView: View {
                     .accessibilityLabel("YouTubeのURL")
                 intakeOptions
             }
+            sessionChoices
             HStack {
                 Button("取得") { Task { await model.start() } }
                     .disabled(!model.canStart)
@@ -160,6 +175,14 @@ struct VideoIntakeView: View {
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
                     .accessibilityLabel("\(job.id) の推定終了 \(stamp)")
+            }
+            if !job.stages.isEmpty {
+                // The runner's per-stage percentages, which the status line alone does not carry.
+                Text(job.stages.joined(separator: "  ・  "))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .accessibilityLabel("\(job.id) の工程 \(job.stages.joined(separator: "、"))")
             }
             if job.remainingSeconds != nil || job.elapsedSeconds != nil {
                 // Ticks once a second from the runner's numbers, so the countdown is live.

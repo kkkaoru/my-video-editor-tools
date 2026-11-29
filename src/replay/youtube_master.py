@@ -265,6 +265,7 @@ def republished(
     published, new_index = completion.publish(
         root, movie=staged, steps=finish.parent,
         candidate=Path(str(record(index["candidate"])["path"])), revision=revision,
+        plan_from=delivery,
     )  # fmt: skip
     viewer.release_older(root, published, gated=delivery)
     carry(delivery, published)  # the completion check reads the caption plan beside the master

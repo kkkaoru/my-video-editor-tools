@@ -15,6 +15,9 @@ struct CaptionOverlaySettings {
     var fill: CaptionFill?
     var shadow: CaptionShadow? = nil
     var speakerFills: [String: CaptionFill] = [:]
+    /// The video's registered subtitle preset, drawn instead of the plan's own style; nil keeps
+    /// the plan's (style 20).
+    var style: MotionCaptionStyle? = nil
     var showsCaptions = false
     var underlay: CaptionUnderlayImage?
     var safeZone: CaptionUnderlayImage? = nil
@@ -51,6 +54,10 @@ final class CaptionOverlayView: NSView {
     private(set) var images: [CGImage] = []
     private weak var player: AVPlayer?
     private var timeObserver: Any?
+    /// The media time the last observer tick delivered. `apply` draws from this rather than asking
+    /// the player: `currentTime()` takes the item's timebase lock, which playback work holds long
+    /// enough to freeze the window mid-layout (user, 2026-11-28).
+    private var lastSeconds: Double = 0
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -75,6 +82,7 @@ final class CaptionOverlayView: NSView {
             || settings.revision != self.settings.revision || settings.fill != self.settings.fill
             || settings.shadow != self.settings.shadow
             || settings.speakerFills != self.settings.speakerFills
+            || settings.style != self.settings.style
         self.settings = settings
         if replaced || self.player !== player { stopObserving() }
         if replaced {
@@ -83,8 +91,8 @@ final class CaptionOverlayView: NSView {
                 // Already placed: no layout, so hiding a speaker moves no other caption.
                 overlay = try settings.plan.map {
                     var made = try CaptionOverlay(
-                        plan: $0, fill: settings.fill, shadow: settings.shadow,
-                        speakerFills: settings.speakerFills)
+                        plan: $0, style: settings.style, fill: settings.fill,
+                        shadow: settings.shadow, speakerFills: settings.speakerFills)
                     made.spanIcons = settings.spanIcons
                     return made
                 }
@@ -103,10 +111,13 @@ final class CaptionOverlayView: NSView {
             timeObserver = player.addPeriodicTimeObserver(
                 forInterval: CMTime(value: 1, timescale: CMTimeScale(rate)), queue: .main
             ) { [weak self] time in
-                MainActor.assumeIsolated { self?.draw(atSeconds: time.seconds) }
+                MainActor.assumeIsolated {
+                    self?.lastSeconds = time.seconds
+                    self?.draw(atSeconds: time.seconds)
+                }
             }
         }
-        draw(atSeconds: player.currentTime().seconds)
+        draw(atSeconds: lastSeconds)
     }
 
     func stopObserving() {

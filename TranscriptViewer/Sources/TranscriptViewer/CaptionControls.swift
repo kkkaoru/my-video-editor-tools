@@ -67,32 +67,6 @@ struct CaptionControls: View {
         }
         if model.movie != nil {
             Button {
-                chooseStandIn()
-            } label: {
-                Label("字幕の代わりの画像", systemImage: "photo")
-                    .labelStyle(.iconOnly)
-                    .font(.title2)
-                    .frame(width: Chrome.hit, height: Chrome.hit)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.borderless)
-            .help("字幕が出ていない間、選んだ画像を字幕の位置にフェードして表示します")
-            .accessibilityLabel("字幕の代わりの画像")
-            if model.standIn != nil {
-                Button {
-                    model.clearStandIn()
-                } label: {
-                    Label("代わりの画像を外す", systemImage: "photo.badge.minus")
-                        .labelStyle(.iconOnly)
-                        .font(.title2)
-                        .frame(width: Chrome.hit, height: Chrome.hit)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.borderless)
-                .help("字幕の代わりの画像を外す")
-                .accessibilityLabel("代わりの画像を外す")
-            }
-            Button {
                 model.reload()
             } label: {
                 Label("字幕を読み込み直す", systemImage: "arrow.clockwise")
@@ -115,16 +89,10 @@ struct CaptionControls: View {
                 .accessibilityLabel("字幕の問題: \(issue)")
         }
     }
-
-    private func chooseStandIn() {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.png, .jpeg, .heic, .tiff]
-        panel.allowsMultipleSelection = false
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        model.useStandIn(url)
-    }
 }
 
+/// The image a clip range registers is chosen on the range's own row in the export panel, one
+/// image per range (user, 2026-11-22): there is no per-video registration any more.
 extension CaptionControls {
     func styleOptions() -> some View { CaptionStyleOptions(model: model).padding() }
 

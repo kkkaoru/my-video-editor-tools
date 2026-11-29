@@ -29,6 +29,7 @@ import io
 import json
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Iterator
 from fractions import Fraction
 from pathlib import Path
@@ -472,9 +473,16 @@ def prepared(
         recorded = record(json.loads(receipt.read_text(encoding="utf-8")))
         wanted = expected()
         kept = {key: recorded.get(key) for key in wanted}
-        if kept != wanted or recorded.get("outputSHA256") != sha256(output):
-            raise ReplayError("The comment-cleaned copy no longer matches its record; remove it")
-        return output
+        if output.is_file():
+            if kept != wanted or recorded.get("outputSHA256") != sha256(output):
+                raise ReplayError(
+                    "The comment-cleaned copy no longer matches its record; remove it"
+                )
+            return output
+        # Disk relief removes derived copies, and a source redone since (a new vertical crop)
+        # leaves its record stale: derive the missing copy again instead of stopping the
+        # pipeline that needs it (2026-11-24: youtube-FeR-drWHf4c stopped at cleanup this way).
+        receipt.rename(receipt.with_name(f"{RECORD}.superseded-{time.time_ns()}"))
     pts = video_pts(source, ffprobe)
     boxes = cached_boxes(evidence, digest)
     if boxes is not None and len(pts) != len(boxes):

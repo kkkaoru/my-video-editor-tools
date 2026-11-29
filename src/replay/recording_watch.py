@@ -30,6 +30,8 @@ from replay.core import ReplayError
 from replay.recordings import record
 
 STALE_SECONDS = 600.0  # ten missed ticks of the runner's 60 s poll
+UNQUEUED_SECONDS = 1800.0  # a finished capture with no queue row this long was missed
+UNQUEUED_WINDOW = 172800.0  # two days: older captures are history, not a missed handoff
 POLL_SECONDS = 60.0
 LOG_LINES = 12
 STEPS = (*pipelines.ORDER, "retire-intermediates")
@@ -144,24 +146,137 @@ def finish_line(
     return f"  finish: {stamp} (left {hours}h{minutes:02d}m, {spent}{caveat})"
 
 
-def status_lines(log: Path, *, defaults: dict[str, object], checkout: Path) -> Iterator[str]:
-    """One line per queued recording: its state, finished steps and the steps left."""
-    for row in last_tick(log):
-        name = str(row["recording"])
+def queue_names(queue: Path) -> list[str]:
+    """The recordings the queue file holds, in its own order."""
+    if not queue.is_file():
+        return []
+    payload = record(json.loads(queue.read_text(encoding="utf-8")))
+    found = payload.get("recordings", [])
+    if not isinstance(found, list):
+        raise ReplayError(f"{queue} has no recordings list.")
+    names: list[str] = []
+    for value in found:
+        name = value.get("recording") if isinstance(value, dict) else value
+        if isinstance(name, str) and name:
+            names.append(name)
+    return names
+
+
+def runner_log(jobs: Path) -> Path:
+    """The newest launch's tick log: each runner launch writes its own timestamped file."""
+    found = sorted(jobs.glob("queue-runner*.log"), key=modified_time)
+    return found[-1] if found else jobs / "queue-runner.log"
+
+
+def intake_failure(jobs: Path) -> str | None:
+    """The newest intake job's failure, with the last line it logged.
+
+    A launcher exits as soon as it has started the intake, so its own exit code says nothing
+    about the intake: only the job's status file does.
+    """
+    statuses = sorted(jobs.glob("intake*.status"), key=modified_time)
+    if not statuses:
+        return None
+    newest = statuses[-1]
+    if newest.read_text(encoding="utf-8", errors="replace").strip() in ("", "0"):
+        return None
+    tail = log_tail(jobs, newest.stem).splitlines()[-1:]
+    return f"intake-failed: {newest.stem}: {tail[0] if tail else 'no output'}"
+
+
+def unqueued_events(captures: Path, queued: set[str], *, now: float) -> Iterator[dict[str, object]]:
+    """A finished capture that no queue row mentions: nothing else would notice it.
+
+    The intake is the only way a capture reaches the pipeline and nothing runs it on a schedule,
+    so a capture nobody queued sits unseen for ever (user, 2026-11-25). The grace period keeps a
+    capture that just finished from being reported before its intake has had time to queue it,
+    and the window keeps last month's captures from being reported as missed every day.
+    """
+    for path in sorted(captures.glob("*.json"), key=modified_time):
+        if path.stem in queued:
+            continue
+        try:
+            found = record(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            continue
+        age = now - modified_time(path)
+        if found.get("status") != "complete" or not UNQUEUED_SECONDS <= age <= UNQUEUED_WINDOW:
+            continue
+        yield {
+            "key": f"capture-unqueued:{path.stem}",
+            "kind": "capture-unqueued",
+            "recording": path.stem,
+            "detail": f"capture finished {int(age // 60)} min ago with no queue row",
+            "resume": "Run its intake (python -m replay.tiktok_intake) so the pipeline takes it.",
+        }
+
+
+def finished(name: str, *, state: str, defaults: dict[str, object], checkout: Path) -> bool:
+    """Whether the recording is done: the runner said so, or every step has its receipt."""
+    if state == "done":
+        return True
+    steps = pipelines.layout_of(name, defaults, checkout).steps
+    return len(finished_steps(steps)) >= len(STEPS)
+
+
+def status_lines(
+    queue: Path, log: Path, *, jobs: Path, defaults: dict[str, object], checkout: Path
+) -> Iterator[str]:
+    """One line per recording still to do: its state, finished steps and the steps left.
+
+    The queue file says which recordings exist, so one queued a moment ago is listed as
+    ``queued`` instead of missing until the runner's next tick; the tick only adds the state of
+    the ones it has already seen. Finished recordings leave the list here, so no caller has to
+    filter them again. A failed intake is a line too: it is why a recording the user asked for
+    is not in the list at all.
+    """
+    states = {str(row["recording"]): row for row in last_tick(log)}
+    for name in queue_names(queue):
         layout = pipelines.layout_of(name, defaults, checkout)
         done = [found[0] for found in finished_steps(layout.steps)]
-        # A recording published before a step was added stays done without that step's receipt.
-        finished = row["state"] == "done"
-        left = [] if finished else [step for step in STEPS if step not in done]
-        total = len(done) if finished else len(STEPS)
+        state = str(states.get(name, {}).get("state", "queued"))
+        if finished(name, state=state, defaults=defaults, checkout=checkout):
+            continue
+        left = [step for step in STEPS if step not in done]
         yield (
-            f"{name}: {row['state']}, {len(done)}/{total} steps, "
+            f"{name}: {state}, {len(done)}/{len(STEPS)} steps, "
             f"last {done[-1] if done else '-'}, next {', '.join(left[:3]) or '-'}"
         )
         estimate = finish_line(name, left, defaults=defaults, checkout=checkout, layout=layout)
         if estimate is not None:
             yield estimate
         yield from running_lines(name, defaults=defaults, checkout=checkout)
+    failure = intake_failure(jobs)
+    if failure is not None:
+        yield failure
+
+
+def status_problems(
+    queue: Path, log: Path, *, jobs: Path, defaults: dict[str, object], checkout: Path
+) -> list[str]:
+    """What the printed status gets wrong: a recording it hides, or a finished one it keeps."""
+    printed = list(status_lines(queue, log, jobs=jobs, defaults=defaults, checkout=checkout))
+    listed = {line.split(":", 1)[0] for line in printed if " steps, " in line}
+    states = {str(row["recording"]): str(row["state"]) for row in last_tick(log)}
+    wanted = [
+        name
+        for name in queue_names(queue)
+        if not finished(
+            name, state=states.get(name, "queued"), defaults=defaults, checkout=checkout
+        )
+    ]
+    problems = [
+        f"{name} is queued but missing from the status list"
+        for name in wanted
+        if name not in listed
+    ]
+    problems += [
+        f"{name} finished but is still in the status list" for name in listed if name not in wanted
+    ]
+    failure = intake_failure(jobs)
+    if failure is not None and failure not in printed:
+        problems.append("the newest intake job failed and the status does not say so")
+    return problems
 
 
 def recording_events(
@@ -187,21 +302,36 @@ def recording_events(
 
 
 def events(
-    defaults: dict[str, object], *, jobs: Path, checkout: Path, now: float
+    defaults: dict[str, object],
+    *,
+    jobs: Path,
+    intake: Path | None = None,
+    captures: Path | None = None,
+    queue: Path | None = None,
+    checkout: Path,
+    now: float,
 ) -> Iterator[dict[str, object]]:
-    runner = jobs / "queue-runner.log"
+    intake = intake or jobs
+    runner = runner_log(jobs)
     status = jobs / "queue-runner.status"
     if status.is_file() or not runner.is_file() or now - runner.stat().st_mtime > STALE_SECONDS:
         yield {"key": f"runner-stopped:{int(now // STALE_SECONDS)}", "kind": "runner-stopped",
                "detail": f"No tick in {runner}: restart recording_queue run"}  # fmt: skip
-    for found in sorted(jobs.glob("intake*.status")):
+    for found in sorted(intake.glob("intake*.status")):
         if found.read_text(encoding="utf-8").strip() != "0":
             yield {"key": f"intake-failed:{found.name}", "kind": "intake-failed",
-                   "log": log_tail(jobs, found.stem),
+                   "log": log_tail(intake, found.stem),
                    "resume": "Fix the cause and run the intake again."}  # fmt: skip
     if runner.is_file():
         for row in last_tick(runner):
             yield from recording_events(row, defaults=defaults, checkout=checkout)
+    if captures is not None and queue is not None:
+        try:
+            queued: set[str] | None = set(queue_names(queue))
+        except (OSError, ReplayError):
+            queued = None  # an unreadable queue cannot say what is missing from it
+        if queued is not None:
+            yield from unqueued_events(captures, queued, now=now)
     for volume in (checkout, Path(str(defaults["deliveryRoot"]))):
         room = disk_budget.measure(volume)
         if room.spare < 0:
@@ -210,7 +340,14 @@ def events(
 
 
 def report(
-    queue: Path, defaults: dict[str, object], *, jobs: Path, checkout: Path, now: float
+    queue: Path,
+    defaults: dict[str, object],
+    *,
+    jobs: Path,
+    intake: Path | None = None,
+    captures: Path | None = None,
+    checkout: Path,
+    now: float,
 ) -> list[dict[str, object]]:
     """The events not reported yet, printed and recorded."""
     store = queue.with_name(f"{queue.name}.events.jsonl")
@@ -220,7 +357,10 @@ def report(
         else set()
     )
     fresh = []
-    for event in events(defaults, jobs=jobs, checkout=checkout, now=now):
+    for event in events(
+        defaults, jobs=jobs, intake=intake, captures=captures, queue=queue, checkout=checkout,
+        now=now,
+    ):  # fmt: skip
         if event["key"] in seen:
             continue
         seen.add(event["key"])
@@ -236,23 +376,55 @@ def main(argv: Sequence[str] | None = None, *, sleep: Callable[[float], None] = 
     parser.add_argument("--queue", type=Path, required=True)
     parser.add_argument("--defaults", type=Path, required=True)
     parser.add_argument("--jobs", type=Path, required=True)
+    # The intake's status files may sit in another directory than the runner's tick log.
+    parser.add_argument("--intake", type=Path, default=None)
+    # The capture job records (private/jobs): a finished capture no queue row mentions.
+    parser.add_argument("--captures", type=Path, default=None)
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--status", action="store_true")
+    # Fails when the status list and the queue disagree, so a hidden or stale row is caught.
+    parser.add_argument("--check", action="store_true")
     # Exit at the first event: a background command wakes its agent only then.
     parser.add_argument("--until-event", action="store_true")
     args = parser.parse_args(argv)
     checkout = Path.cwd().resolve()
     defaults = pipelines.load_defaults(args.defaults)
-    if args.status:
-        for line in status_lines(
-            args.jobs / "queue-runner.log", defaults=defaults, checkout=checkout
-        ):
-            print(line)
-        return 0
+    intake = args.intake or args.jobs
+    if args.status or args.check:
+        log = runner_log(args.jobs)
+        if args.status:
+            for line in status_lines(
+                args.queue, log, jobs=intake, defaults=defaults, checkout=checkout
+            ):
+                print(line)
+        if not args.check:
+            return 0
+        problems = status_problems(
+            args.queue, log, jobs=intake, defaults=defaults, checkout=checkout
+        )
+        if args.captures is not None:
+            problems += [
+                f"{event['recording']}: {event['detail']}"
+                for event in unqueued_events(
+                    args.captures, set(queue_names(args.queue)), now=time.time()
+                )
+            ]
+        for problem in problems:
+            print(problem)
+        print("status check: ok" if not problems else f"status check: {len(problems)} problem(s)")
+        return 1 if problems else 0
     failed: set[str] = set()
     while True:
         try:
-            fresh = report(args.queue, defaults, jobs=args.jobs, checkout=checkout, now=time.time())
+            fresh = report(
+                args.queue,
+                defaults,
+                jobs=args.jobs,
+                intake=intake,
+                captures=args.captures,
+                checkout=checkout,
+                now=time.time(),
+            )
             if args.until_event and fresh:
                 return 0
         except (ReplayError, OSError, ValueError) as error:

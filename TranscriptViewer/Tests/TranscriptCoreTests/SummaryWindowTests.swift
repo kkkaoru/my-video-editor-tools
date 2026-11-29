@@ -62,6 +62,8 @@ struct SummaryWindowTests {
         }
         session.videos = [fixture.video]
         session.selectedVideoID = fixture.video.id
+        // The window opens on 切り抜き (user, 2026-12-02); this check is about the 要約 tab.
+        session.detailTab = .summary
         let view = TranscriptRootView(session: session)
         #expect(try view.inspect().findAll(NarrativeSummaryView.self).count == 1)
         try view.inspect().find(ViewType.Button.self) {

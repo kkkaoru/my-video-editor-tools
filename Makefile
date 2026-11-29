@@ -25,7 +25,7 @@ check-fast:
 swift-check:
 	cd TranscriptViewer && swift format lint --strict --recursive Sources Tests Package.swift
 	cd TranscriptViewer && swift test --enable-code-coverage -Xswiftc -warnings-as-errors
-	cd TranscriptViewer && bundle=$$(ls -d .build/*/debug/TranscriptViewerPackageTests.xctest .build/debug/TranscriptViewerPackageTests.xctest 2>/dev/null | head -n 1) && xcrun llvm-cov report "$$bundle/Contents/MacOS/TranscriptViewerPackageTests" -object=.build/debug/transcript-summary -object=.build/debug/transcript-check -instr-profile=.build/debug/codecov/default.profdata -ignore-filename-regex='/native/caption-render/' | sed -E 's#^((TranscriptCore|TranscriptViewer|TranscriptSummaries|TranscriptCheck|TranscriptSummaryCLI)/)#Sources/\1#' > .build/coverage.txt
+	cd TranscriptViewer && bundle=$$(find .build -maxdepth 6 -name '*.xctest' -type d | head -n 1) && xcrun llvm-cov report "$$bundle/Contents/MacOS/$$(basename "$$bundle" .xctest)" -object=.build/debug/transcript-summary -object=.build/debug/transcript-check -instr-profile=$$(find .build -maxdepth 6 -name 'default.profdata' | head -n 1) -ignore-filename-regex='/native/caption-render/' | sed -E 's#^((TranscriptCore|TranscriptViewer|TranscriptSummaries|TranscriptCheck|TranscriptSummaryCLI)/)#Sources/\1#' > .build/coverage.txt
 	bash scripts/check-swift-coverage.sh TranscriptViewer/.build/coverage.txt
 
 swift-tsan:

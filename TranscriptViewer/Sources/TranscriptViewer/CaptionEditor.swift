@@ -14,29 +14,64 @@ import UniformTypeIdentifiers
 struct CaptionEditButton: View {
     let captions: CaptionsModel
     let seconds: Double
+    /// Runs after an edit is saved, so the transcript list is rebuilt from the new edits too.
+    var saved: () -> Void = {}
     @State private var editing: CaptionEditDraft?
+    @State private var replacing: CaptionBatchDraft?
 
     var body: some View {
         if let movie = captions.movie, captions.captions != nil {
-            Button {
-                do {
-                    editing = try CaptionEditDraft(movie: movie, seconds: seconds)
-                } catch {
-                    captions.report("字幕の編集を開けません: \(error)")
+            HStack(spacing: 0) {
+                Button {
+                    do {
+                        editing = try CaptionEditDraft(movie: movie, seconds: seconds)
+                    } catch {
+                        captions.report("字幕の編集を開けません: \(error)")
+                    }
+                } label: {
+                    Label("字幕を編集", systemImage: "character.cursor.ibeam")
+                        .labelStyle(.iconOnly)
+                        .font(.title2)
+                        .frame(width: Chrome.hit, height: Chrome.hit)
+                        .contentShape(Rectangle())
                 }
-            } label: {
-                Label("字幕を編集", systemImage: "character.cursor.ibeam")
-                    .labelStyle(.iconOnly)
-                    .font(.title2)
-                    .frame(width: Chrome.hit, height: Chrome.hit)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.borderless)
-            .help("再生位置の字幕の文字・話者・分割、字幕の挿入、字幕ブロックの位置、話者の間隔、アイコン・名前・ロゴ・文字ロゴ")
-            .accessibilityLabel("字幕を編集")
-            .accessibilityIdentifier("captions-edit")
-            .sheet(item: $editing) { draft in
-                CaptionEditSheet(draft: draft) { captions.reload() }
+                .buttonStyle(.borderless)
+                .help("再生位置の字幕の文字・話者・分割、字幕の挿入、字幕ブロックの位置、話者の間隔、アイコン・名前・ロゴ・文字ロゴ")
+                .accessibilityLabel("字幕を編集")
+                .accessibilityIdentifier("captions-edit")
+                .sheet(item: $editing) { draft in
+                    CaptionEditSheet(draft: draft) {
+                        captions.reload()
+                        saved()
+                    }
+                }
+                // 字幕の一括置換: the whole movie's captions, previewed and undoable
+                // (user, 2026-11-26).
+                Button {
+                    do {
+                        let draft = try CaptionBatchDraft(movie: movie)
+                        draft.reload = {
+                            captions.reload()
+                            saved()
+                        }
+                        replacing = draft
+                    } catch {
+                        captions.report("字幕の一括置換を開けません: \(error)")
+                    }
+                } label: {
+                    Label("字幕を一括置換", systemImage: "text.badge.checkmark")
+                        .labelStyle(.iconOnly)
+                        .font(.title2)
+                        .frame(width: Chrome.hit, height: Chrome.hit)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .help("この動画の字幕すべてを検索して置換します（置換前後の確認、何度でも、元に戻せます）")
+                .accessibilityLabel("字幕を一括置換")
+                .accessibilityIdentifier("captions-batch-replace")
+                .sheet(item: $replacing) { draft in
+                    CaptionBatchReplaceSheet(draft: draft)
+                }
             }
         }
     }

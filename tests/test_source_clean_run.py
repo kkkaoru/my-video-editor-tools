@@ -1103,6 +1103,35 @@ def test_a_chunk_goes_to_the_remote_host_while_this_macs_leases_are_busy(
     assert [json.loads(line)["step"] for line in host] == ["cleanup chunk-00000"] * 2
 
 
+def test_a_host_that_failed_a_chunk_joins_again_after_its_backoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    leases = tmp_path / "gpu-leases"
+    leases.mkdir()
+    (leases / "settings.json").write_text('{"capacity": 1}', "utf-8")
+    blocker = gpu_lease.Waiter(leases, "9", start=9).try_acquire()
+    assert blocker is not None
+    monkeypatch.setenv("REPLAY_REMOTE_SSH", "my-win")
+    monkeypatch.setattr(remote, "ready", lambda host: True)
+    monkeypatch.setattr(runner, "REMOTE_REPROBE_SECONDS", 0.0)  # its backoff has expired
+    recording = make(tmp_path, streams=1, maxStreams=1, sttn={"directory": "/sttn"})
+    runner.configs(recording)
+    commands: list[list[str]] = []
+
+    def job(command: Sequence[str], _log: Path) -> int:
+        commands.append([part for part in command if part.startswith("REPLAY_STTN")])
+        if len(commands) == 1:
+            threading.Timer(0.2, gpu_lease.release, [blocker]).start()
+            return 1  # a transient failure: the host answers again on the next chunk
+        return 0
+
+    runner.run(
+        recording, first=0, last=1, runner=job, free=lambda: 100 * runner.GIB,
+        measure=lambda: IDLE, poll_seconds=0.01, settle_seconds=0.0, leases=leases,
+    )  # fmt: skip
+    assert commands.count(["REPLAY_STTN_REMOTE=my-win"]) >= 2
+
+
 def test_no_chunk_goes_to_a_host_that_is_not_ready(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1119,3 +1148,40 @@ def test_no_chunk_goes_to_a_host_that_is_not_ready(
     runner.run(recording, first=0, last=0, runner=job, free=lambda: 100 * runner.GIB)
     assert [part for part in commands[0] if "REPLAY_STTN" in part] == []
     assert not (tmp_path / "remote-my-win").exists()
+
+
+def test_a_host_that_answers_again_joins_while_every_chunk_waits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The prober notices a host back from a reboot even with no chunk start left to do it.
+
+    Probing only at a chunk's start left my-win dropped for the rest of the run once its
+    in-flight chunks died together and every thread parked in admission (11-23).
+    """
+    leases = tmp_path / "gpu-leases"
+    leases.mkdir()
+    (leases / "settings.json").write_text('{"capacity": 1}', "utf-8")
+    blocker = gpu_lease.Waiter(leases, "9", start=9).try_acquire()
+    assert blocker is not None  # this Mac's only lease stays busy, so the chunk must wait
+    monkeypatch.setenv("REPLAY_REMOTE_SSH", "my-win")
+    down_until = time.monotonic() + 0.3
+
+    def answers(host: str) -> bool:
+        return time.monotonic() > down_until  # down past this chunk's own start probe
+
+    monkeypatch.setattr(remote, "ready", answers)
+    monkeypatch.setattr(runner, "REMOTE_REPROBE_SECONDS", 0.0)
+    recording = make(tmp_path, streams=1, maxStreams=1, sttn={"directory": "/sttn"})
+    runner.configs(recording)
+    commands: list[list[str]] = []
+
+    def job(command: Sequence[str], _log: Path) -> int:
+        commands.append([part for part in command if part.startswith("REPLAY_STTN")])
+        return 0
+
+    threading.Timer(3.0, gpu_lease.release, [blocker]).start()  # so a regression fails, not hangs
+    runner.run(
+        recording, first=0, last=0, runner=job, free=lambda: 100 * runner.GIB,
+        measure=lambda: IDLE, poll_seconds=0.01, settle_seconds=0.0, leases=leases,
+    )  # fmt: skip
+    assert commands == [["REPLAY_STTN_REMOTE=my-win"]]

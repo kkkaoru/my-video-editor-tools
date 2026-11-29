@@ -444,6 +444,7 @@ def caption_style(
         "medianOutlinedShare": round(ordered[len(ordered) // 2], 4) if ordered else 0.0,
     }
     staged = cache.with_name(f".{cache.name}.{os.getpid()}")
+    cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)  # no chunk owns the parent
     staged.write_text(json.dumps(style) + "\n", encoding="utf-8")
     os.replace(staged, cache)
     return style

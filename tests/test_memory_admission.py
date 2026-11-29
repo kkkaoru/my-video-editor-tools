@@ -284,14 +284,15 @@ def test_fast_paging_counts_as_critical_pressure(monkeypatch: pytest.MonkeyPatch
 
 
 LISTING = (
-    "  10    10 python -m replay.recording_steps onsets /p.json\n"
+    "  5     1 python -m replay.source_clean_run /p.json\n"
+    "  10     5 python -m replay.recording_steps onsets /p.json\n"
     "  11    10 python -m replay.speech_onsets tokens.json\n"
-    "  12    12 python -m replay.recording_steps onsets /other.json\n"
+    "  12     1 python -m replay.recording_steps onsets /other.json\n"
     "bad\n"
 )
 # What ps reported resident for these processes; the GPU allocations are not in it.
 RESIDENT = {10: GIB // 4, 11: GIB // 2, 12: GIB}
-FOOTPRINT = {10: GIB // 4, 11: 3 * GIB, 12: GIB}
+FOOTPRINT = {5: 25 * GIB, 10: GIB // 4, 11: 3 * GIB, 12: GIB}
 
 
 def test_group_footprint_sums_the_matching_process_groups(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -299,6 +300,7 @@ def test_group_footprint_sums_the_matching_process_groups(monkeypatch: pytest.Mo
     found = admission.group_footprint(
         lambda arguments: arguments.endswith("onsets /p.json"), read=FOOTPRINT.get
     )
+    # The runner that started the job is not the job: its lifetime maximum is not charged to it.
     assert found == 3 * GIB + GIB // 4
     unreadable = admission.group_footprint(lambda arguments: True, read=lambda _pid: None)
     assert unreadable is None
@@ -390,3 +392,59 @@ def test_a_step_waits_for_free_memory_and_gives_up_after_its_wait() -> None:
         )
         == "only 20% of memory was free after 1800 s (needs 40%)"
     )
+
+
+def test_a_waiting_over_budget_job_holds_off_new_small_reservations(tmp_path: Path) -> None:
+    settings = current(tmp_path)  # 48 GiB, budget 38 GiB
+    notice = admission.WaitNotice(tmp_path, "clips.1.2.3.4096")
+    small = admission.Reservation(tmp_path, "asr", "1", GIB)
+    assert small.try_reserve(settings, lambda: NORMAL) is True  # nothing waits yet
+    small.release()
+    notice.open()
+    try:
+        assert admission.pending(tmp_path) is True
+        blocked = admission.Reservation(tmp_path, "asr", "1", GIB)
+        assert blocked.try_reserve(settings, lambda: NORMAL) is False  # leave it to the stage
+        huge = admission.Reservation(tmp_path, "clips", "1", 60 * GIB)
+        assert huge.try_reserve(settings, lambda: (85, 1)) is True  # the waiter itself runs
+        huge.release()
+    finally:
+        notice.close()
+    assert admission.pending(tmp_path) is False
+    again = admission.Reservation(tmp_path, "asr", "1", GIB)
+    assert again.try_reserve(settings, lambda: NORMAL) is True
+    again.release()
+
+
+def test_reserve_announces_while_an_over_budget_job_waits(tmp_path: Path) -> None:
+    (tmp_path / "settings.json").write_text(
+        json.dumps({"budgetGiB": 38, "peaksGiB": {"clips": 60}}), "utf-8"
+    )
+    states = [(95, 4), (95, 1)]  # critical, then normal: the first attempt is refused
+    seen: list[bool] = []
+
+    def measure() -> tuple[int, int]:
+        seen.append(admission.pending(tmp_path))
+        return states[min(len(seen) - 1, 1)]
+
+    with admission.reserve(
+        "clips", "1", directory=tmp_path, measure=measure, poll_seconds=0,
+        sleep=lambda _: None,
+    ):  # fmt: skip
+        assert admission.pending(tmp_path) is False  # withdrawn once admitted
+    assert seen[1] is True  # the notice stood while it waited
+
+
+def test_an_old_wait_notice_lets_small_jobs_back_in(tmp_path: Path) -> None:
+    settings = current(tmp_path)
+    notice = admission.WaitNotice(tmp_path, "clips.1.2.3.4096")
+    notice.open()
+    try:
+        assert admission.pending(tmp_path) is True
+        notice.path.write_text(f"{0:.3f}", "utf-8")  # a waiter that has not started for an age
+        assert admission.pending(tmp_path) is False
+        small = admission.Reservation(tmp_path, "asr", "1", GIB)
+        assert small.try_reserve(settings, lambda: NORMAL) is True
+        small.release()
+    finally:
+        notice.close()

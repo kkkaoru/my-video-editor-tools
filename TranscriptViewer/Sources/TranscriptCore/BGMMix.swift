@@ -28,6 +28,11 @@ public struct VideoBGMSetting: Codable, Equatable, Sendable {
     /// Play the recording's own separated music bed (the movie's `.bgm.m4a`) instead of a library
     /// track: the delivered audio is the voice alone, so this is the source's music (default on).
     public var separatedBed = true
+    /// Start the track where it is first heard instead of on its volume-free opening (default
+    /// off, so a saved delivery keeps the timing it was made with).
+    public var skipLeadIn = false
+    /// Where the track starts, in seconds; 0 takes where its opening stops being silent.
+    public var startSeconds = 0.0
 
     public init() {}
 
@@ -41,6 +46,16 @@ public struct VideoBGMSetting: Codable, Equatable, Sendable {
         compressorEnabled =
             try container.decodeIfPresent(Bool.self, forKey: .compressorEnabled) ?? true
         separatedBed = try container.decodeIfPresent(Bool.self, forKey: .separatedBed) ?? true
+        skipLeadIn = try container.decodeIfPresent(Bool.self, forKey: .skipLeadIn) ?? false
+        startSeconds = try container.decodeIfPresent(Double.self, forKey: .startSeconds) ?? 0
+    }
+
+    /// Where this setting starts the track: nothing unless `skipLeadIn`, the user's seconds when
+    /// given, otherwise where `detected` says the opening stops being silent.
+    public func startOffset(detected: Double?) -> Double {
+        guard skipLeadIn else { return 0 }
+        if startSeconds > 0 { return startSeconds }
+        return max(0, detected ?? 0)
     }
 
     public func trackID(default defaultID: String?) -> String? {

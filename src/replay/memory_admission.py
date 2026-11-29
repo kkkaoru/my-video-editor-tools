@@ -62,6 +62,10 @@ GIB = 2**30
 # native compose are estimates.
 DEFAULT_PEAKS_GIB = {
     "cleanup-chunk": 7.0,
+    # The same chunk computed on a remote host: its buffers live there, so only the frame feed
+    # is local (0.26 GiB measured 2026-11-23). Charging a remote chunk the local peak capped
+    # cleanup at 2 of the 4 configured streams on a 38 GiB budget.
+    "cleanup-chunk-offload": 0.5,
     "separation": 10.0,
     "asr": 6.0,
     "yolo-track": 4.0,
@@ -71,14 +75,13 @@ DEFAULT_PEAKS_GIB = {
     # bun clips-mac.ts loads about 29 GB of local models (clef 18, clef-flash 6.9, Bonsai 3.4;
     # two swap thrashes on 10-24 ran it outside any reservation); a measured footprint
     # replaces this once recorded.
-    "clips-answers": 30.0,
     "clips": 30.0,
     # yolo_learning's retraining (Ultralytics, batch 8 at 960 px on MPS): an estimate until its
     # first run is measured.
     "yolo-train": 10.0,
 }
 # Placeholders until measured: the measured footprint (x MARGIN) then replaces them outright.
-PLACEHOLDER_PEAKS = frozenset({"clips-answers", "clips"})
+PLACEHOLDER_PEAKS = frozenset({"clips"})
 MARGIN = 1.25
 CAP_FACTOR = 2.0  # a hard cap keeps this much room above the largest measured footprint
 # A hard cap needs this many complete measured runs: peaks grow with recording length.
@@ -100,6 +103,9 @@ VM_STAT = ("/usr/bin/vm_stat",)
 PAGED_IN = re.compile(r"^Swapins:\s+(\d+)\.$", re.MULTILINE)
 PAGE_SIZE = re.compile(r"page size of (\d+) bytes")
 POLL_SECONDS = 15.0
+# How long an over-budget waiter may hold small jobs off; after that it lets them back in, since
+# a stage that cannot start must not idle the machine.
+NOTICE_SECONDS = 600.0
 FREE_WAIT_SECONDS = 1800.0  # a step waiting for free memory gives up after this
 SAMPLE_SECONDS = 10.0
 MAX_SETTINGS_BYTES = 4096
@@ -333,6 +339,55 @@ def _live(path: Path) -> bool:
     return False
 
 
+def pending(directory: Path) -> bool:
+    """Whether an over-budget job waits, so a new small job must leave the machine to it."""
+    waiting = directory / "waiting"
+    if not waiting.is_dir():
+        return False
+    now = time.time()
+    for marker in waiting.iterdir():
+        if not _live(marker):
+            continue
+        try:
+            started = float(marker.read_text("utf-8"))
+        except (OSError, ValueError):
+            started = now
+        if now - started <= NOTICE_SECONDS:  # a waiter that cannot start lets work back in
+            return True
+    return False
+
+
+class WaitNotice:
+    """Tells new small reservations to leave the machine to an over-budget job.
+
+    ``clips`` measures near the whole budget, so it starts only with
+    nothing else held; without this notice the cleanup chunks of the other recordings refilled
+    the ledger between polls and such a stage starved behind them (measured 2026-11-23).
+    """
+
+    def __init__(self, directory: Path, name: str) -> None:
+        self.directory, self.name = directory, name
+        self.path = directory / "waiting" / name
+        self.descriptor: int | None = None
+
+    def open(self) -> None:
+        """Announce the wait until ``close``; repeating it keeps the one marker."""
+        if self.descriptor is not None:
+            return
+        self.path.parent.mkdir(mode=0o700, exist_ok=True)
+        self.descriptor = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(self.descriptor, fcntl.LOCK_EX)
+        self.path.write_text(f"{time.time():.3f}", "utf-8")
+
+    def close(self) -> None:
+        """Withdraw the announcement; nothing else changes."""
+        if self.descriptor is None:
+            return
+        self.path.unlink(missing_ok=True)
+        os.close(self.descriptor)
+        self.descriptor = None
+
+
 def reserved(directory: Path) -> int:
     """Bytes reserved by live jobs on this machine."""
     held = directory / "held"
@@ -354,12 +409,17 @@ class Reservation:
             raise ValueError("Unknown reserved job or owner")
         self.directory, self.job, self.size = directory, job, size
         name = f"{job}.{owner}.{os.getpid()}.{id(self)}.{size}"
+        self.name = name
         self.path = directory / "held" / name
         self.descriptor: int | None = None
 
     def try_reserve(self, current: Settings, measure: Pressure | None = None) -> bool:
         with _ledger(self.directory):
             held = reserved(self.directory)
+            # An over-budget stage needs the whole machine; while it waits, a new small job would
+            # refill the ledger between its polls and starve it (2026-11-23).
+            if self.size <= current.budget and pending(self.directory):
+                return False
             level, state = (pressure if measure is None else measure)()
             fits = held + self.size <= current.budget and level >= MEMORY_FREE_MIN
             # What other processes use shows only in the measured free memory. A job over the
@@ -409,9 +469,12 @@ def reserve(
     place = root() if directory is None else directory
     current = settings(place, physical())
     reservation = Reservation(place, job, owner, current.peaks[job])
+    notice = WaitNotice(place, reservation.name) if reservation.size > current.budget else None
     waiting = False
     while not reservation.try_reserve(current, measure):
         if not waiting:
+            if notice is not None:
+                notice.open()
             # A wait that never ends showed nothing for 8 hours (11/2's clips, 2026-11-03).
             level, state = (pressure if measure is None else measure)()
             print(
@@ -423,9 +486,13 @@ def reserve(
             waiting = True
         sleep(poll_seconds)
         current = settings(place, physical())
+    if notice is not None:
+        notice.close()
     try:
         yield current
     finally:
+        if notice is not None:
+            notice.close()
         reservation.release()
 
 
@@ -465,19 +532,32 @@ def footprint(pid: int) -> int | None:
 def group_footprint(
     match: Callable[[str], bool], read: Callable[[int], int | None] = footprint
 ) -> int | None:
-    """Summed footprints of the process groups of the processes ``match`` finds; None when any
-    live member's footprint is unreadable (such a sample is never recorded)."""
+    """Summed footprints of what the processes ``match`` finds spawn; None when any live member's
+    footprint is unreadable (such a sample is never recorded).
+
+    A job's own tree, not its process group: the long-lived runner that starts every chunk shares
+    the group and its lifetime maximum was charged to each chunk (an offloaded chunk's local work
+    measured 4.18 GiB against a recorded 25.4 GiB peak, which then held the whole 38 GiB budget).
+    shortcut: a helper that double-forks away from its parent is not counted, add a ppid-less
+    match when a job gains one.
+    """
     listing = subprocess.run(
-        ["/bin/ps", "-axo", "pid=,pgid=,args="], capture_output=True, text=True, check=False
+        ["/bin/ps", "-axo", "pid=,ppid=,args="], capture_output=True, text=True, check=False
     ).stdout
     rows = [line.split(None, 2) for line in listing.splitlines()]
-    rows = [row for row in rows if len(row) == 3 and row[0].isdigit()]
-    groups = {row[1] for row in rows if match(row[2])}
+    rows = [row for row in rows if len(row) == 3 and row[0].isdigit() and row[1].isdigit()]
+    parents = {int(row[0]): int(row[1]) for row in rows}
+    owned = {int(row[0]) for row in rows if match(row[2])}
+    for pid in parents:
+        ancestor = pid
+        while ancestor in parents and ancestor not in owned:
+            ancestor = parents[ancestor]
+            if ancestor in owned:
+                owned.add(pid)
+                break
     total = 0
-    for row in rows:
-        if row[1] not in groups:
-            continue
-        value = read(int(row[0]))
+    for pid in owned:
+        value = read(pid)
         if value is None:
             return None
         total += value

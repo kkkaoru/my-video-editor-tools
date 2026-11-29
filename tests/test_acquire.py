@@ -46,6 +46,40 @@ def test_rows_do_not_expose_creator_id_or_media_urls(tmp_path: Path) -> None:
     ]
 
 
+def test_one_unresolvable_row_does_not_hide_every_other_recording(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An ongoing or zero-length replay is listed as unresolved; the rest of the list survives."""
+    api = Mock()
+    api.notices.return_value = [
+        Notice(replay_id="1", anchor_id="2", user_type="1"),
+        Notice(replay_id="2", anchor_id="2", user_type="1"),
+    ]
+    api.resolve.side_effect = [
+        ReplayError("Invalid replay duration."),
+        Recording(replay_id="2", title="Example", available=True, duration=10),
+    ]
+    assert recording_rows(api, anchor_id="2", jobs=tmp_path) == [
+        {
+            "replay_id": "1",
+            "title": "Unresolved",
+            "available": False,
+            "duration": None,
+            "start_time": None,
+            "completed": False,
+        },
+        {
+            "replay_id": "2",
+            "title": "Example",
+            "available": True,
+            "duration": 10,
+            "start_time": None,
+            "completed": False,
+        },
+    ]
+    assert capsys.readouterr().err == "1: unresolved (Invalid replay duration.)\n"
+
+
 def test_saved_but_unavailable_row(tmp_path: Path) -> None:
     output = tmp_path / "old.mp4"
     output.write_bytes(b"complete")

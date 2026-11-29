@@ -584,12 +584,16 @@ def test_a_video_config_without_clips_makes_none(tmp_path: Path) -> None:
     assert viewer.clips(pipeline, lambda _command, _log: None) == {
         "skipped": "video-config.json clips: false"
     }
-    assert viewer.clips_answers(pipeline, lambda _command, _log: None) == {
-        "skipped": "video-config.json clips: false"
-    }
 
 
-def test_the_clip_answers_are_computed_ahead_on_their_own_log(
+STEM = "2026-10-21_18-30-00_JST_replay-123-review"
+
+
+def _ready(_request: urllib.request.Request) -> dict[str, object]:
+    return {"status": "ready", "record": {"clips": [{}, {}, {}]}}
+
+
+def test_the_clip_data_is_computed_on_the_steps_own_log(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pipeline = published(tmp_path)
@@ -601,10 +605,10 @@ def test_the_clip_answers_are_computed_ahead_on_their_own_log(
     def run(command: Sequence[str], log: Path) -> None:
         commands.append((list(command), log.name))
 
-    assert viewer.clips_answers(pipeline, run) == {"computed": True}
+    viewer._compute_clips(pipeline, run, STEM, pipeline.logs / "clips.log")
     copied = pipeline.work / "clips-data.json"
     assert commands == [
-        (["/bin/bun", str(root / "src/bin/clips-mac.ts"), str(copied)], "clips-answers.log")
+        (["/bin/bun", str(root / "src/bin/clips-mac.ts"), str(copied)], "clips.log")
     ]
 
 
@@ -618,7 +622,10 @@ def test_the_clip_data_is_read_without_the_lock_a_sync_holds_through_its_uploads
     monkeypatch.setattr(
         "fcntl.flock", lambda stream, _operation: locked.append(Path(stream.name).name)
     )
-    assert viewer.clips_answers(pipeline, lambda _command, _log: None) == {"computed": True}
+    assert viewer.clips(pipeline, lambda _command, _log: None, fetch=_ready) == {
+        "video": STEM,
+        "clips": 3,
+    }
     assert locked == ["clips-mac.lock"]
 
 
@@ -631,7 +638,10 @@ def test_the_clip_data_is_read_again_after_a_sync_swapped_its_folder(
     monkeypatch.setattr("shutil.which", lambda _name: "/bin/bun")
     (root / "data").rename(root / "data.next")
     monkeypatch.setattr("time.sleep", lambda _seconds: (root / "data.next").rename(root / "data"))
-    assert viewer.clips_answers(pipeline, lambda _command, _log: None) == {"computed": True}
+    assert viewer.clips(pipeline, lambda _command, _log: None, fetch=_ready) == {
+        "video": STEM,
+        "clips": 3,
+    }
     assert (pipeline.work / "clips-data.json").read_text(encoding="utf-8") == '{"id": "v"}'
 
 
@@ -646,11 +656,11 @@ def test_clip_data_that_stays_missing_stops_the_step(
     slept: list[float] = []
     monkeypatch.setattr("time.sleep", slept.append)
     with pytest.raises(FileNotFoundError):
-        viewer.clips_answers(pipeline, lambda _command, _log: None)
+        viewer._compute_clips(pipeline, lambda _command, _log: None, STEM, pipeline.logs / "c.log")
     assert slept == [2.0, 2.0, 2.0, 2.0, 2.0]
 
 
-def test_clip_answers_that_fail_only_leave_the_work_to_the_clips_step(
+def test_clip_data_that_fails_stops_the_step(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pipeline = published(tmp_path)
@@ -660,10 +670,8 @@ def test_clip_answers_that_fail_only_leave_the_work_to_the_clips_step(
     def run(_command: Sequence[str], _log: Path) -> None:
         raise ReplayError("Producer failed (1)")
 
-    assert viewer.clips_answers(pipeline, run) == {
-        "computed": False,
-        "error": "Producer failed (1)",
-    }
+    with pytest.raises(ReplayError, match=r"Producer failed \(1\)"):
+        viewer._compute_clips(pipeline, run, STEM, pipeline.logs / "c.log")
 
 
 def test_web_hls_publishes_the_final_delivery_s_ladder(

@@ -954,3 +954,24 @@ def test_the_cards_it_fits_are_printed_for_the_config(
     monkeypatch.setattr(clip, "card_boxes", lambda config: [None])
     with pytest.raises(ReplayError, match="shows no card"):
         clip.fit_cards(loaded)
+
+
+def test_the_srt_leaves_out_a_caption_deleted_in_the_viewer() -> None:
+    """The subtitles beside the clip say what it draws: a title the viewer deleted is not in
+    them, and the ones it kept are (user, 2026-11-24)."""
+    plan: dict[str, object] = {
+        "speakers": [{"id": "left", "laneX": -262.0}],
+        "titles": [
+            {"text": "けす", "startFrame": 90, "endFrame": 100, "speaker": "left", "x": -262.0,
+             "y": 823.0},
+            {"text": "のこす", "startFrame": 100, "endFrame": 130, "speaker": "left",
+             "x": -262.0, "y": 823.0},
+        ],
+    }  # fmt: skip
+    edits: dict[str, object] = {
+        "titles": [{"startFrame": 90, "speaker": "left", "text": "けす", "removed": True}]
+    }
+    written = clip.subtitles(plan, edits)
+    assert "けす" not in written
+    assert "のこす" in written
+    assert "00:00:03,333 --> 00:00:04,333" in written

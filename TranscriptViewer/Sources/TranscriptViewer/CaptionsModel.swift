@@ -163,6 +163,9 @@ final class CaptionsModel {
     private(set) var movie: URL?
     /// The open movie's caption position, as saved beside it (`<stem>.caption-layout.json`).
     private(set) var layout = CaptionLayout.plan
+    /// The open movie's registered subtitle preset, as stored beside it
+    /// (`<stem>.subtitle-preset.json`); nil draws its plan's own style (style 20).
+    private(set) var preset: SubtitlePresetSelection?
     /// Speakers hidden in the open movie (`CaptionPlan.unassigned`: titles without one).
     var hiddenSpeakers: Set<String> = [] { didSet { refresh() } }
     /// The plan placed by `layout` without the hidden speakers: what is drawn and exported.
@@ -305,6 +308,82 @@ final class CaptionsModel {
         defaults?.set(looks, forKey: Self.looksKey)
     }
 
+    /// The preset's style, drawn and exported instead of the plan's own; nil is the plan's.
+    var presetStyle: MotionCaptionStyle? { preset?.style }
+
+    /// Reads `movie`'s stored preset; a file the catalog no longer has is reported, not drawn.
+    private func loadPreset(_ movie: URL?) {
+        preset = nil
+        guard let movie else { return }
+        do {
+            guard let stored = try SubtitlePresetStore.load(beside: movie) else { return }
+            guard stored.resolved != nil else {
+                issue = "登録されていない字幕プリセットです: \(stored.preset)"
+                return
+            }
+            preset = stored
+        } catch {
+            issue = "字幕プリセットを読めません: \(error.localizedDescription)"
+        }
+    }
+
+    /// Stores `preset` beside the open movie and draws it from now on. The video's own colour
+    /// choices are dropped: the preset is what colours its captions.
+    func apply(preset chosen: SubtitlePreset) {
+        guard let movie else { return }
+        do {
+            let stored = SubtitlePresetSelection(chosen)
+            try SubtitlePresetStore.save(stored, beside: movie)
+            preset = stored
+            clearLook()
+            refresh()
+        } catch {
+            issue = "字幕プリセットを保存できません: \(error.localizedDescription)"
+        }
+    }
+
+    /// Adds a preset the person made and applies it to the open movie.
+    func addPreset(_ preset: SubtitlePreset) {
+        UserSubtitlePresets.add(preset)
+        apply(preset: preset)
+    }
+
+    /// Removes a preset the person added; the open movie falls back to the standard one. The
+    /// defaults are a parameter so the app's own check deletes from a scratch suite, not the
+    /// person's list (user, 2026-11-24).
+    func removePreset(id: String, from defaults: UserDefaults = .standard) {
+        UserSubtitlePresets.remove(id: id, from: defaults)
+        if preset?.preset == id { clearPreset() }
+    }
+
+    /// The open movie draws the standard preset (style 20) again, as a video with no choice does.
+    func clearPreset() {
+        guard let movie else { return }
+        try? FileManager.default.removeItem(at: SubtitlePresetStore.url(beside: movie))
+        preset = nil
+        refresh()
+    }
+
+    /// Forgets the open movie's own colour choices, so the preset's colours show.
+    private func clearLook() {
+        applyingLook = true
+        defer { applyingLook = false }
+        usesGradient = true
+        topColour = nil
+        bottomColour = nil
+        borderColour = nil
+        topLocationOverride = nil
+        bottomLocationOverride = nil
+        smoothnessOverride = nil
+        showsShadow = true
+        shadowColour = nil
+        shadowOffsetYOverride = nil
+        shadowSigmaOverride = nil
+        shadowOpacityOverride = nil
+        if let movie { looks[PlaybackResume.key(for: movie)] = nil }
+        defaults?.set(looks, forKey: Self.looksKey)
+    }
+
     /// Reads `movie`'s plan off the main actor; nil clears it (no movie, or its volume is gone).
     func open(_ movie: URL?) {
         watching?.cancel()
@@ -315,6 +394,7 @@ final class CaptionsModel {
         pendingBannerStyle = nil
         hiddenSpeakers = []
         applyLook(movie)
+        loadPreset(movie)
         loadStandIn()
         loadLiveEdits()
         reload()
@@ -482,22 +562,46 @@ final class CaptionsModel {
     var fill: CaptionFill? { look.fill(plan: captions?.plan) }
 
     /// Single colours for every speaker while グラデーション is off (version 2).
-    var speakerFills: [String: CaptionFill] { look.speakerFills(plan: captions?.plan) }
+    /// Single colours for every speaker while グラデーション is off (version 2); a preset colours
+    /// every speaker in its own colours, so a title and its speaker cannot disagree.
+    var speakerFills: [String: CaptionFill] {
+        if let ids = captions?.plan.speakers?.map(\.id), let chosen = preset?.resolved {
+            return chosen.speakerFills(ids)
+        }
+        return look.speakerFills(plan: captions?.plan)
+    }
 
     var overlaySettings: CaptionOverlaySettings {
         CaptionOverlaySettings(
             captions: captions, plan: placed, revision: revision, fill: fill,
-            shadow: shadow, speakerFills: speakerFills, showsCaptions: isShown, underlay: underlay,
+            shadow: shadow, speakerFills: speakerFills, style: presetStyle,
+            showsCaptions: isShown, underlay: underlay,
             safeZone: safeZone, iconless: iconless, spanIcons: spanIcons,
-            standIn: effectiveStandIn, standInSlot: standInSlot,
-            standInWindows: effectiveStandInWindows,
-            standInHiddenCaptionWindows: effectiveStandInHiddenCaptionWindows,
+            standIn: previewImage ?? effectiveStandIn,
+            standInSlot: previewImage != nil ? previewSlot : standInSlot,
+            standInWindows: previewImage != nil ? [] : effectiveStandInWindows,
+            standInHiddenCaptionWindows: previewImage != nil
+                ? [] : effectiveStandInHiddenCaptionWindows,
             standInFadeSeconds: effectiveStandInFadeSeconds,
             countdown: countdown, countdownFrames: countdownFrames, countdownBox: countdownBox)
     }
 
     /// The image shown in the caption column while no caption is on screen.
     private(set) var standIn: CGImage?
+    /// The clip range's registered image the player draws while the playhead is inside it: a
+    /// preview of what the export writes, set by the export panel (user, 2026-11-22).
+    private(set) var previewImage: CGImage?
+    private(set) var previewSlot: CGRect?
+
+    /// Shows a clip range's image where the export draws it, or clears it with nil. Only these two
+    /// properties change: `overlaySettings` carries them to the player, so an image that animates
+    /// on every playhead tick no longer re-places the captions, rebuilds their bitmaps and
+    /// re-registers the overlay's time observer 10 times a second (user, 2026-12-02).
+    func previewClipImage(_ image: CGImage?, slot: CGRect?) {
+        guard previewImage !== image || previewSlot != slot else { return }
+        previewImage = image
+        previewSlot = slot
+    }
     /// Where it may appear (the edits' windows), and the live countdown's images and frames.
     private(set) var standInWindows: [(start: Int, end: Int)] = []
     /// Per-video marshmallow card sidecar and image, when present beside the movie.

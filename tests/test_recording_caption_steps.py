@@ -240,6 +240,61 @@ def test_the_cut_plan_rebinds_every_reference_role_and_runs_the_workflow(tmp_pat
     )  # fmt: skip
 
 
+def test_a_cut_off_plan_projects_its_native_inputs_from_the_kept_cuts(tmp_path: Path) -> None:
+    path = configure(tmp_path)
+    plan = tmp_path / "replay-123/cut-plan-v1"
+    (tmp_path / "edit").mkdir()
+    (tmp_path / "edit/video-config.json").write_text(
+        '{"version": 1, "cut": {"nonSpeech": false}}', "utf-8"
+    )
+    removed = {
+        "cuts": [
+            {"source_start_frame": 0, "source_end_frame": 90, "output_start_frame": 0},
+            {"source_start_frame": 120, "source_end_frame": 300, "output_start_frame": 90},
+        ],
+        "audioSupport": {"removedFrames": [[90, 120]], "silentLabelsRemoved": [1]},
+        "nonSpeechRemovalVerified": True,
+    }
+    producers = Producers(tmp_path)
+    ran: list[str] = []
+
+    def produce(command: Sequence[str], log: Path) -> None:
+        name = command[command.index("-m") + 1]
+        if name == "replay.workflow" and "cut-plan-v1" in command[command.index("-m") + 2]:
+            (plan / "supported-cuts.json").write_text(json.dumps(removed), "utf-8")
+            (plan / "native-config.json").write_text("{}", "utf-8")
+            return
+        elif name in (
+            "replay.delivery_captions",
+            "replay.caption_consumer_binding",
+            "replay.caption_native_inputs",
+        ):
+            ran.append(name)
+            output = [
+                a
+                for a in command
+                if a.endswith(("projected-tokens.json", "native-config.json", "recognition-inputs"))
+            ]
+            if output[0].endswith("recognition-inputs"):
+                Path(output[0]).mkdir()
+                Path(output[0], "segments.json").write_text("{}", "utf-8")
+            else:
+                Path(output[0]).write_text("{}", "utf-8")
+            return
+        producers(command, log)
+
+    steps.execute("cut-plan", path, run=produce, graph=captions.BACK)
+    assert ran == [
+        "replay.delivery_captions",
+        "replay.caption_consumer_binding",
+        "replay.caption_native_inputs",
+    ]
+    kept = json.loads((plan / "supported-cuts.json").read_text(encoding="utf-8"))
+    assert kept["cuts"] == [
+        {"source_start_frame": 0, "source_end_frame": 300, "output_start_frame": 0}
+    ]
+
+
 def test_a_cut_plan_retried_after_a_failure_starts_from_a_fresh_workflow(tmp_path: Path) -> None:
     path = configure(tmp_path)
     stale = tmp_path / "replay-123/cut-plan-v1/state-v1/prepare-lineage.json"
@@ -1661,10 +1716,16 @@ def test_the_caption_plan_step_writes_the_plan_and_faces_beside_the_delivery(
     (tmp_path / "steps/publish.json").write_text(
         json.dumps({"outputs": {"delivery": str(delivery)}}), encoding="utf-8"
     )
-    plan = {"titles": [{"text": "a"}, {"text": "b"}], "burned": False}
+    plan = {
+        "titles": [
+            {"text": "a", "startFrame": 0, "endFrame": 30},
+            {"text": "b", "startFrame": 30, "endFrame": 60},
+        ],
+        "burned": False,
+    }
     built: list[tuple[Path, Path]] = []
 
-    def build(work: Path, movie: Path) -> tuple[dict[str, object], None]:
+    def build(work: Path, movie: Path, **_options: object) -> tuple[dict[str, object], None]:
         built.append((work, movie))
         return plan, None
 
@@ -1712,6 +1773,7 @@ def test_the_caption_plan_step_writes_the_plan_and_faces_beside_the_delivery(
     assert receipt == {
         "plan": steps.pin(delivery.with_name("d-review.captions.json")),
         "faces": steps.pin(delivery.with_name("d-review.faces.json")),
+        "srt": steps.pin(delivery.with_name("d-review.srt")),
         "bgm": None,
         "titles": 2, "burned": False,
     }  # fmt: skip
@@ -1777,7 +1839,7 @@ def test_a_delivery_that_keeps_its_music_times_the_plan_by_the_speaker_s_voice(
         return target
 
     plan = {"titles": [], "burned": False}
-    monkeypatch.setattr(caption_plan, "build", lambda _work, _movie: (plan, None))
+    monkeypatch.setattr(caption_plan, "build", lambda _work, _movie, **_k: (plan, None))
     monkeypatch.setattr(pipeline_completion, "transcript", lambda _candidate: [])
     monkeypatch.setattr(caption_revision, "silent_spans", silent_spans)
     monkeypatch.setattr(caption_revision, "speech_loudness", lambda _ffmpeg, _movie: -18.0)

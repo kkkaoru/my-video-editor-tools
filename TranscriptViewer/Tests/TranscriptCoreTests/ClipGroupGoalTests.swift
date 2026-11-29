@@ -121,6 +121,27 @@ struct ClipGroupGoalTests {
         #expect(exporter.ranges.map(\.start) == [0, 20])
     }
 
+    // MARK: - 4. 書き出しは選んだグループだけを書く
+
+    @Test func theExportWritesTheSelectedGroupOnly() throws {
+        let fixture = try BGMFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        let movie = fixture.root.appending(path: "own.mp4")
+        try Data("movie".utf8).write(to: movie)
+        let model = ExportModel(exporter: { _, _ in }, space: ExportModelTests.roomy)
+        model.open(movie)
+        model.ranges = [ExportRange(start: 0, end: 5)]
+        model.addGroup()
+        model.ranges = [ExportRange(start: 20, end: 25), ExportRange(start: 30, end: 31)]
+        model.selectGroup(at: 1)
+        // Group 2 is the one chosen, so its two ranges are what gets written: every group here
+        // wrote group 1's footage over the chosen group's captions (user, 2026-11-23).
+        #expect(model.pieces().map(\.seconds) == [5, 1])
+        #expect(model.pieces().flatMap(\.ranges).allSatisfy { $0.start >= 20 })
+        model.selectGroup(at: 0)
+        #expect(model.pieces().map(\.seconds) == [5])
+    }
+
     // MARK: - 1. 切り抜き区間に BGM を残さない
 
     /// Measures the delivery's own audio over every range of its clip groups against the

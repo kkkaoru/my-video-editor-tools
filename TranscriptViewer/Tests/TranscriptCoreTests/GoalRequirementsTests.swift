@@ -364,8 +364,10 @@ struct GoalRequirementsTests {
         model.workspace = TestWorkspace()
         model.open(movie)
         model.ranges = [ExportRange(start: 0, end: 2), ExportRange(start: 2, end: 4)]
-        // Every setting the panel offers, on.
+        // Every setting the panel offers, on; the high-quality pass off, so the 720p switch is the one that
+        // decides the written edge (with it on the high-quality pass wins over that switch).
         model.outputs720p = true
+        model.highQuality = false
         model.includesBGM = true
         let output = fixture.root.appending(path: "out.mp4")
         session.videoBGM.open(
@@ -378,7 +380,11 @@ struct GoalRequirementsTests {
         let job = try #require(await recorder.jobs.last)
         // 720p, the BGM and the range order reach the job.
         #expect(job.maxShortEdge == 720)
-        #expect(job.music == music)
+        // The bed reaches the job; the fit and per-segment fades are the group's own, added by
+        // the write. A group that plays the bed without naming its own level plays at the group's
+        // default, not at the movie's ducking gain (user, 2026-12-02).
+        #expect(job.music?.file == music?.file)
+        #expect(job.music?.gain == Float(ExportModel.groupBGMDefaultGain))
         // The wrap is snapped to a pause, so the starts move; both ranges stay.
         #expect(job.ranges.count == 2)
         #expect(job.ranges.allSatisfy { $0.start >= 0 && $0.end <= 4 })

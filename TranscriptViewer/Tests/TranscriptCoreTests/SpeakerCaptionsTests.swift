@@ -173,7 +173,9 @@ struct SpeakerCaptionsTests {
         let output = fixture.folder.appending(path: "speakers.mp4")
         export.export(to: output, captions: model)
         await export.task?.value
-        #expect(export.status == "書き出しました: speakers.mp4")
+        // The 720p switch's note names how the picture was made: this export has no high-quality pass to run
+        // on the movie's own cuts, so it says （720p） (user, 2026-11-30).
+        #expect(export.status == "書き出しました: speakers.mp4（720p）")
         let frames = try await AVURLAsset(url: output).load(.duration).seconds * 30
         #expect(abs(frames - 45) < 1)
     }

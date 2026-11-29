@@ -321,6 +321,23 @@ def test_speech_across_a_whole_audio_hole_keeps_both_ends_and_is_kept() -> None:
     assert result.silent_labels == ()
 
 
+def test_speech_starting_in_the_partial_frame_before_a_hole_is_kept() -> None:
+    # 11/24 (2026-11-24): 「で」 recognized from 439.0157 s, inside the last partial frame of
+    # audio (which ends 439.022 s), across a 1.067 s source hole, to 0.24 s after it.
+    clock = AudioFrameClock((0, 16712), (8176, 15288), 8000, Fraction(1, 8000))
+    label = ClockLabel("で", 1.0157, 2.332, "raw:1")
+    result = intersect((CutSpan(0, 40, 0),), (label,), clock, fps=10)
+    assert result.removed == ((10, 21),)
+    assert result.cuts == (CutSpan(0, 10, 0), CutSpan(21, 40, 10))
+    assert result.silent_labels == ()
+
+
+def test_speech_starting_inside_a_hole_is_refused() -> None:
+    clock = AudioFrameClock((0, 16712), (8176, 15288), 8000, Fraction(1, 8000))
+    with pytest.raises(ReplayError, match="intersects recognized speech"):
+        intersect((CutSpan(0, 40, 0),), (ClockLabel("で", 1.5, 2.332, "raw:1"),), clock, fps=10)
+
+
 def test_a_whole_removed_frame_of_decoded_audio_under_a_bridging_label_is_not_bridged() -> None:
     decoded = ((Fraction(0), Fraction(11, 10)), (Fraction(5, 2), Fraction(4)))
     assert not _bridges_holes(Fraction(4, 5), Fraction(27, 10), ((10, 25),), 10, decoded)

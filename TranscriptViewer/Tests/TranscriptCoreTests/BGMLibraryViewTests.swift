@@ -135,7 +135,7 @@ struct BGMLibraryViewTests {
         #expect(model.newURL.isEmpty)
         model.newURL = "https://example/bad"
         let view = BGMLibraryView(model: model)
-        try view.addForm.inspect().find(button: "保存").tap()
+        try view.addForm.inspect().find(button: "登録").tap()
         for _ in 0..<100 where model.addMessage != "保存できませんでした: 403" {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -159,7 +159,7 @@ struct BGMLibraryViewTests {
         #expect(
             try empty.inspect().find(text: "BGMライブラリが見つかりません").string()
                 == "BGMライブラリが見つかりません")
-        #expect(try empty.addForm.inspect().find(button: "保存").isDisabled())
+        #expect(try empty.addForm.inspect().find(button: "登録").isDisabled())
     }
 
     @Test func thumbnailFallsBackAndChannelWithoutLinkIsPlainText() throws {

@@ -26,6 +26,7 @@ Receipts are local evidence, not attestations; ``qualityApproved`` stays false.
 """
 
 import argparse
+import difflib
 import hashlib
 import json
 import os
@@ -34,7 +35,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from replay import caption_absence, caption_plan, caption_revision, movie_decode
+from replay import caption_absence, caption_edits, caption_plan, caption_revision, movie_decode
 from replay.core import ReplayError
 from replay.delivery_output_names import delivery_stem
 from replay.edit_completion import REQUIRED_STAGES, load_config
@@ -48,6 +49,7 @@ STEP_NAMES = (
     "cut-plan", "paging", "placement", "caption-parts", "compose", "finish",
 )  # fmt: skip
 LEGACY_RENDER = "caption-render"  # the step that burned captions before the caption plan
+EDITS_SUFFIX = ".caption-edits.json"  # a viewer's saved corrections, beside the delivery
 
 
 def sha256(path: Path) -> str:
@@ -147,6 +149,112 @@ def spoken(text: str, carried: str) -> str:
     return text[position:].lstrip()  # a line may end in the space a word led with (eWgX, 11-03)
 
 
+def records(value: object) -> list[dict[str, object]]:
+    return [record(row) for row in value] if isinstance(value, list) else []
+
+
+def saved_edits(movie: Path) -> list[dict[str, object]]:
+    """The saved caption edits for this delivery: its own, else the newest earlier revision's."""
+    beside = movie.with_name(f"{movie.stem}{EDITS_SUFFIX}")
+    earlier = beside if beside.is_file() else earlier_edits(movie)
+    return records(read(earlier).get("titles")) if earlier is not None else []
+
+
+def earlier_edits(movie: Path) -> Path | None:
+    """The newest other revision's saved edits of this delivery's stem, if any."""
+    parents = movie.parents
+    if len(parents) < 4 or parents[2].name != "revisions":
+        return None
+    beside = movie.with_name(f"{movie.stem}{EDITS_SUFFIX}")
+    others = sorted(
+        (path for path in (parents[3] / "revisions").glob(f"*/delivery/*{EDITS_SUFFIX}")
+         if path.with_name(path.name.replace(EDITS_SUFFIX, ".mp4")).stem == movie.stem
+         and path != beside), key=lambda path: path.stat().st_mtime, reverse=True)  # fmt: skip
+    return others[0] if others else None
+
+
+def carried_edits(movie: Path, plan: dict[str, object]) -> list[dict[str, object]]:
+    """This movie's saved edits, keyed to ``plan`` and written beside it for the viewers.
+
+    A viewer saves its corrections beside the delivery it was made on; a reprocessed revision
+    re-pages the same speech at other frames (2026-11-24: the corrections to
+    ``youtube-FeR-drWHf4c`` were missing from its new revision), so they are keyed to this plan's
+    titles by their words before anything draws them.
+    """
+    beside = movie.with_name(f"{movie.stem}{EDITS_SUFFIX}")
+    if beside.is_file():
+        return records(read(beside).get("titles"))
+    earlier = earlier_edits(movie)
+    if earlier is None:
+        return []
+    moved, unmatched = caption_edits.carried(read(earlier), plan)
+    if unmatched:
+        print(f"not carried, no single plan title says it: {unmatched}", file=sys.stderr)
+    beside.write_text(
+        json.dumps({"version": 1, **moved}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return records(moved.get("titles"))
+
+
+def plan_srt(plan: dict[str, object], edits: Sequence[dict[str, object]]) -> str:
+    """The SRT of the captions a viewer draws from ``plan``: one block per page, edits applied.
+
+    Keyed by the page's start frame, then by its words: an edit names the page it corrected.
+    A page split into parts draws those parts; a removed page is left out.
+    """
+    pages = [
+        (str(title.get("text", "")), caption_plan.integer(title["startFrame"], "startFrame"),
+         caption_plan.integer(title["endFrame"], "endFrame"))
+        for title in records(plan.get("titles"))
+    ]  # fmt: skip
+    for edit in edits:
+        frame = edit.get("startFrame")
+        hit = next((index for index, (_, start, _) in enumerate(pages) if start == frame), None)
+        if hit is None:
+            said = caption_edits.keyed(edit.get("text", ""))
+            scores = sorted(
+                ((difflib.SequenceMatcher(None, said, caption_edits.keyed(text)).ratio(), index)
+                 for index, (text, _, _) in enumerate(pages)),
+                key=lambda item: -item[0],
+            )  # fmt: skip
+            hit = scores[0][1] if scores and scores[0][0] >= caption_edits.THRESHOLD else None
+        if hit is None:
+            continue
+        text, start, end = pages[hit]
+        if edit.get("removed"):
+            pages[hit] = ("", start, end)
+        elif edit.get("parts"):
+            parts = "\n".join(str(record(part).get("text", "")) for part in records(edit["parts"]))
+            pages[hit] = (parts, start, end)
+        elif edit.get("newText") is not None:
+            pages[hit] = (str(edit["newText"]), start, end)
+        else:
+            pages[hit] = (text, start, end)
+    return srt([page for page in pages if page[0]])
+
+
+def write_sidecar(movie: Path, plan: dict[str, object], edits: Sequence[dict[str, object]]) -> Path:
+    """Write the drawn captions' SRT beside ``movie`` and pin it in the revision's evidence."""
+    sidecar = movie.with_suffix(".srt")
+    sidecar.write_text(plan_srt(plan, edits), encoding="utf-8")
+    index = movie.parent.parent / "metadata" / INDEX_NAME
+    if index.is_file():
+        value = read(index)
+        value["srt"] = pin(sidecar)
+        index.write_text(json.dumps(value, indent=1) + "\n", encoding="utf-8")
+    return sidecar
+
+
+def drawn_srt(movie: Path, captions: Sequence[tuple[str, int, int]]) -> str:
+    """The SRT beside ``movie``: the drawn plan's pages with its saved edits, else the spoken."""
+    path = movie.with_name(f"{movie.stem}{caption_plan.SUFFIX}")
+    if path.is_file():
+        plan = read(path)
+        if plan.get("burned") is False and records(plan.get("titles")):
+            return plan_srt(plan, saved_edits(movie))
+    return srt(captions)
+
+
 def srt(captions: Sequence[tuple[str, int, int]]) -> str:
     blocks = [
         f"{number}\n{srt_time(start)} --> {srt_time(end)}\n{text}\n"
@@ -160,9 +268,19 @@ def pin(path: Path) -> dict[str, object]:
 
 
 def publish(
-    root: Path, *, movie: Path, steps: Path, candidate: Path, revision: str
+    root: Path,
+    *,
+    movie: Path,
+    steps: Path,
+    candidate: Path,
+    revision: str,
+    plan_from: Path | None = None,
 ) -> tuple[Path, Path]:
-    """Link the movie into the recording's storage revision, write its SRT and evidence index."""
+    """Link the movie into the recording's storage revision, write its SRT and evidence index.
+
+    ``plan_from`` names the movie whose caption plan and saved edits draw the SRT when the plan
+    is not beside the new revision's movie yet (a republished master carries it afterwards).
+    """
     config = load_config(root)
     if config.storage_root is None:
         raise ReplayError("Bind the recording's storage root first")
@@ -176,10 +294,11 @@ def publish(
     if not delivery.samefile(movie):
         raise ReplayError(f"{delivery} exists and is not the pipeline's movie")
     sidecar = delivery.with_suffix(".srt")
-    text = srt(transcript(candidate))
-    if sidecar.exists() and sidecar.read_text(encoding="utf-8") != text:
-        raise ReplayError(f"{sidecar} exists with other captions")
-    sidecar.write_text(text, encoding="utf-8")
+    if not sidecar.exists():
+        # The drawn pages when a plan is already beside the movie, else the spoken words.
+        sidecar.write_text(
+            drawn_srt(plan_from or delivery, transcript(candidate)), encoding="utf-8"
+        )
     index = revision_root / "metadata" / INDEX_NAME
     value = {
         "version": 1,
@@ -306,7 +425,8 @@ def stage_failures(index: dict[str, object], *, ffmpeg: str, ffprobe: str) -> di
         failures["source_caption_mask"] = mask
     captions = transcript(Path(str(record(index["candidate"])["path"])))
     sidecar = Path(str(record(index["srt"])["path"]))
-    if not sidecar.is_file() or sidecar.read_text(encoding="utf-8") != srt(captions):
+    drawn = drawn_srt(movie, captions)
+    if not sidecar.is_file() or sidecar.read_text(encoding="utf-8") != drawn:
         failures["transcription"] = "the SRT sidecar differs from the displayed captions"
     placement = outputs(steps["placement"])
     frames = int(str(video[0]["nb_read_packets"])) if video else 0

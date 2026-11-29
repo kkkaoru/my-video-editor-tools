@@ -346,29 +346,13 @@ def _compute_clips(pipeline: Pipeline, run: Runner, video: str, log: Path) -> No
         run([bun, str(WEB_VIEWER / "src" / "bin" / "clips-mac.ts"), str(data)], log)
 
 
-def clips_answers(pipeline: Pipeline, run: Runner) -> dict[str, object]:
-    """The clip points computed once the HLS encode ended, while the uploads run (2026-11-06).
-
-    clips-mac keeps its deciders' answers, and the data's cues do not change with the master, so
-    ``clips`` afterwards asks only for the titles and stores the record under the master's key.
-    A failure here costs only that time: ``clips`` computes them again and stands for the result.
-    """
-    if video_config.value(pipeline.path_of("editRoot"), "clips", True) is False:
-        return {"skipped": "video-config.json clips: false"}
-    log = pipeline.logs / "clips-answers.log"
-    try:
-        _compute_clips(pipeline, run, delivery(pipeline).stem, log)
-    except ReplayError as error:
-        return {"computed": False, "error": str(error)}
-    return {"computed": True}
-
-
 def clips(pipeline: Pipeline, run: Runner, *, fetch: Fetch = _fetch) -> dict[str, object]:
     """The Mac computes the clip points from the uploaded data, then the viewer must report them.
 
-    The viewer keys a record by the published movie, so this runs after the master; what
-    ``clips_answers`` computed is reused. A recording whose ``video-config.json`` sets
-    ``clips: false`` makes none.
+    The viewer keys a record by the published movie, so this runs after the master, and it
+    computes the answers itself: the separate pre-computation stage that once ran beside the
+    uploads held ~30 GB of clip models for the whole recording and is gone (user, 2026-11-29).
+    A recording whose ``video-config.json`` sets ``clips: false`` makes none.
     """
     if video_config.value(pipeline.path_of("editRoot"), "clips", True) is False:
         return {"skipped": "video-config.json clips: false"}

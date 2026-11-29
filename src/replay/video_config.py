@@ -75,6 +75,9 @@ from replay.core import ReplayError
 from replay.recordings import record
 
 NAME = "video-config.json"
+# Why a recording keeps its original music: the session start asked for it (the intake's
+# ``--bgm on``). ``audio.delivery: original-mix`` refuses an empty intent.
+SESSION_BGM_INTENT = "セッション開始時にBGMを含める選択をした（TranscriptViewer）"
 KEYS = frozenset(
     {"version", "orientation", "speakers", "captions", "audio", "cut", "cleanup", "clips",
      "channelLabel", "asrGlossary", "verticals", "speechEdit"}

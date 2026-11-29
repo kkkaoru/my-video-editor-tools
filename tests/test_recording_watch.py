@@ -1,6 +1,7 @@
 """The watcher stays silent while a queue works and reports each actionable event once."""
 
 import json
+import os
 from pathlib import Path
 from typing import TypedDict
 
@@ -179,6 +180,7 @@ def test_each_finished_step_is_reported_once_with_its_place_and_status_shows_the
     ]
     monkeypatch.setattr(recording_progress, "running_steps", lambda *_a, **_k: running)
     arguments = ["--queue", "q.json", "--defaults", "d.json", "--jobs", "jobs", "--status"]
+    (tmp_path / "q.json").write_text(json.dumps({"recordings": ["7"]}), encoding="utf-8")
     assert watch.main(arguments) == 0
     count = len(watch.STEPS)
     assert capsys.readouterr().out == (
@@ -189,9 +191,26 @@ def test_each_finished_step_is_reported_once_with_its_place_and_status_shows_the
     )
 
 
-def test_the_status_of_a_done_recording_names_no_step_added_after_it(
+def test_the_status_lists_a_recording_queued_since_the_runner_last_ticked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """The queue file says what exists: a recording queued after the tick is not missing."""
+    values = setup(tmp_path, monkeypatch, [{"recording": "7", "state": "running"}])
+    monkeypatch.setattr(pipelines, "load_defaults", lambda _path: values["defaults"])
+    monkeypatch.setattr(recording_progress, "running_steps", lambda *_a, **_k: [])
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "q.json").write_text(json.dumps({"recordings": ["8", "7"]}), encoding="utf-8")
+    arguments = ["--queue", "q.json", "--defaults", "d.json", "--jobs", "jobs", "--status"]
+    assert watch.main(arguments) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert [line for line in out if " steps, " in line][0].startswith("8: queued, 0/")
+    assert [line for line in out if " steps, " in line][1].startswith("7: running, 0/")
+
+
+def test_a_done_recording_is_not_in_the_status_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A recording published before a step was added is done: it leaves the list, not a count."""
     values = setup(tmp_path, monkeypatch, [{"recording": "7", "state": "done"}])
     steps = pipelines.layout_of("7", values["defaults"], tmp_path).steps
     steps.mkdir(parents=True)
@@ -200,7 +219,95 @@ def test_the_status_of_a_done_recording_names_no_step_added_after_it(
     )
     monkeypatch.setattr(pipelines, "load_defaults", lambda _path: values["defaults"])
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(recording_progress, "running_steps", lambda *_a, **_k: [])
+    (tmp_path / "q.json").write_text(json.dumps({"recordings": ["7"]}), encoding="utf-8")
     arguments = ["--queue", "q.json", "--defaults", "d.json", "--jobs", "jobs", "--status"]
     assert watch.main(arguments) == 0
-    assert capsys.readouterr().out == "7: done, 1/1 steps, last web-hls, next -\n"
+    assert capsys.readouterr().out == ""
+
+
+def test_a_failed_intake_is_reported_because_its_click_queued_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    values = setup(tmp_path, monkeypatch, [])
+    jobs = values["jobs"]
+    (jobs / "intake-a.status").write_text("1\n", encoding="utf-8")
+    (jobs / "intake-a.log").write_text(
+        "tiktok-intake: TikTok listing failed (exit 1): no message\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(pipelines, "load_defaults", lambda _path: values["defaults"])
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "q.json").write_text(json.dumps({"recordings": []}), encoding="utf-8")
+    arguments = ["--queue", "q.json", "--defaults", "d.json", "--jobs", "jobs", "--status"]
+    assert watch.main(arguments) == 0
+    assert capsys.readouterr().out == (
+        "intake-failed: intake-a: tiktok-intake: TikTok listing failed (exit 1): no message\n"
+    )
+
+
+def test_a_later_successful_intake_clears_the_failure_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    values = setup(tmp_path, monkeypatch, [])
+    jobs = values["jobs"]
+    (jobs / "intake-a.status").write_text("1\n", encoding="utf-8")
+    (jobs / "intake-b.status").write_text("0\n", encoding="utf-8")
+    os.utime(jobs / "intake-b.status", (1_000.0, 1_000.0))
+    os.utime(jobs / "intake-a.status", (1.0, 1.0))
+    assert watch.intake_failure(jobs) is None
+
+
+def test_a_finished_capture_no_queue_row_mentions_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The intake is started by hand, so without this a capture nobody queued stays unseen."""
+    values = setup(tmp_path, monkeypatch, [])
+    captures = tmp_path / "captures"
+    captures.mkdir()
+    for name, status, age in (
+        ("11", "complete", 3_600.0),
+        ("12", "complete", 60.0),
+        ("13", "recording", 3_600.0),
+        ("14", "complete", 3 * 24 * 3_600.0),
+    ):
+        record = captures / f"{name}.json"
+        record.write_text(json.dumps({"status": status}), encoding="utf-8")
+        os.utime(record, (values["now"] - age, values["now"] - age))
+    (tmp_path / "q.json").write_text(json.dumps({"recordings": ["12"]}), encoding="utf-8")
+    events = watch.report(tmp_path / "q.json", captures=captures, **values)
+    assert [(event["kind"], event["recording"]) for event in events] == [("capture-unqueued", "11")]
+
+    monkeypatch.setattr(pipelines, "load_defaults", lambda _path: values["defaults"])
+    monkeypatch.chdir(tmp_path)
+    arguments = [
+        "--queue", "q.json", "--defaults", "d.json", "--jobs", "jobs",
+        "--captures", "captures", "--check",
+    ]  # fmt: skip
+    assert watch.main(arguments) == 1
+    assert "11: capture finished" in capsys.readouterr().out
+
+
+def test_the_check_names_a_hidden_recording_and_a_finished_one_still_listed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The old tick-only status fails the check: it hid the new row and kept the done one."""
+    values = setup(
+        tmp_path,
+        monkeypatch,
+        [{"recording": "7", "state": "done"}, {"recording": "9", "state": "running"}],
+    )
+    monkeypatch.setattr(pipelines, "load_defaults", lambda _path: values["defaults"])
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "q.json").write_text(json.dumps({"recordings": ["7", "8", "9"]}), encoding="utf-8")
+    arguments = ["--queue", "q.json", "--defaults", "d.json", "--jobs", "jobs", "--check"]
+    assert watch.main(arguments) == 0, capsys.readouterr().out
+
+    def tick_only(_queue: Path, log: Path, **_kwargs: object) -> object:
+        for row in watch.last_tick(log):
+            yield f"{row['recording']}: {row['state']}, 0/{len(watch.STEPS)} steps, last -, next -"
+
+    monkeypatch.setattr(watch, "status_lines", tick_only)
+    assert watch.main(arguments) == 1
+    out = capsys.readouterr().out
+    assert "8 is queued but missing from the status list" in out
+    assert "7 finished but is still in the status list" in out
+    assert out.endswith("status check: 2 problem(s)\n")

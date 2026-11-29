@@ -44,6 +44,7 @@ struct VideoBGMControls: View {
                 .toggleStyle(.checkbox)
                 .help("有効にすると、声の大きさに応じてコンプレッサーがBGM音量を自動で抑えます")
                 .accessibilityLabel("BGMコンプレッサー")
+            leadInControls
             if model.hasSeparatedBed {
                 Toggle(
                     "分離BGM",
@@ -62,7 +63,7 @@ struct VideoBGMControls: View {
             }
             Spacer(minLength: 0)
         }
-        .disabled(model.library.tracks.isEmpty)
+        .disabled(!model.controlsAvailable)
     }
 
     var chooserButton: some View {
@@ -152,6 +153,34 @@ struct VideoBGMControls: View {
     }
 
     var manualLabel: String { "\(Int((model.setting.volume * 100).rounded()))%" }
+
+    /// Skip the track's volume-free opening, and where it should start instead (user, 2026-11-23).
+    @ViewBuilder var leadInControls: some View {
+        Toggle("冒頭の無音をスキップ", isOn: $model.setting.skipLeadIn)
+            .toggleStyle(.checkbox)
+            .help("BGMの冒頭が無音のとき、聞こえ始めから流します。開始位置を指定すると、そちらを使います")
+            .accessibilityLabel("BGM冒頭の無音をスキップ")
+        if model.setting.skipLeadIn {
+            TextField(
+                "開始位置",
+                value: $model.setting.startSeconds,
+                format: .number.precision(.fractionLength(0...1))
+            )
+            .textFieldStyle(.roundedBorder)
+            .frame(width: 58)
+            .frame(minHeight: Chrome.hit)
+            .help("BGMを始める位置（秒）。0なら無音の終わりから始めます")
+            .accessibilityLabel("BGM開始位置（秒）")
+            Text("秒")
+            if model.setting.startSeconds == 0, let detected = model.detectedLeadIn {
+                Text("無音 \(detected.formatted(.number.precision(.fractionLength(1))))秒")
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .help("測った冒頭の無音の長さ。ここからBGMを始めます")
+            }
+        }
+    }
 
     var automaticLabel: String {
         let offset = "声との差 \(Int(model.setting.offsetDB))dB"

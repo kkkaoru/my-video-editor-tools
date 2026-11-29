@@ -417,15 +417,16 @@ PATH="$PWD/.venv/bin:$PATH" .venv/bin/python -m replay.volume_resume --volume /V
 | --- | --- |
 | Downloads (up to 3; a video waiting for YouTube's processed archive blocks none) | A video's bind and queueing, after its final original |
 | Queue slots (`slots`, at most 3) | GPU steps (`gpu_lease`) |
-| A pipeline's independent steps (`maxParallel`), such as `cleanup` beside `yolo-track`, `web-hls-encode` beside `summarize` and `youtube-master`, and `clips-answers` beside `youtube-master` and `web-hls` | `compose`/`finish`, `youtube-encode`, `web-hls-encode` (`SERIAL_STEPS`) |
+| A pipeline's independent steps (`maxParallel`), such as `cleanup` beside `yolo-track`, `web-hls-encode` beside `summarize` and `youtube-master`, and `clips` beside `youtube-master` and `web-hls` | `compose`/`finish`, `youtube-encode`, `web-hls-encode` (`SERIAL_STEPS`) |
 | | Web viewer sync and uploads (`withSyncLock`) |
 
 The order after `publish` keeps the wait short (2026-11-06): `youtube-encode`, then its remux is the
 master's final bytes, so `web-hls-encode` encodes the ladder at once at `nice 15`, and `web-hls` only
-uploads it after `youtube-master` passed; when the encode ends, `clips-answers` computes the clip
+uploads it after `youtube-master` passed; when the encode ends, `clips` computes the clip
 points while those uploads run (user, 2026-11-06), reading its data without waiting for a sync's
-lock, and `clips`, because the record is stored under the published movie's content key, only takes
-the kept answers and stores it after the master. `voice-audio` makes the delivered voice right after
+lock, and because the record is stored under the published movie's content key it is stored only
+after the master. The answers-ahead stage that used to run beside those uploads is gone: it held
+~30 GB of clip models for the whole recording (user, 2026-11-29). `voice-audio` makes the delivered voice right after
 `paging`, and `voice-remux` only muxes it. `cleanup` starts without waiting for `yolo-track`: its
 chunks wait for that pass's boxes one by one (`BOXES_START_SECONDS` before the first range).
 

@@ -101,6 +101,26 @@ struct SearchScreenTests {
         #expect(!session.showsError)
     }
 
+    /// A result's row draws its own frame at its timestamp once that frame has been made, in
+    /// the one window every result shares (user, 2026-11-27).
+    @Test func aResultDrawsItsTimestampFrameOnceItIsMade() async throws {
+        let fixture = try SummaryFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        let session = PlaybackSession()
+        session.videos = [fixture.video]
+        session.searchQuery = "旅行"
+        let view = SearchScreen(session: session)
+        try await performSearch(view, session: session)
+        let hit = try #require(session.searchHits.first)
+        // Before its frame is made the row holds the placeholder, not a stale picture.
+        #expect(try view.inspect().findAll(ViewType.Image.self).isEmpty)
+        session.thumbnails.delay = .zero
+        session.thumbnails.make = { _, _ in thumbnailCanvas() }
+        await session.thumbnails.load(hit.videoID, at: hit.cue.startSeconds)
+        let list = try view.inspect().find(ViewType.List.self)
+        #expect(list.findAll(ViewType.Image.self).count == 1)
+    }
+
     private func performSearch(_ view: SearchScreen, session: PlaybackSession) async throws {
         let request = SearchRequest(
             query: session.searchQuery, scope: session.searchScope,

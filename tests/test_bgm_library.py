@@ -393,3 +393,71 @@ def test_a_timed_variant_is_marked_to_play_on_the_videos_clock(
 def test_a_variant_label_must_be_a_plain_slug(tmp_path: Path, label: str) -> None:
     with pytest.raises(ReplayError, match="Variant label"):
         bgm_library.add_variant(URL, tmp_path / "a.wav", label, root=tmp_path, ffmpeg="ffmpeg")
+
+
+CHANNEL = "https://www.youtube.com/@Sanusagi/videos"
+
+
+def listing(*durations: float | None) -> object:
+    entries = [
+        {"id": f"v{index}", "title": f"track {index}", "duration": duration}
+        for index, duration in enumerate(durations)
+    ]
+    return {"id": "UC1", "entries": entries}
+
+
+def test_a_channel_registers_only_the_videos_within_the_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    added: list[str] = []
+    monkeypatch.setattr(bgm_library, "_yt_dlp", lambda *_args: listing(60, 3599, 3600, None, 900))
+
+    def add(url: str, **_kwargs: object) -> tuple[str, str]:
+        added.append(url)
+        return url[-2:], "added"
+
+    monkeypatch.setattr(bgm_library, "add", add)
+    lines: list[str] = []
+
+    failures = bgm_library.add_channel(CHANNEL, root=tmp_path, ffmpeg="ffmpeg", report=lines.append)
+
+    assert failures == 0
+    assert added == [
+        "https://www.youtube.com/watch?v=v0",
+        "https://www.youtube.com/watch?v=v1",
+        "https://www.youtube.com/watch?v=v4",
+    ]
+    skipped = [json.loads(line)["reason"] for line in lines if "skipped" in line]
+    assert skipped == ["track 2 (v2): 60分", "track 3 (v3): 長さ不明"]
+
+
+def test_a_channel_limit_is_whatever_the_person_asks_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    added: list[str] = []
+    monkeypatch.setattr(bgm_library, "_yt_dlp", lambda *_args: listing(600, 1199, 1200))
+
+    def add(url: str, **_kwargs: object) -> tuple[str, str]:
+        if url.endswith("v1"):
+            raise ReplayError("download failed")
+        added.append(url)
+        return "v0", "added"
+
+    monkeypatch.setattr(bgm_library, "add", add)
+
+    code = bgm_library.main(
+        ["add-channel", CHANNEL, "--max-minutes", "20", "--root", str(tmp_path)]
+    )
+
+    reported = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert code == 1
+    assert added == ["https://www.youtube.com/watch?v=v0"]
+    assert [row["status"] for row in reported] == ["skipped", "added", "failed"]
+
+
+@pytest.mark.parametrize("minutes", [0, -5])
+def test_a_channel_limit_must_be_positive(tmp_path: Path, minutes: int) -> None:
+    with pytest.raises(ReplayError, match="max-minutes"):
+        bgm_library.add_channel(
+            CHANNEL, root=tmp_path, ffmpeg="ffmpeg", max_minutes=minutes, report=lambda _line: None
+        )

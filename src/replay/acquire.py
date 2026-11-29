@@ -1,6 +1,7 @@
 """Acquire authorized recordings with fresh API URLs and stable-ID locks."""
 
 import json
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -86,7 +87,26 @@ def recording_rows(api: TikTokAPI, *, anchor_id: str, jobs: Path) -> list[Record
     notices = tuple(api.notices(anchor_id=anchor_id))
     rows: list[RecordingRow] = []
     for notice in notices:
-        replay = api.resolve(notice)
+        completed = _offloaded(jobs, notice.replay_id) or already_complete(
+            jobs / f"{notice.replay_id}.json"
+        )
+        try:
+            replay = api.resolve(notice)
+        except ReplayError as error:
+            # One row the API cannot resolve (an ongoing or zero-length replay, say) must not
+            # fail the whole listing: the ID stays listed as unavailable and the reason names it.
+            print(f"{notice.replay_id}: unresolved ({error})", file=sys.stderr, flush=True)
+            rows.append(
+                {
+                    "replay_id": notice.replay_id,
+                    "title": "Unresolved",
+                    "available": False,
+                    "duration": None,
+                    "start_time": None,
+                    "completed": completed,
+                }
+            )
+            continue
         rows.append(
             {
                 "replay_id": notice.replay_id,
@@ -94,8 +114,7 @@ def recording_rows(api: TikTokAPI, *, anchor_id: str, jobs: Path) -> list[Record
                 "available": replay.available,
                 "duration": replay.duration,
                 "start_time": replay.start_time,
-                "completed": _offloaded(jobs, notice.replay_id)
-                or already_complete(jobs / f"{notice.replay_id}.json"),
+                "completed": completed,
             }
         )
     return rows

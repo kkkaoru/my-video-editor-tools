@@ -327,3 +327,81 @@ def test_main_passes_an_export_with_no_library_track(
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
+
+
+def test_a_quiet_bed_at_the_configured_level_is_heard() -> None:
+    """A bed at the automatic level an export is configured with is still the bed.
+
+    An automatic -18 dB bed sits at about 0.02 of its track, far under the fixed AUDIBLE scale,
+    so the recorded place and gain are what measure it (user, 2026-11-28).
+    """
+    source = bed(1)
+    library = melody(2)
+    export = (source + 0.02 * library).astype(np.float32)
+    one_bed, lines = judge(
+        export,
+        source,
+        library,
+        [],
+        expect_bgm=True,
+        loop=float(SECONDS),
+        bed_start=0.0,
+        bed_gain=0.02,
+    )
+    assert one_bed is True, lines
+    summary = next(line for line in lines if line.startswith("bed="))
+    measured = float(summary.split("=")[1].split()[0])
+    assert 0.5 * 0.02 <= measured <= 2 * 0.02, summary
+
+
+def test_an_export_that_lost_a_quiet_bed_fails() -> None:
+    """The same export without its bed is not heard, however quiet the bed it was given."""
+    source = bed(1)
+    library = melody(2)
+    one_bed, lines = judge(
+        source,
+        source,
+        library,
+        [],
+        expect_bgm=True,
+        loop=float(SECONDS),
+        bed_start=0.0,
+        bed_gain=0.02,
+    )
+    assert one_bed is False
+    assert any("not the" in line or "no library BGM heard" in line for line in lines), lines
+
+
+def test_a_bed_at_another_level_than_configured_fails() -> None:
+    """A bed mixed at four times the configured gain is not the export that was configured."""
+    source = bed(1)
+    library = melody(2)
+    export = (source + 0.08 * library).astype(np.float32)
+    one_bed, lines = judge(
+        export,
+        source,
+        library,
+        [],
+        expect_bgm=True,
+        loop=float(SECONDS),
+        bed_start=0.0,
+        bed_gain=0.02,
+    )
+    assert one_bed is False
+    assert any("it was configured with" in line for line in lines), lines
+
+
+def test_expect_bgm_without_a_window_to_judge_fails() -> None:
+    """An export told to carry the BGM, with nothing measured, is no evidence of one."""
+    source = bed(1)
+    one_bed, lines = judge(source, source, bed(2), [(0.0, float(SECONDS))], expect_bgm=True)
+    assert one_bed is False
+    assert "no window to judge the BGM the export was told to mix" in lines
+
+
+def test_a_quiet_export_without_the_expectation_is_still_skipped() -> None:
+    """Without the expectation a windowless export is still reported, not failed."""
+    source = bed(1)
+    one_bed, lines = judge(source, source, bed(2), [(0.0, float(SECONDS))])
+    assert one_bed is True
+    assert lines == ["no speech-free window to judge"]

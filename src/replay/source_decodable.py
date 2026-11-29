@@ -20,14 +20,19 @@ decode such a splice differently (10/27: ffmpeg stamped an orphaned frame with i
 ffprobe emitted a late P frame), so the copy itself is the reference: its GOPs are whole, and it
 must decode exactly its packets' PTS, strictly increasing, in software and in VideoToolbox (the
 decoders the pipeline's consumers use). At most ``DROPS_PER_SPLICE`` source PTS per splice, or
-``MAX_CHANGED_SHARE`` of the frames when more, may be lost or re-stamped (10/27: FFmpeg also
-re-stamps the 3 B frames before each of 7 keyframes after a 2 s stall, 42 of 132,181 frames); the
-splices, dropped and re-stamped PTS are recorded.
+``MAX_CHANGED_SHARE`` of the frames when more, may be lost (10/27: FFmpeg also re-stamps the 3 B
+frames before each of 7 keyframes after a 2 s stall, 42 of 132,181 frames). A re-stamped PTS is
+not a lost frame: it is accepted when it lies within ``NUDGE_STEPS`` average frame intervals of a
+source PTS and no more than ``MAX_NUDGED_SHARE`` of the frames move, because no encoder or muxer
+reproduces a timeline quantized to milliseconds exactly (11/24: 824 of 155,583 frames, 0.53 %, by
+at most 3 intervals, with every encoder and muxer tried); the splices, dropped and re-stamped PTS
+and the largest nudge are recorded.
 """
 
 import json
 import math
 import subprocess
+from bisect import bisect_left
 from fractions import Fraction
 from itertools import pairwise
 from pathlib import Path
@@ -47,6 +52,10 @@ SPLICE_FRAMES = 8
 # (10/27: 1 frame); more drops mean something else is wrong.
 DROPS_PER_SPLICE = 8
 MAX_CHANGED_SHARE = 0.001
+# A nudge this close to a source frame is a re-timing, not a jump to another picture; the share
+# keeps a wholesale re-time (a copy at another frame rate) refused.
+NUDGE_STEPS = 3
+MAX_NUDGED_SHARE = 0.02
 MONOTONIC = "select='isnan(prev_selected_pts)+gt(pts,prev_selected_pts)'"
 SPLICE_CHECK = "splice-check.json"  # a source whose splices decode in order
 
@@ -147,23 +156,53 @@ def hardware_pts(movie: Path, ffmpeg: str) -> list[int]:
     return [int(value) for value in SHOWN_PTS.findall(done.stderr)]
 
 
+def frame_ticks(points: list[int]) -> int:
+    """The stream's mean frame interval in its time base: its whole span over its frame count.
+
+    The median step is not it: a timeline quantized to milliseconds alternates 2970 and 3060 ticks
+    at 30 fps, so the median sits 1 % under the 3000-tick nominal and a nudge of exactly 3 frames
+    would be refused (11/24: 9000 ticks against a reach of 8910). The span over the count cannot
+    be jittered that way; splice stalls inflate it, so the bound is generous by a few per cent.
+    """
+    return round((points[-1] - points[0]) / (len(points) - 1)) if len(points) > 1 else 1
+
+
+def changed_pts(original: list[int], packets: list[int], limit: int) -> dict[str, object]:
+    """The source PTS a copy lost (no copy frame within ``NUDGE_STEPS`` frame intervals of them)
+    and the PTS it re-stamped, refusing a copy that loses more than ``limit`` frames or moves a
+    frame beyond ``NUDGE_STEPS``."""
+    source, copy = set(original), set(packets)
+    dropped, restamped = sorted(source - copy), sorted(copy - source)
+    ordered, reach = sorted(source), NUDGE_STEPS * frame_ticks(original)
+
+    def nearest(points: list[int], pts: int) -> int:
+        at = bisect_left(points, pts)
+        return min(abs(pts - points[index]) for index in (at - 1, at) if 0 <= index < len(points))
+
+    lost = [pts for pts in dropped if not restamped or nearest(restamped, pts) > reach]
+    if len(lost) > max(limit, math.ceil(MAX_CHANGED_SHARE * len(source))):
+        raise ReplayError(f"The splice repair would lose {len(lost)} frames; it is not used")
+    if not restamped:
+        return {"droppedPts": [], "restampedPts": []}
+    drift = [nearest(ordered, pts) for pts in restamped]
+    if len(restamped) > math.ceil(MAX_NUDGED_SHARE * len(source)) or max(drift) > reach:
+        raise ReplayError(
+            f"The splice repair would re-stamp {len(restamped)} frames, up to {max(drift)} ticks "
+            "from a source frame; it is not used"
+        )
+    return {"droppedPts": lost, "restampedPts": restamped, "maxNudgeTicks": max(drift)}
+
+
 def repair_record(
     copy: Path, source: Path, *, ffmpeg: str, ffprobe: str, limit: int
-) -> dict[str, list[int]]:
+) -> dict[str, object]:
     """The source PTS a repaired copy dropped and the ones it re-stamped, once every decoder
     reads the copy's own packets in presentation order."""
     packets = video_pts(copy, ffprobe)
     for decoded in (decoded_pts(copy, ffprobe), hardware_pts(copy, ffmpeg)):
         if decoded != packets or any(later <= earlier for earlier, later in pairwise(decoded)):
             raise ReplayError("The repaired copy does not decode its frames in order; not used")
-    original = set(video_pts(source, ffprobe))
-    dropped, restamped = sorted(original - set(packets)), sorted(set(packets) - original)
-    if len(dropped) + len(restamped) > max(limit, math.ceil(MAX_CHANGED_SHARE * len(original))):
-        raise ReplayError(
-            f"The splice repair would lose {len(dropped)} and re-stamp {len(restamped)} frames; "
-            "it is not used"
-        )
-    return {"droppedPts": dropped, "restampedPts": restamped}
+    return changed_pts(video_pts(source, ffprobe), packets, limit)
 
 
 def broken_splices(source: Path, directory: Path, ffprobe: str) -> list[int]:

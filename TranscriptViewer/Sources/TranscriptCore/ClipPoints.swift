@@ -190,6 +190,8 @@ public struct ClipCursor: Equatable, Sendable {
 
     /// How far outside the playing range counts as a seek away rather than jitter.
     public static let slack = 1.5
+    /// How far before the range's start a time report may land and still be the seek arriving.
+    public static let jitter = 0.25
     public let clip: ClipPoint
     public private(set) var index: Int
     /// False until playback reports a time inside the range just sought to: until then the
@@ -209,10 +211,21 @@ public struct ClipCursor: Equatable, Sendable {
     public mutating func step(at seconds: Double) -> Step {
         guard let range else { return .finish }
         if !settled {
-            guard seconds >= range.start - Self.slack, seconds <= range.end else { return .keep }
+            // A seek lands on or just after the range's start. A report from inside the space
+            // before it is a stale time from before the seek: at the clip's first range the
+            // session already asked for that seek, and after a jump the space would otherwise
+            // play through (user, 2026-12-02).
+            guard seconds >= range.start - Self.jitter, seconds <= range.end else {
+                return seconds < range.start && index > 0 ? .jump(to: range.start) : .keep
+            }
             settled = true
         }
-        if seconds < range.start - Self.slack || seconds > range.end + Self.slack { return .leave }
+        // Backwards out of the range is a seek away. Forwards is the range ending: a time
+        // observation lands a little after `end`, and reading that as a seek away let playback
+        // run through the space into the next section instead of stopping at it. Past the
+        // clip's last range it is a seek away again (user, 2026-12-02).
+        if seconds < range.start - Self.slack { return .leave }
+        if seconds > (clip.ranges.last?.end ?? range.end) + Self.slack { return .leave }
         guard seconds >= range.end else { return .keep }
         switch repeatMode {
         case .range:

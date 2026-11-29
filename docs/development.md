@@ -1281,6 +1281,16 @@ cd TranscriptViewer
 swift test --filter GoalRequirementsTests
 ```
 
+The behaviours asked for on 2026-11-22 (an image per clip range, its middle-first position, the
+per-group position, the range's own settings window with the picture following it, no per-movie
+registration, the image in the written movie, captions/BGM/upscale toggles that start on, and the
+upscale's automatic/Mac/my-win/Colab compute choice) are judged by one program too:
+
+```sh
+cd TranscriptViewer
+swift test --filter PerCutImageRequirementsTests
+```
+
 The export panel's 順に再生 order is judged on the built app itself, not on a unit test:
 `scripts/check-app-join.sh MOVIE` plays the delivery's saved groups inside
 `TranscriptViewer/dist/TranscriptViewer.app` through its own `PlaybackSession` and time

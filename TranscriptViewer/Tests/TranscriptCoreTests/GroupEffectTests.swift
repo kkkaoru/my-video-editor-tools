@@ -78,6 +78,37 @@ struct GroupEffectTests {
                 == ["range", "b-review.mp4", "range", "c-review.mp4"])
     }
 
+    /// A link's own animation survives reopening, and an older file without one keeps following
+    /// its group (user, 2026-11-23).
+    @Test func aLinksOwnTransitionSurvivesReopeningTheMovie() throws {
+        let fixture = try Fixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        let model = ExportModel(exporter: { _, _ in }, space: ExportModelTests.roomy)
+        model.open(fixture.movie)
+        model.ranges = [ExportRange(start: 1, end: 2)]
+        model.setTransition(.fade)
+        model.addLink(.movie(fixture.other, group: "1"))
+        let link = try #require(model.items.compactMap(\.link).first)
+        // The link has no choice of its own yet: its group's fade applies.
+        #expect(link.transition == nil)
+        model.setTransition(.jingle, forLink: link.id)
+        model.setFadeSeconds(0.8, forLink: link.id)
+        model.saveGroups()
+
+        let reopened = ExportModel(exporter: { _, _ in }, space: ExportModelTests.roomy)
+        reopened.open(fixture.movie)
+        let saved = try #require(reopened.items.compactMap(\.link).first)
+        #expect(saved.transition == .jingle)
+        #expect(saved.fadeSeconds == 0.8)
+        // Back to following the group: the choice is cleared, the group's fade is not copied in.
+        reopened.setTransition(nil, forLink: saved.id)
+        reopened.saveGroups()
+        let cleared = ExportModel(exporter: { _, _ in }, space: ExportModelTests.roomy)
+        cleared.open(fixture.movie)
+        #expect(cleared.items.compactMap(\.link).first?.transition == nil)
+        #expect(cleared.groups[0].transition == .fade)
+    }
+
     @Test func theLinkRowShowsTheOtherMoviesDateAndTheGroupsOwnTimes() throws {
         let fixture = try Fixture()
         defer { #expect(throws: Never.self) { try fixture.remove() } }
@@ -134,5 +165,29 @@ struct GroupEffectTests {
         #expect(pieces.map(\.transition) == [nil, .fade])
         #expect(pieces.map(\.seconds) == [1, 2])
         #expect(ExportJoin.joins(pieces, movie: fixture.movie))
+    }
+
+    /// The picture a group was exported with is kept with the group: selecting it again restores
+    /// the choice instead of the app's default (user, 2026-11-30).
+    @Test func theGroupsExportPictureSurvivesReopeningTheMovie() throws {
+        let fixture = try Fixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        let model = ExportModel(exporter: { _, _ in }, space: ExportModelTests.roomy)
+        model.open(fixture.movie)
+        model.ranges = [ExportRange(start: 1, end: 2)]
+        model.highQuality = false
+        model.outputs720p = false
+        model.saveGroups()
+
+        let reopened = ExportModel(exporter: { _, _ in }, space: ExportModelTests.roomy)
+        reopened.open(fixture.movie)
+        reopened.selectGroup(at: 0)
+        #expect(!reopened.highQuality)
+        #expect(!reopened.outputs720p)
+        // A group saved without a choice keeps the app's default, both on.
+        let plain = ExportModel(exporter: { _, _ in }, space: ExportModelTests.roomy)
+        plain.open(fixture.other)
+        #expect(plain.highQuality)
+        #expect(plain.outputs720p)
     }
 }

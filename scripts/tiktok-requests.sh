@@ -4,6 +4,7 @@
 # (scripts/replay-authorized.sh: `replay recordings` / `replay download-all`); the session and the
 # creator stay in the private files, and nothing is typed in or passed as an argument.
 # Usage: scripts/tiktok-requests.sh [--limit N] [--dry-run]
+#        scripts/tiktok-requests.sh [--subtitles on|off] [--bgm on|off] [--silence-cut on|off]
 #        scripts/tiktok-requests.sh status   where each recording is, with step counts
 #        scripts/tiktok-requests.sh watch    wait for the next new events, print them and exit
 #        scripts/tiktok-requests.sh pause    stop launching new work (running pipelines finish)
@@ -93,15 +94,18 @@ case "${1:-}" in
 esac
 limit=1
 dry=()
+session=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --limit) limit="$2"; shift 2 ;;
     --dry-run) dry=(--dry-run); shift ;;
-    *) echo "usage: $0 [--limit N] [--dry-run]" >&2; exit 2 ;;
+    # The session's choices, passed on to the intake that writes video-config.json.
+    --subtitles|--bgm|--silence-cut) session+=("$1" "$2"); shift 2 ;;
+    *) echo "usage: $0 [--limit N] [--dry-run] [--subtitles on|off] [--bgm on|off] [--silence-cut on|off]" >&2; exit 2 ;;
   esac
 done
 ensure_runner
 # Its own tmux server: stopping the intake must not stop the queue runner.
 bash scripts/tmux-job.sh "$jobs" "intake-$(date +%Y%m%d%H%M%S)" \
-  .venv/bin/python -m replay.tiktok_intake --queue "$queue" --limit "$limit" "${dry[@]}"
+  .venv/bin/python -m replay.tiktok_intake --queue "$queue" --limit "$limit" "${dry[@]}" "${session[@]}"
 echo "watch with: scripts/tiktok-requests.sh watch"

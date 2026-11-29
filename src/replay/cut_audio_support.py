@@ -62,7 +62,8 @@ def _protect_labels(
     projection keeps it and clamps it to the retained cut. A label across an internal hole
     with under one video frame of decoded samples in all has no audible speech (cuts and
     recognition share one decoded clock): it is recognition over missing audio, removed and
-    reported. Points are never exempt.
+    reported. A label whose start lies in that same partial frame before a hole it spans
+    keeps its speech the same way (11/24 2026-11-24). Points are never exempt.
     """
     holes = tuple((a[1], b[0]) for a, b in zip(support, support[1:], strict=False))
     silent: list[ClockLabel] = []
@@ -97,9 +98,11 @@ def _bridges_holes(
     fps: int,
     decoded: tuple[tuple[Fraction, Fraction], ...],
 ) -> bool:
-    """True when a label starts and ends in retained frames and every removed span under it
-    holds only the partial edge frames of decoded audio around a hole: the join keeps all of
-    its speech (11/13 2026-11-14: one word recognized across a 2 s source hole)."""
+    """True when a label ends in a retained frame and every removed span under it holds only
+    the partial edge frames of decoded audio around a hole: the join keeps all of its speech
+    (11/13 2026-11-14: one word recognized across a 2 s source hole). Its start may also lie in
+    the leading partial frame of the first such span, the one the whole-frame trim drops anyway
+    (11/24 2026-11-24: 「で」 begins 16 ms before a 1.07 s hole and continues 0.24 s after it)."""
     frame = Fraction(1, fps)
     inside = [
         (Fraction(low, fps), Fraction(high, fps))
@@ -107,7 +110,11 @@ def _bridges_holes(
         if Fraction(low, fps) < end and Fraction(high, fps) > start
     ]
     return bool(inside) and all(
-        start < low and high < end and all(min(high, b) - max(low, a) < frame for a, b in decoded)
+        high < end
+        and (
+            start < low or (start - low < frame and any(a < start and b > low for a, b in decoded))
+        )
+        and all(min(high, b) - max(low, a) < frame for a, b in decoded)
         for low, high in inside
     )
 

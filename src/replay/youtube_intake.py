@@ -31,7 +31,7 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from replay import edit_completion, recording_queue, youtube_original
+from replay import edit_completion, recording_queue, video_config, youtube_original
 from replay.core import ReplayError
 from replay.recordings import record
 
@@ -126,6 +126,8 @@ def measured_config(
     caption_removal: bool = True,
     silence_cut: bool = True,
     speech_correction: bool = True,
+    subtitles: bool = False,
+    bgm: bool = False,
 ) -> dict[str, object]:
     """The per-video settings for this original's frame and the intake's choices.
 
@@ -159,14 +161,17 @@ def measured_config(
         if display == "character":
             orientation = {**orientation, "upscale": True}
     channel = json.loads((original.parent / "channel.json").read_text(encoding="utf-8"))
+    audio: dict[str, object] = {"repair": speech_correction}
+    if bgm:
+        audio = {**audio, "delivery": "original-mix", "intent": video_config.SESSION_BGM_INTENT}
     return {
         "version": 1,
         "orientation": orientation,
         "speakers": {"count": speakers},
         "captions": {"layout": LAYOUT},
         "cut": {"nonSpeech": silence_cut},
-        "cleanup": {"sourceCaptions": caption_removal, "commentBoxes": False},
-        "audio": {"repair": speech_correction},
+        "cleanup": {"sourceCaptions": not subtitles, "commentBoxes": False},
+        "audio": audio,
         "channelLabel": str(record(channel)["channel"]),
     }
 
@@ -186,6 +191,8 @@ def intake(
     caption_removal: bool = True,
     silence_cut: bool = True,
     speech_correction: bool = True,
+    subtitles: bool = False,
+    bgm: bool = False,
     sleep: Callable[[float], None] = time.sleep,
 ) -> str:
     """One video: its original, its settings and edit configuration, its place in the queue."""
@@ -210,6 +217,8 @@ def intake(
             caption_removal=caption_removal,
             silence_cut=silence_cut,
             speech_correction=speech_correction,
+            subtitles=subtitles,
+            bgm=bgm,
         )
         text = json.dumps(config, ensure_ascii=False, indent=1)
         settings.write_text(text + "\n", encoding="utf-8")
@@ -239,6 +248,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--caption-removal", choices=SWITCHES, default="on")
     parser.add_argument("--silence-cut", choices=SWITCHES, default="on")
     parser.add_argument("--speech-correction", choices=SWITCHES, default="on")
+    # The session's two output choices, the same flags both intakes take (TranscriptViewer).
+    parser.add_argument("--subtitles", choices=SWITCHES, default="off")
+    parser.add_argument("--bgm", choices=SWITCHES, default="off")
     parser.add_argument("urls", nargs="+")
     args = parser.parse_args(argv)
     try:
@@ -260,9 +272,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 aspect=args.aspect,
                 display=args.display,
                 speakers=args.speakers,
-                caption_removal=args.caption_removal == "on",
                 silence_cut=args.silence_cut == "on",
                 speech_correction=args.speech_correction == "on",
+                subtitles=args.subtitles == "on",
+                bgm=args.bgm == "on",
             )
             for url in urls
         }

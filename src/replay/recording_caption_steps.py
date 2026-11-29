@@ -206,6 +206,23 @@ def captions_path(pipeline: Pipeline) -> Path:
     return pipeline.path.parent / "captions.json"
 
 
+DEFAULTS_FILE = "edits/work/recording-pipeline/DEFAULTS-v1.json"
+
+
+def native_reader(pipeline: Pipeline) -> dict[str, object] | None:
+    """The defaults' pinned ``.moti`` reader, for a recording prepared before it was named.
+
+    A recording keeps the caption settings it was prepared with, so one prepared before the
+    defaults gained ``nativeRender`` names none and its caption plan cannot be built; it still
+    reads the same pinned renderer (a recording's own setting wins in ``caption_plan.build``).
+    """
+    path = pipeline.path_of("editRoot").parents[1] / DEFAULTS_FILE
+    if not path.is_file():
+        return None
+    reader = record(json.loads(path.read_text(encoding="utf-8"))["captions"]).get("nativeRender")
+    return None if reader is None else record(reader)
+
+
 def load_captions(pipeline: Pipeline) -> Captions:
     path = captions_path(pipeline)
     data = record(json.loads(path.read_text(encoding="utf-8")))
@@ -407,6 +424,44 @@ def cut_plan(pipeline: Pipeline, run: Runner) -> dict[str, object]:
     wanted = record(video_config.value(pipeline.path_of("editRoot"), "cut", {"nonSpeech": True}))
     if wanted.get("nonSpeech") is False:
         keep_every_source_frame(directory / "supported-cuts.json")
+        # The native inputs were projected from the cuts with the silence removed, so they are
+        # made again from the cuts this step keeps: paging refuses inputs that disagree with the
+        # selected cuts, and both producers publish only new outputs (2026-11-28).
+        for name in ("projected-tokens.json", "native-config.json", "native-config.binding.json"):
+            (directory / name).unlink(missing_ok=True)
+        front.remove(directory / "recognition-inputs")
+        run(
+            module(
+                pipeline,
+                "delivery_captions",
+                "project",
+                str(directory / "source-labels.json"),
+                str(directory / "supported-cuts.json"),
+                str(directory / "projected-tokens.json"),
+                "--rate",
+                str(RATE),
+            ),
+            log,
+        )
+        run(
+            module(
+                pipeline,
+                "caption_consumer_binding",
+                "prepare",
+                str(directory / "native-template.json"),
+                str(directory / "native-config.json"),
+            ),
+            log,
+        )
+        run(
+            module(
+                pipeline,
+                "caption_native_inputs",
+                str(directory / "native-config.json"),
+                str(directory / "recognition-inputs"),
+            ),
+            log,
+        )
     return {
         "cuts": pin(directory / "supported-cuts.json"),
         "nativeConfig": pin(directory / "native-config.json"),
@@ -1146,7 +1201,7 @@ def speaker_plan(pipeline: Pipeline, run: Runner, plan: dict[str, object]) -> di
 def caption_plan_step(pipeline: Pipeline, run: Runner) -> dict[str, object]:
     """The published delivery's caption plan and face track, written beside it once."""
     movie = Path(str(record(read_json(pipeline.steps / "publish.json")["outputs"])["delivery"]))
-    built, icon = caption_plan.build(pipeline.work, movie)
+    built, icon = caption_plan.build(pipeline.work, movie, reader=native_reader(pipeline))
     words = completion.transcript(pipeline.work / "placement-v1.json")
     # Music kept in the delivery would hide the speaker's silences and pass for voice onsets.
     kept = "deliveryAudio" in load_captions(pipeline).data
@@ -1170,7 +1225,11 @@ def caption_plan_step(pipeline: Pipeline, run: Runner) -> dict[str, object]:
         movie.with_name(f"{movie.stem}{BGM_MARK}").write_text('{"file": ""}\n', encoding="utf-8")
     faces = caption_faces.write(caption_faces.build(pipeline.work, movie), movie)
     bed = bed_sidecar(pipeline, run, movie)
-    return {"plan": pin(written[0]), "faces": pin(faces),
+    # The SRT beside the delivery is the captions a viewer draws from it, corrections included.
+    drawn = read_json(written[0])
+    edits = completion.carried_edits(movie, drawn)
+    sidecar = completion.write_sidecar(movie, drawn, edits)
+    return {"plan": pin(written[0]), "faces": pin(faces), "srt": pin(sidecar),
             "bgm": None if bed is None else pin(bed),
             "titles": len(record_list(plan["titles"])), "burned": plan["burned"]}  # fmt: skip
 
@@ -1422,7 +1481,6 @@ DEPENDENCIES: dict[str, tuple[str, ...]] = {
     "upload": ("publish", "excitement"),
     "summarize": ("publish", "caption-plan"),
     "summary": ("upload",),
-    "clips-answers": ("upload", "summary"),
     "clips": ("upload", "summary"),
     "retire-renders": ("summary",),
     "speech-edit": ("web-hls", "clips"),
@@ -1449,7 +1507,6 @@ STEPS: dict[str, front.StepFunction] = {
     "upload": upload,
     "summarize": viewer.summarize,
     "summary": viewer.summary,
-    "clips-answers": viewer.clips_answers,
     "clips": viewer.clips,
     "retire-renders": retire_renders,
     "speech-edit": speech_edit_step,
@@ -1491,7 +1548,6 @@ def step_outputs(pipeline: Pipeline, step: str) -> tuple[Path, ...]:
         "upload": (),
         "summarize": (),
         "summary": (),
-        "clips-answers": (),
         "clips": (),
         "retire-renders": (),
         "speech-edit": (media / SPEECH_EDIT,),  # its revision is published, never removed

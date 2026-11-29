@@ -120,6 +120,12 @@ mv -n "$staged_app" "$app"
 }
 codesign --verify --deep --strict "$app"
 if [[ -n "$pids" ]]; then
+    # The relaunch restores the ビルド window. The marker tells the new process to close it
+    # and write whether it is gone plus this binary's build id (user, 2026-11-30).
+    marker="$PWD/dist/.close-build-window"
+    status="$PWD/dist/.build-window-status"
+    rm -f "$status"
+    : > "$marker"
     open -g -a "$app"
     running=0
     for ((attempt=0; attempt<50; attempt++)); do
@@ -134,6 +140,26 @@ if [[ -n "$pids" ]]; then
         printf 'New app was installed but did not start; previous bundle retained in staging.\n' >&2
         exit 1
     fi
+    closed=0
+    for ((attempt=0; attempt<50; attempt++)); do
+        if [[ -f "$status" ]]; then closed=1; break; fi
+        sleep 0.2
+    done
+    if (( ! closed )); then
+        printf 'Build window status was not written after update.\n' >&2
+        exit 1
+    fi
+    status_line="$(head -1 "$status")"
+    state="${status_line%% *}"
+    reported="${status_line#* }"
+    expected="$("$executable" --build-id)"
+    expected="${expected#build-id }"
+    if [[ "$state" != closed || "$reported" != "$expected" ]]; then
+        printf 'Build window still open or build id mismatch: %s expected %s\n' \
+            "$status_line" "$expected" >&2
+        exit 1
+    fi
+    rm -f "$marker" "$status"
 fi
 if [[ -d "$obsolete" ]]; then rm -r "$obsolete"; fi
 rmdir "$stage"

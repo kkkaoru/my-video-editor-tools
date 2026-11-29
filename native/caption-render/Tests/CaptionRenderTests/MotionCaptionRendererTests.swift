@@ -38,6 +38,18 @@ struct MotionCaptionRendererTests {
     #expect((0..<4).map(title.visible(at:)) == [3, 1, 1, 2])
   }
 
+  @Test func aShortTitleIsWholeBeforeItGoes() {
+    // 2026-11-28's plan typed a 1.1 s title in on its last frames, so the Viewer showed only its
+    // head and the burned export its whole line for a single frame (user, 2026-12-02).
+    let title = MotionCaptionTitle(
+      text: "あいうえお", startFrame: 100, endFrame: 134, x: 0, y: 0,
+      graphemeFrames: [100, 114, 116, 117, 133])
+    let wholeFrom = 134 - max(4, 34 / 3)
+    #expect(title.visible(at: wholeFrom) == 5)
+    #expect(title.visible(at: wholeFrom - 1) == 4)
+    #expect(title.visible(at: 133) == 5)
+  }
+
   @Test func refusesTitlesWhoseOnsetsDoNotMatchTheirGraphemes() {
     let short = MotionCaptionTitle(
       text: "口I", startFrame: 0, endFrame: 4, x: 0, y: 0, graphemeFrames: [0])

@@ -38,6 +38,8 @@ final class VideoIntakeModel {
         /// Seconds the runner said were left, and that had been spent, at the last refresh.
         let remainingSeconds: Int?
         let elapsedSeconds: Int?
+        /// The runner's per-stage progress (`cleanup: 0% (chunks 0/179)`), one entry per stage.
+        var stages: [String] = []
         /// The first step the runner would run next; nil when nothing is left.
         var nextStep: String? {
             guard let range = detail.range(of: "next ") else { return nil }
@@ -109,9 +111,22 @@ final class VideoIntakeModel {
     var speakers = 1
     var aspect: Aspect = .auto
     var display: Display = .fixed
-    /// Nil until the user picks: the three edits are mandatory, never silently defaulted.
-    var captionRemoval: Bool?
-    var silenceCut: Bool?
+    /// Whether the session's output strips the source's own subtitles, its music, and its quiet
+    /// stretches. All three take both retrievals, and all three default on, which is what the
+    /// pipeline already did (source captions removed, voice only, silence cut). They persist so the
+    /// window opens on the last choice.
+    var removeSubtitles: Bool {
+        didSet { defaults?.set(removeSubtitles, forKey: Self.subtitlesKey) }
+    }
+    var removeBGM: Bool {
+        didSet { defaults?.set(removeBGM, forKey: Self.bgmKey) }
+    }
+    /// The silent cut is the one edit that changes the timeline, so it is a choice, not a default
+    /// nobody sees: off keeps every source frame (``cut.nonSpeech`` in the recording's settings).
+    var silenceCut: Bool {
+        didSet { defaults?.set(silenceCut, forKey: Self.silenceCutKey) }
+    }
+    /// Nil until the user picks: the remaining edit is mandatory, never silently defaulted.
     var speechCorrection: Bool?
 
     /// A portrait source keeps its frame, so the display menu does not apply to it.
@@ -134,8 +149,19 @@ final class VideoIntakeModel {
     nonisolated static let defaults = "edits/work/recording-pipeline/DEFAULTS-v1.json"
     nonisolated static let jobs = "edits/work/tiktok-intake"
 
-    init(checkout: URL? = VideoIntakeModel.checkoutOfApp()) {
+    /// Where the two session choices are kept between launches; nil in tests that do not want them.
+    @ObservationIgnored private let defaults: UserDefaults?
+    nonisolated static let subtitlesKey = "TranscriptViewer.intakeRemoveSubtitles"
+    nonisolated static let bgmKey = "TranscriptViewer.intakeRemoveBGM"
+    nonisolated static let silenceCutKey = "TranscriptViewer.intakeSilenceCut"
+
+    init(checkout: URL? = VideoIntakeModel.checkoutOfApp(), defaults: UserDefaults? = .standard) {
         self.checkout = checkout
+        self.defaults = defaults
+        // Removal is what the pipeline does, so an unseen window opens on it.
+        self.removeSubtitles = defaults?.object(forKey: Self.subtitlesKey) as? Bool ?? true
+        self.removeBGM = defaults?.object(forKey: Self.bgmKey) as? Bool ?? true
+        self.silenceCut = defaults?.object(forKey: Self.silenceCutKey) as? Bool ?? true
     }
 
     /// The checkout this app was built from: the bundle sits at `<checkout>/TranscriptViewer/dist`.
@@ -160,23 +186,28 @@ final class VideoIntakeModel {
         if busy { return "実行中です。" }
         guard source == .youtube else { return nil }
         if urls.split(whereSeparator: \.isNewline).isEmpty { return "YouTubeのURLを入力してください。" }
-        if captionRemoval == nil || silenceCut == nil || speechCorrection == nil {
-            return "字幕除去・無音カット・発話音声補正の3つを選んでください。"
+        if speechCorrection == nil {
+            return "発話音声補正を選んでください。"
         }
         return nil
     }
 
-    /// The flags the YouTube intake reads (``replay.youtube_intake``); TikTok takes none.
+    /// The three choices both retrievals take: the intake's flags say what the output *keeps*, so a
+    /// removal is passed as ``off`` (``replay.video_config``: ``cleanup.sourceCaptions``,
+    /// ``audio.delivery``, ``cut.nonSpeech``).
+    var sessionOptions: String {
+        "--subtitles \(removeSubtitles ? "off" : "on") --bgm \(removeBGM ? "off" : "on")"
+            + " --silence-cut \(silenceCut ? "on" : "off")"
+    }
+
+    /// The flags the YouTube intake reads (``replay.youtube_intake``), the session choices included.
     var options: String {
         var parts = ["--speakers \(speakers)", "--aspect \(aspect.rawValue)"]
         if displayApplies { parts.append("--display \(display.rawValue)") }
-        for (flag, chosen) in [
-            ("--caption-removal", captionRemoval), ("--silence-cut", silenceCut),
-            ("--speech-correction", speechCorrection),
-        ] {
-            guard let chosen else { continue }
-            parts.append("\(flag) \(chosen ? "on" : "off")")
+        if let speechCorrection {
+            parts.append("--speech-correction \(speechCorrection ? "on" : "off")")
         }
+        parts.append(sessionOptions)
         return parts.joined(separator: " ")
     }
 
@@ -188,7 +219,7 @@ final class VideoIntakeModel {
         let command: String
         switch source {
         case .tiktok:
-            command = "bash scripts/tiktok-requests.sh"
+            command = "bash scripts/tiktok-requests.sh \(sessionOptions)"
         case .youtube:
             let links = urls.split(whereSeparator: \.isNewline)
                 .map { Self.quoted($0.trimmingCharacters(in: .whitespaces)) }
@@ -221,19 +252,37 @@ final class VideoIntakeModel {
         }
         var found: [Job] = []
         var failure: String?
+        var intakeFailure: String?
         for script in Self.statusScripts {
             let (code, output) = await run(inCheckout("bash scripts/\(script) status"))
-            if code == 0 { found += Self.parsed(output) } else { failure = Self.lastLine(output) }
+            if code == 0 {
+                found += Self.parsed(output)
+                intakeFailure = intakeFailure ?? Self.intakeFailure(output)
+            } else {
+                failure = Self.lastLine(output)
+            }
         }
         statusFetchedAt = Date()
         jobs = found
-        if let failure { status = "状態を読めませんでした: \(failure)" }
+        // The launcher exits as soon as it has started the intake, so only this line tells the
+        // user that the click queued nothing.
+        if let failure {
+            status = "状態を読めませんでした: \(failure)"
+        } else if let intakeFailure {
+            status = intakeFailure
+        }
     }
 
     /// The job the queues have for a listed video: its recording ID carries the job's own ID.
     func job(for recordingID: String?) -> Job? {
         guard let recordingID else { return nil }
         return jobs.first { recordingID.hasSuffix($0.id) }
+    }
+
+    /// The jobs no listed recording covers: a video still being fetched or processed has no movie
+    /// in the list, so its progress would otherwise show only in this window (user, 2026-11-26).
+    func pendingJobs(held recordingIDs: [String]) -> [Job] {
+        jobs.filter { job in !recordingIDs.contains { $0.hasSuffix(job.id) } }
     }
 
     /// Stop launching this job's next step; a running step finishes first.
@@ -303,6 +352,7 @@ final class VideoIntakeModel {
         for line in output.split(whereSeparator: \.isNewline) {
             let text = String(line)
             let trimmed = text.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("intake-failed: ") { continue }
             if trimmed.hasPrefix("finish: "), let last = jobs.popLast() {
                 let finish = String(trimmed.dropFirst("finish: ".count))
                 jobs.append(
@@ -310,6 +360,11 @@ final class VideoIntakeModel {
                         id: last.id, state: last.state, detail: last.detail, finish: finish,
                         finishStamp: stampOf(finish), remainingSeconds: after("left ", finish),
                         elapsedSeconds: after("elapsed ", finish)))
+                continue
+            }
+            // An indented `stage: 36% (read of …)` line belongs to the job above it.
+            if trimmed != text, trimmed.contains(": "), !jobs.isEmpty {
+                jobs[jobs.count - 1].stages.append(trimmed)
                 continue
             }
             guard let colon = text.firstIndex(of: ":"), let comma = text.firstIndex(of: ","),
@@ -385,6 +440,14 @@ final class VideoIntakeModel {
 
     nonisolated static func lastLine(_ output: String) -> String {
         output.split(whereSeparator: \.isNewline).last.map(String.init) ?? "出力なし"
+    }
+
+    /// The status line that says the newest intake failed, if the queue printed one.
+    nonisolated static func intakeFailure(_ output: String) -> String? {
+        output.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { $0.hasPrefix("intake-failed: ") }
+            .map { "取り込みを開始できませんでした: \($0.dropFirst("intake-failed: ".count))" }
     }
 
     /// A login shell in the checkout: the scripts need the checkout's own `.venv` and PATH.

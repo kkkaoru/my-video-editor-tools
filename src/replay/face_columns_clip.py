@@ -74,6 +74,7 @@ import numpy.typing as npt
 from replay import caption_faces, caption_plan, gpu_lease
 from replay import face_columns_remote as remote
 from replay.caption_layout_file import EM_ADVANCE, EM_ASCENT, EM_LINE_HEIGHT, PADDING
+from replay.clip import apply_corrections
 from replay.core import ReplayError
 from replay.multi_speaker_still import write_source
 from replay.recordings import record
@@ -1134,6 +1135,12 @@ def help_remotely(config: Config) -> int:
     return sum(part.made for part in parts)
 
 
+def subtitles(plan: dict[str, object], edits: dict[str, object]) -> str:
+    """The SRT beside the clip: its plan's titles with the viewer's saved edits applied, so a
+    caption deleted in the Viewer is not in the subtitles the movie no longer draws."""
+    return srt(record_list(apply_corrections(plan, edits)["titles"]))
+
+
 def write_plan(config: Config) -> Path:
     """The clip's caption plan, speaker icons, transcript and speakers beside the movie, and
     default caption edits (kept when the Viewer already saved some)."""
@@ -1155,7 +1162,12 @@ def write_plan(config: Config) -> Path:
     edits = movie.with_name(f"{stem.name}.caption-edits.json")
     if not edits.exists():
         edits.write_text(json.dumps(EDITS, indent=2) + "\n", encoding="utf-8")
-    stem.with_suffix(".srt").write_text(srt(record_list(plan["titles"])), encoding="utf-8")
+    # The SRT says what the movie draws: the plan with the viewer's saved deletions and
+    # corrections applied, never the plan alone (user, 2026-11-24: a caption deleted in the
+    # Viewer was still in the SRT beside the movie).
+    stem.with_suffix(".srt").write_text(
+        subtitles(plan, json.loads(edits.read_text(encoding="utf-8"))), encoding="utf-8"
+    )
     speakers = config.plan.with_name(config.plan.name.removesuffix(PLAN_SUFFIX) + SPEAKERS_SUFFIX)
     stem.with_suffix(SPEAKERS_SUFFIX).write_bytes(speakers.read_bytes())
     # The movie plays its ranges back to back, so the viewer can open the original at its time

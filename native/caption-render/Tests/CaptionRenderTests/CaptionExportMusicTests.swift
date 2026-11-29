@@ -86,6 +86,22 @@ import Testing
     #expect(abs(fit.length - 20) < 0.01)
   }
 
+  /// A track starts where its setting says: the volume-free opening is skipped and the loop is
+  /// taken from the offset on (user, 2026-11-23).
+  @Test func aTrackStartsWhereItsSettingSays() async throws {
+    let directory = try Synthetic.directory()
+    defer { Synthetic.remove(directory) }
+    let music = try Self.music(in: directory, seconds: 30, period: 4)
+    let source = CaptionExportMusic(file: music, gain: 0.5, start: 2)
+    let fit = try await MusicLoopFit.fit(source, seconds: 20)
+    #expect(abs(fit.start - 2) < 0.05)
+    #expect(abs(fit.length - 20) < 0.01)
+    let file = directory.appendingPathComponent("late.caf")
+    try await MusicLoopFit.render(source, fit, seconds: 20, to: file)
+    let audio = try AVAudioFile(forReading: file)
+    #expect(audio.length == AVAudioFramePosition(20 * CaptionExport.audioRate))
+  }
+
   /// A track the movie outlasts repeats whole, not as one fitted phrase of it.
   @Test func aTrackShorterThanTheMovieRepeatsWhole() async throws {
     let directory = try Synthetic.directory()
@@ -274,5 +290,117 @@ import Testing
     #expect(tightBGM[850] < 0.14)
     // Hold prevents choppy pumping during the 100 ms syllable gap.
     #expect(abs(tightBGM[990] - tightBGM[850]) < 0.015)
+  }
+
+  /// A fit that runs past the track's own end still renders: the decoder returns a few frames
+  /// fewer than the range asked for, which used to fail the export with "The BGM ended before the
+  /// loop" (user, 2026-11-23).
+  @Test func aFitPastTheTracksEndStillRenders() async throws {
+    let directory = try Synthetic.directory()
+    defer { Synthetic.remove(directory) }
+    let music = try Self.music(in: directory, seconds: 6, period: 2)
+    let source = CaptionExportMusic(file: music, gain: 0.5)
+    let fit = CaptionExportMusicFit(start: 0, length: 6.05, similarity: 1)
+    let file = directory.appendingPathComponent("short.caf")
+    try await MusicLoopFit.render(source, fit, seconds: 8, to: file)
+    let audio = try AVAudioFile(forReading: file)
+    #expect(audio.length == AVAudioFramePosition(8 * CaptionExport.audioRate))
+  }
+
+  /// Off, the loop plays once and the rest of the movie is left without it.
+  @Test func aTrackPlaysOnceWhenTheLoopIsOff() async throws {
+    let directory = try Synthetic.directory()
+    defer { Synthetic.remove(directory) }
+    let music = try Self.music(in: directory, seconds: 6, period: 2)
+    let source = CaptionExportMusic(file: music, gain: 0.5).looping(false)
+    #expect(!source.looping(false).loops)
+    #expect(source.looping(true).loops)
+    let fit = try await MusicLoopFit.fit(source, seconds: 20)
+    #expect(fit.length > 5.9)
+    #expect(try await source.fitted(seconds: 20).looping(false).loops == false)
+    let file = directory.appendingPathComponent("once.caf")
+    try await MusicLoopFit.render(source, fit, seconds: 20, to: file)
+    let audio = try AVAudioFile(forReading: file)
+    #expect(audio.length < AVAudioFramePosition(7 * CaptionExport.audioRate))
+    #expect(audio.length > AVAudioFramePosition(5 * CaptionExport.audioRate))
+  }
+
+  /// Six equal segments, so the joins are whole numbers.
+  static func sixSegments(rate: Int = 30) -> [CaptionExportSegment] {
+    (0..<6).map { index in
+      CaptionExportSegment(
+        start: Double(index) * 6, end: Double(index + 1) * 6,
+        startFrame: index * 180, endFrame: (index + 1) * 180, outputFrame: index * 180)
+    }
+  }
+
+  /// The bed goes silent where the segments are marked off and comes back at the next one, each
+  /// join using its own fade: the fifth segment's out and the sixth's in (user, 2026-11-26).
+  @Test func bedScheduleSilencesMarkedSegmentsAndFadesBackIn() {
+    let muted = CaptionExportMusicSegment(muted: true, fadeIn: 0.35, fadeOut: 0.35)
+    let on = CaptionExportMusicSegment(fadeIn: 0.35, fadeOut: 0.35)
+    let schedule = MusicLoopFit.bedSchedule(
+      [muted, muted, muted, muted, muted, on], segments: Self.sixSegments(), rate: 30)
+    #expect(schedule.count == 3)
+    #expect(schedule[0].time == 0)
+    #expect(schedule[0].volume == 0)
+    #expect(schedule[0].rampFrom == nil)
+    #expect(schedule[1].volume == 1)
+    #expect(abs(schedule[1].time - 29.65) < 0.001)
+    #expect(schedule[1].rampFrom == 0)
+    #expect(abs(schedule[1].rampLength - 0.7) < 0.001)
+    // The group's own end is the last segment's end, so its fade out is heard there.
+    #expect(abs(schedule[2].time - 35.65) < 0.001)
+    #expect(schedule[2].volume == 0)
+    #expect(schedule[2].rampFrom == 1)
+    #expect(abs(schedule[2].rampLength - 0.35) < 0.001)
+  }
+
+  /// A fade of zero is a hard edge, not a hidden smoothing: the gain steps at the join itself,
+  /// and the segments past the settings list come back on.
+  @Test func bedScheduleKeepsZeroFadeAsAHardEdge() {
+    let schedule = MusicLoopFit.bedSchedule(
+      [CaptionExportMusicSegment(), CaptionExportMusicSegment(muted: true)],
+      segments: Self.sixSegments(), rate: 30)
+    #expect(schedule.count == 3)
+    #expect(schedule[1].time == 6)
+    #expect(schedule[1].volume == 0)
+    #expect(schedule[1].rampFrom == nil)
+    #expect(schedule[1].rampLength == 0)
+    #expect(schedule[2].time == 12)
+    #expect(schedule[2].volume == 1)
+  }
+
+  /// A setting list shorter than the export leaves the rest of the bed on, so a group written
+  /// before these settings existed still exports with its music.
+  @Test func bedScheduleLeavesUnsetSegmentsOn() {
+    let schedule = MusicLoopFit.bedSchedule(
+      [CaptionExportMusicSegment()], segments: Self.sixSegments(), rate: 30)
+    #expect(schedule.count == 1)
+    #expect(schedule[0].volume == 1)
+  }
+
+  /// The movie's own start is a segment's start: its fade in is heard there, not only at the
+  /// joins between segments (user, 2026-11-26).
+  @Test func bedScheduleFadesTheBedInAtTheMoviesStart() {
+    let schedule = MusicLoopFit.bedSchedule(
+      [CaptionExportMusicSegment(fadeIn: 0.35)], segments: Self.sixSegments(), rate: 30)
+    #expect(schedule.count == 1)
+    #expect(schedule[0].time == 0)
+    #expect(schedule[0].volume == 1)
+    #expect(schedule[0].rampFrom == 0)
+    #expect(abs(schedule[0].rampLength - 0.35) < 0.001)
+  }
+
+  /// The movie's end is the last segment's end: its fade out is heard there too.
+  @Test func bedScheduleFadesTheBedOutAtTheMoviesEnd() {
+    var bed = [CaptionExportMusicSegment](repeating: CaptionExportMusicSegment(), count: 5)
+    bed.append(CaptionExportMusicSegment(fadeOut: 0.35))
+    let schedule = MusicLoopFit.bedSchedule(bed, segments: Self.sixSegments(), rate: 30)
+    #expect(schedule.count == 2)
+    #expect(abs(schedule[1].time - 35.65) < 0.001)
+    #expect(schedule[1].volume == 0)
+    #expect(schedule[1].rampFrom == 1)
+    #expect(abs(schedule[1].rampLength - 0.35) < 0.001)
   }
 }

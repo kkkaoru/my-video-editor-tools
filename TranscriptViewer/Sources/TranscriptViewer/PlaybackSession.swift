@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import CaptionRender
 import Foundation
 import Observation
 import SwiftUI
@@ -47,6 +48,8 @@ final class PlaybackSession {
     private(set) var movieCreationDates: [URL: Date] = [:]
     /// The listed movies' lengths, for the sidebar rows and the search results.
     let durations = VideoDurations()
+    /// The listed movies' frames at a search hit's moment, for the search results.
+    let thumbnails = VideoThumbnails()
     /// The listed entry chosen in the sidebar; every change is remembered as the last watched
     /// movie, which the next launch reopens.
     var selectedVideoID: URL? {
@@ -57,6 +60,10 @@ final class PlaybackSession {
         }
     }
     private(set) var utterances: [TranscriptCue] = []
+    /// The open movie's cues as the Viewer lists them and the export merges from: its own
+    /// transcript with the caption plan's titles and saved edits merged in. Listing the bare
+    /// transcript is what showed Group 2's corrected captions nowhere (user, 2026-11-24).
+    private(set) var listedCues: [TranscriptCue] = []
     var selectedUtteranceID: Int?
     var currentSeconds = 0.0
     /// The playhead for the millisecond readout, refreshed every `clockInterval` while playing.
@@ -69,7 +76,8 @@ final class PlaybackSession {
     private(set) var usesDefaultLibraries = false
     var showsSearch = false
     var columnVisibility: NavigationSplitViewVisibility = .all
-    var detailTab = DetailTab.summary
+    /// The tab a movie opens on: 切り抜き, the one the window is used for (user, 2026-12-02).
+    var detailTab = DetailTab.export
     var summaryBatchRun: UUID?
     var errorText = ""
     var showsError = false
@@ -89,6 +97,8 @@ final class PlaybackSession {
     /// Which range of the joined piece is playing; the app's own self-check reads it.
     var joinRangeIndex: Int? { joinCursor?.index }
     private var joinPieces: [ExportJoin.Piece] = []
+    /// The placed sounds and a group's own bed, played with the picture (user, 2026-11-29).
+    private let sePlayback = SEPlayback()
     private var joinIndex = 0
     /// Whether the joined order starts each piece's BGM over, as only 順に再生 asks for.
     private var joinRestartsBGM = false
@@ -98,6 +108,22 @@ final class PlaybackSession {
     private var pendingJoinPlay = false
     /// Set while the join itself switches movies, so that switch does not end the join.
     private var joinSwitching = false
+    /// The boundary in front of a join piece, shown while its own transition plays: a link's
+    /// transition is part of the order it plays in, not only of the movie written from it
+    /// (user, 2026-11-23).
+    struct JoinFade: Equatable {
+        let movie: URL
+        /// The incoming piece's first range start.
+        let start: Double
+        let seconds: Double
+        let throughBlack: Bool
+        /// 0 at the transition's first frame, 1 at its last.
+        let progress: Double
+    }
+    private(set) var joinFade: JoinFade?
+    /// The incoming piece's own picture, muted and running under the outgoing one during a fade.
+    let fadePlayer = AVPlayer()
+    private var fadeKey: String?
     let narrativeSummary: NarrativeSummaryModel
     let videoBGM: VideoBGMModel
     let clips: ClipsModel
@@ -154,7 +180,17 @@ final class PlaybackSession {
     @ObservationIgnored private var loopObserver: NSObjectProtocol?
 
     var libraryName: String { libraryRoot?.lastPathComponent ?? "未選択" }
+    /// The folder the list came from: a sidebar with nothing in it has to name what it scanned
+    /// instead of looking like a list that never loaded (user, 2026-11-23).
+    var libraryPath: String { libraryRoot?.path(percentEncoded: false) ?? "未選択" }
     var isScanning: Bool { scanningRoot != nil }
+    /// Whether the movie is running: kept by the player's own status, so the transport's
+    /// play/pause button shows what is happening rather than what was last asked for.
+    private(set) var isPlaying = false
+
+    /// What the transport's play/pause button says, so the button and the check that reads it
+    /// name the same thing (user, 2026-12-02).
+    var transportTitle: String { isPlaying ? "一時停止" : "再生" }
 
     private var timeObserver: Any?
     private var clockObserver: Any?
@@ -254,8 +290,15 @@ final class PlaybackSession {
         ]
         pauseObservation = player.observe(\.timeControlStatus, options: [.new]) {
             [weak self] observed, _ in
-            guard observed.timeControlStatus == .paused else { return }
-            Task { @MainActor in self?.recordPosition() }
+            let playing = observed.timeControlStatus == .playing
+            let paused = observed.timeControlStatus == .paused
+            Task { @MainActor in
+                // The transport's play/pause button reads this, so it follows a pause the
+                // player made on its own as well as one this app asked for (user, 2026-12-02).
+                self?.isPlaying = !paused
+                if paused { self?.recordPosition() }
+                if playing { self?.scheduleMovieSounds() }
+            }
         }
     }
 
@@ -414,8 +457,15 @@ final class PlaybackSession {
 
     func loadDefaultLibrary() {
         // A `--self-check-…` run supplies its own movies and its own BGM; the saved library
-        // would replace the list the check is measuring.
-        guard !launchArguments.contains(where: { $0.hasPrefix("--self-check") }) else { return }
+        // would replace the list the check is measuring. `--self-check-launch` and
+        // `--self-check-responsive` measure that very list, so they are the checks that load it
+        // (user, 2026-11-23, 2026-11-28).
+        guard
+            !launchArguments.contains(where: {
+                $0.hasPrefix("--self-check")
+                    && $0 != "--self-check-launch" && $0 != "--self-check-responsive"
+            })
+        else { return }
         do {
             let launchRoot = try LaunchLibrary.resolve(arguments: launchArguments)
             // A directory Open Document event can arrive before this view's task.
@@ -649,7 +699,7 @@ final class PlaybackSession {
                 openSelection()
                 return
             }
-            utterances = CueTimeline.utterances(from: selected.cues)
+            utterances = CueTimeline.utterances(from: Self.listedCues(of: selected))
             updateCue(at: currentSeconds)
             return
         }
@@ -731,6 +781,26 @@ final class PlaybackSession {
         return "\(modified.timeIntervalSince1970)-\(size)"
     }
 
+    /// `video`'s cues as the Viewer lists them: its own transcript with the movie's caption plan
+    /// and saved edits merged in, so a corrected caption is listed corrected. The plan's titles
+    /// win only where they differ from the transcript's own words (user, 2026-11-24).
+    nonisolated static func listedCues(of video: VideoTranscript?) -> [TranscriptCue] {
+        guard let video else { return [] }
+        return listedCues(beside: video.movieURL, source: video.cues)
+    }
+
+    /// `source` (a movie's own transcript) with the caption plan beside `movie` and its saved
+    /// edits merged in; `source` unchanged when the movie has no plan.
+    nonisolated static func listedCues(beside movie: URL, source: [TranscriptCue])
+        -> [TranscriptCue]
+    {
+        let planURL = DeliveryCaptions.planURL(for: movie)
+        guard let data = try? Data(contentsOf: planURL),
+            let plan = try? CaptionEdits.applying(beside: planURL, to: CaptionPlan.decode(data))
+        else { return source }
+        return LoopClipFiles.cues(from: plan, merging: source)
+    }
+
     /// Opens `movie` in the viewer: the movie another group's link names, listed or not
     /// (user, 2026-11-19). Returns false only when the file cannot be played.
     @discardableResult
@@ -754,19 +824,29 @@ final class PlaybackSession {
         return true
     }
 
+    /// Rebuilds the listed captions and their rows for the open movie once its plan or its saved
+    /// edits changed: a caption edited in 字幕を編集 must be listed as it is drawn (user,
+    /// 2026-11-24: the list above the video kept the text from before the edit).
+    func refreshListedCues() {
+        listedCues = Self.listedCues(of: selectedVideo)
+        utterances = CueTimeline.utterances(from: listedCues)
+    }
+
     /// Opens the selected movie, or `playing` while a join shows another movie's piece: the
     /// sidebar selection and the clip group panel stay on the selected movie, and only the player
     /// shows the piece's own footage (user, 2026-11-21).
     func openSelection(startingAt seconds: Double? = nil, playing: VideoTranscript? = nil) {
-        // Choosing another movie in the sidebar leaves a join that was playing.
-        if !joinSwitching { endJoin() }
+        // Choosing another movie in the sidebar leaves a join that was playing; the selection is
+        // reopening that movie itself, so the join must not reopen it a second time.
+        if !joinSwitching { endJoin(restoreSelected: false) }
         recordPosition()
         stopObserving()
         loopsVideo = false
         let target = playing ?? selectedVideo
         openedVideoID = target?.id
         openedStamp = target.flatMap { Self.stamp(of: $0.movieURL) }
-        utterances = CueTimeline.utterances(from: target?.cues ?? [])
+        listedCues = Self.listedCues(of: target)
+        utterances = CueTimeline.utterances(from: listedCues)
         selectedUtteranceID = nil
         currentSeconds = seconds ?? 0
         // The order keeps the selected movie's BGM for every piece, other movies' footage
@@ -850,7 +930,10 @@ final class PlaybackSession {
         let interval = CMTime(value: 1, timescale: 10)
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) {
             [weak self] time in
-            Task { @MainActor in
+            // Already on the main queue: running the tick here keeps its state changes in the same
+            // runloop turn as the render they cause, instead of a Task hop per tick that SwiftUI
+            // cannot coalesce (user, 2026-12-02).
+            MainActor.assumeIsolated {
                 self?.updateCue(at: time.seconds)
                 self?.recordPositionIfDue(time.seconds)
             }
@@ -859,7 +942,7 @@ final class PlaybackSession {
             forInterval: Self.clockInterval, queue: .main
         ) {
             [weak self] time in
-            Task { @MainActor in self?.displaySeconds = time.seconds }
+            MainActor.assumeIsolated { self?.displaySeconds = time.seconds }
         }
         if seconds == nil {
             player.pause()
@@ -921,6 +1004,29 @@ final class PlaybackSession {
             return
         }
         seek(to: utterance.startSeconds)
+    }
+
+    /// Plays from where it is, or pauses: what the transport's button and Space do
+    /// (user, 2026-12-02). Resuming keeps the chosen speed.
+    func togglePlayback() {
+        if isPlaying {
+            player.pause()
+        } else {
+            player.play()
+            player.rate = playbackSpeed.rawValue
+        }
+    }
+
+    /// Whether `event` is a Space that should play or pause: a bare space with no text field
+    /// holding the keyboard, so typing a space into one stays a space (user, 2026-12-02).
+    @MainActor static func spacePlaysOrPauses(_ event: NSEvent) -> Bool {
+        guard event.type == .keyDown,
+            event.charactersIgnoringModifiers == " ",
+            event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty,
+            !(event.window?.firstResponder is NSTextView),
+            !(event.window?.firstResponder is NSTextField)
+        else { return false }
+        return true
     }
 
     /// Moves by `offset` seconds within the movie, keeping play or pause as it is.
@@ -997,6 +1103,7 @@ final class PlaybackSession {
         joinPieces = pieces.filter { !$0.ranges.isEmpty }
         joinIndex = 0
         joinCursor = nil
+        scheduleSounds()
         guard !joinPieces.isEmpty else {
             endJoin()
             return
@@ -1004,7 +1111,35 @@ final class PlaybackSession {
         startJoinPiece()
     }
 
-    private func endJoin() {
+    /// The sounds the order carries, scheduled on the audio clock so a section's placement is
+    /// heard where it was saved, and the first piece's own bed with it (user, 2026-11-29).
+    private func scheduleSounds() {
+        sePlayback.stop()
+        guard !joinPieces.isEmpty else { return }
+        let placements = SEExport.playbackPlacements(
+            pieces: joinPieces, root: SELibrary.root(near: Bundle.main.bundleURL))
+        sePlayback.start(placements, bed: groupBed(for: joinPieces[0]))
+    }
+
+    /// The selected group's waveform placements, heard while the movie itself plays, from the
+    /// playhead forward. A join already scheduled its own clock (user, 2026-11-30).
+    private func scheduleMovieSounds() {
+        guard joinPieces.isEmpty else { return }
+        let placements = SEExport.moviePlacements(
+            export.groupSounds, from: currentSeconds,
+            root: SELibrary.root(near: Bundle.main.bundleURL))
+        guard !placements.isEmpty else { return }
+        sePlayback.start(placements)
+    }
+
+    /// A piece's own bed: its group's track at its level, nil when the group keeps the video's
+    /// bed or plays without one.
+    private func groupBed(for piece: ExportJoin.Piece?) -> (URL, Double)? {
+        GroupBed.track(piece, library: videoBGM.library.tracks)
+    }
+
+    private func endJoin(restoreSelected: Bool = true) {
+        sePlayback.stop()
         joinCursor = nil
         joinPieces = []
         joinIndex = 0
@@ -1012,11 +1147,13 @@ final class PlaybackSession {
         joinRestartsBGM = false
         joinBGMStarted = false
         pendingJoinPlay = false
+        clearFade()
         videoBGM.endSequence()
-        // The panels stay on the selected movie: a join that ended on another movie's footage
-        // puts its captions back (the clip group panel never left them).
-        if let selected = selectedVideo, openedVideoID != selected.id {
-            captions.open(selected.isOriginalOnly ? nil : selected.movieURL)
+        // The panels stay on the selected movie, and so must the player: left on the last piece's
+        // movie, the next playback clips that other movie to this delivery's ranges, so it never
+        // plays in full (user, 2026-11-24).
+        if restoreSelected, let selected = selectedVideo, openedVideoID != selected.id {
+            openSelection(startingAt: nil)
         }
     }
 
@@ -1036,6 +1173,8 @@ final class PlaybackSession {
         let clip = ClipPoint(
             id: "join", kind: "join", duration: piece.seconds, ranges: ranges, title: "連結",
             summary: "")
+        // The transition ended with the piece before this one: the piece now plays on its own.
+        clearFade()
         joinPlaying = (piece.movie, ranges, joinIndex)
         if let video = videos.first(where: { $0.movieURL == piece.movie }),
             openedVideoID != video.id
@@ -1073,6 +1212,15 @@ final class PlaybackSession {
     /// Every piece of a join carries the delivery's BGM on, another movie's clip group
     /// included: only 順に再生 starts that track from its beginning (user, 2026-11-21).
     private func startBGMFor() {
+        // A group with its own bed plays that instead of the video's, and a group marked off
+        // plays none at all (user, 2026-11-29).
+        let piece = joinPieces.indices.contains(joinIndex) ? joinPieces[joinIndex] : nil
+        if let piece, !piece.bgm.isDefault {
+            videoBGM.endSequence()
+            sePlayback.startBed(groupBed(for: piece))
+            return
+        }
+        sePlayback.stopBed()
         // TV_JOIN_BGM=1 brings back the per-piece restart, which the self-check must report as a
         // jump back to 0 s (user, 2026-11-21).
         let control = ProcessInfo.processInfo.environment["TV_JOIN_BGM"] == "1"
@@ -1083,6 +1231,10 @@ final class PlaybackSession {
 
     private func advanceJoin(at seconds: Double) {
         guard var cursor = joinCursor else { return }
+        joinFade =
+            ProcessInfo.processInfo.environment["TV_JOIN_FADE"] == "off"
+            ? nil : Self.fade(seconds: seconds, pieces: joinPieces, index: joinIndex)
+        previewFade()
         switch cursor.step(at: seconds) {
         case .jump(let start):
             joinCursor = cursor
@@ -1098,6 +1250,52 @@ final class PlaybackSession {
         }
     }
 
+    /// The boundary in front of piece `index + 1`, while `seconds` of piece `index` is inside the
+    /// transition that piece asks for; `nil` for a cut, and outside the transition's frames.
+    /// The written movie's crossfade is the same length, from the same two pieces
+    /// (user, 2026-11-23).
+    nonisolated static func fade(
+        seconds: Double, pieces: [ExportJoin.Piece], index: Int
+    ) -> JoinFade? {
+        let next = index + 1
+        guard pieces.indices.contains(index), pieces.indices.contains(next),
+            let name = ExportJoin.crossfade(pieces[next].transition ?? .cut),
+            let first = pieces[next].ranges.first
+        else { return nil }
+        let fade = ExportJoin.fade(next, pieces: pieces, durations: pieces.map(\.seconds))
+        guard fade > 0, let last = pieces[index].ranges.last else { return nil }
+        let progress = (fade - (last.end - seconds)) / fade
+        guard progress > 0, progress < 1 else { return nil }
+        return JoinFade(
+            movie: pieces[next].movie, start: first.start, seconds: fade,
+            throughBlack: name == "fadeblack", progress: progress)
+    }
+
+    /// Starts the incoming piece's picture when a fade appears, and leaves it where it is while
+    /// that fade runs: seeking it every tick would restart its first frame each time.
+    private func previewFade() {
+        guard let fade = joinFade else {
+            clearFade()
+            return
+        }
+        let key = "\(fade.movie.path(percentEncoded: false))#\(fade.start)"
+        guard fadeKey != key else { return }
+        fadeKey = key
+        fadePlayer.isMuted = true
+        fadePlayer.replaceCurrentItem(with: AVPlayerItem(url: fade.movie))
+        fadePlayer.seek(
+            to: CMTime(seconds: fade.start, preferredTimescale: 600), toleranceBefore: .zero,
+            toleranceAfter: .zero)
+        fadePlayer.play()
+    }
+
+    private func clearFade() {
+        guard joinFade != nil || fadeKey != nil else { return }
+        joinFade = nil
+        fadeKey = nil
+        fadePlayer.pause()
+    }
+
     private func jump(to start: Double) {
         // The player keeps reporting the time from before this seek for a tick or two; the
         // clip sequence would read that as a seek away and end (2026-11-20).
@@ -1106,6 +1304,19 @@ final class PlaybackSession {
         player.seek(
             to: CMTime(seconds: start, preferredTimescale: 600), toleranceBefore: .zero,
             toleranceAfter: .zero)
+    }
+
+    /// The open group's BGM rule under the playhead, so the viewer's playback pauses, resumes
+    /// and fades where the export does (user, 2026-11-26).
+    private func bgmFactor(at seconds: Double) -> Double {
+        if joinPlaying != nil {
+            // shortcut: a joined piece plays the default fade; its own group's fade is not carried
+            return ExportGroup.bgmFactor(
+                ranges: joinPieces.indices.contains(joinIndex) ? joinPieces[joinIndex].ranges : [],
+                groupFade: ExportGroup.defaultBGMFade, at: seconds)
+        }
+        guard export.groups.indices.contains(export.selectedGroupIndex) else { return 1 }
+        return export.groups[export.selectedGroupIndex].bgmFactor(at: seconds)
     }
 
     func updateCue(at seconds: Double) {
@@ -1119,6 +1330,7 @@ final class PlaybackSession {
         }
         currentSeconds = seconds
         displaySeconds = seconds
+        videoBGM.segmentGain = bgmFactor(at: seconds)
         videoBGM.update(at: seconds)
         if joinCursor != nil {
             advanceJoin(at: seconds)
@@ -1132,11 +1344,11 @@ final class PlaybackSession {
             case .keep, .leave: break
             }
         }
-        if let index = CueTimeline.index(at: seconds, in: utterances) {
-            selectedUtteranceID = utterances[index].id
-        } else {
-            selectedUtteranceID = nil
-        }
+        // A cue that has not changed must not be reassigned: the whole transcript list re-reads
+        // the selection, and doing that 10 times a second is what made playback crawl (user,
+        // 2026-12-02).
+        let cue = CueTimeline.index(at: seconds, in: utterances).map { utterances[$0].id }
+        if cue != selectedUtteranceID { selectedUtteranceID = cue }
     }
 
     func showUtteranceWindow() {
@@ -1153,6 +1365,16 @@ final class PlaybackSession {
         window.isReleasedWhenClosed = false
         presentWindow(window)
         utterancePanel = window
+    }
+
+    /// The open video's BGM and sound effects, in front of the video window. The details panel has
+    /// no room for that surface, so the sidebar's own button opens it (user, 2026-12-01).
+    func showAudioWindow() {
+        let sounds =
+            SELibrary.root(near: Bundle.main.bundleURL).map { SELibrary.load(in: $0).sounds } ?? []
+        SoundEffectWindow.open(
+            model: export, sounds: sounds, duration: sliderUpperBound,
+            movie: selectedVideo?.movieURL, parent: NSApp.keyWindow ?? NSApp.mainWindow)
     }
 
     func showSummaryWindow() {

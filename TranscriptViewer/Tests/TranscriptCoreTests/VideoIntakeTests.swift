@@ -16,15 +16,14 @@ struct VideoIntakeTests {
         """
 
     static func model(_ answer: @escaping (String) async -> (Int32, String)) -> VideoIntakeModel {
-        let model = VideoIntakeModel(checkout: URL(fileURLWithPath: "/checkout"))
+        // No defaults: a test neither reads nor writes the operator's saved session choices.
+        let model = VideoIntakeModel(checkout: URL(fileURLWithPath: "/checkout"), defaults: nil)
         model.run = { command in await answer(command) }
         return model
     }
 
-    /// The three mandatory edits answered, so a test can reach the button.
+    /// The remaining mandatory edit answered, so a test can reach the button.
     static func choose(_ model: VideoIntakeModel) {
-        model.captionRemoval = true
-        model.silenceCut = true
         model.speechCorrection = true
     }
 
@@ -41,6 +40,26 @@ struct VideoIntakeTests {
         #expect(jobs[1].finish == nil)
         #expect(jobs[1].nextStep == nil)
         #expect(VideoIntakeModel.parsed("runner started\nnonsense\n").isEmpty)
+    }
+
+    @Test func aFailedIntakeIsNotAJobAndBecomesTheStatusLine() async {
+        // The launcher exits zero as soon as the intake starts, so only this line says the click
+        // queued nothing.
+        let output = """
+            intake-failed: intake-20261122200155: tiktok-intake: TikTok listing failed (exit 1): no message
+            """
+        #expect(VideoIntakeModel.parsed(output).isEmpty)
+        #expect(
+            VideoIntakeModel.intakeFailure(output)
+                == "取り込みを開始できませんでした: intake-20261122200155: tiktok-intake: TikTok listing failed (exit 1): no message"
+        )
+        #expect(VideoIntakeModel.intakeFailure(Self.status) == nil)
+        let model = Self.model { _ in (0, Self.status + "\n" + output) }
+        await model.refresh()
+        #expect(model.status.hasPrefix("取り込みを開始できませんでした: intake-20261122200155"))
+        // Both status scripts answer the same stub, so each job is listed once per script.
+        let ids: Set<String> = Set(model.jobs.map(\.id))
+        #expect(ids == ["7000000000000000002", "7000000000000000001"])
     }
 
     @Test func theSameLineCarriesTheStepsItFinishedAndTheLastOne() {
@@ -60,6 +79,18 @@ struct VideoIntakeTests {
         #expect(model.job(for: "youtube-7000000000000000001")?.state == "done")
         #expect(model.job(for: "replay-7000000000000000009") == nil)
         #expect(model.job(for: nil) == nil)
+    }
+
+    @Test func theJobsNoListedRecordingCoversAreThePendingOnes() async {
+        let model = Self.model { _ in (0, Self.status) }
+        await model.refresh()
+        // A listed movie covers the job its recording ID ends with; the rest are still being made.
+        let pending = model.pendingJobs(held: ["replay-7000000000000000002"])
+        #expect(Set(pending.map(\.id)) == ["7000000000000000001"])
+        #expect(
+            model.pendingJobs(held: [
+                "replay-7000000000000000002", "youtube-7000000000000000001",
+            ]).isEmpty)
     }
 
     @Test func theTimingCountsDownAndUpFromTheRunnersNumbers() {
@@ -88,12 +119,10 @@ struct VideoIntakeTests {
         #expect(!model.canStart)
         #expect(model.blockedReason?.contains("URL") == true)
         model.urls = "https://www.youtube.com/watch?v=abcdefghijk\n"
-        // The three edits are mandatory choices, so an unchosen YouTube intake cannot start.
+        // The remaining edit is a mandatory choice, so an unchosen YouTube intake cannot start.
         #expect(!model.canStart)
-        #expect(model.blockedReason?.contains("3つ") == true)
-        model.captionRemoval = true
-        model.silenceCut = true
-        model.speechCorrection = true
+        #expect(model.blockedReason?.contains("発話音声補正") == true)
+        Self.choose(model)
         #expect(model.canStart)
         // Without a checkout there is nothing to run.
         #expect(!VideoIntakeModel(checkout: nil).canStart)
@@ -114,7 +143,9 @@ struct VideoIntakeTests {
             try view.inspect().find(viewWithAccessibilityIdentifier: "intake-blocked")
         }
         await model.start()
-        #expect(commands.contains { $0.hasSuffix("bash scripts/tiktok-requests.sh") })
+        #expect(
+            commands.contains { $0.hasPrefix("cd '/checkout' && bash scripts/tiktok-requests.sh") }
+        )
     }
 
     @Test func aDisabledButtonSaysWhatItWaitsFor() async throws {
@@ -129,7 +160,8 @@ struct VideoIntakeTests {
 
     @Test func theChoicesReachTheScriptAndAPortraitSourceSkipsTheDisplayMenu() {
         let model = Self.model { _ in (0, "") }
-        model.captionRemoval = false
+        model.removeSubtitles = false
+        model.removeBGM = true
         model.silenceCut = true
         model.speechCorrection = false
         // A wide source needs the display choice, which the portrait one does not offer.
@@ -137,7 +169,7 @@ struct VideoIntakeTests {
         model.display = .character
         let flags =
             "--speakers 1 --aspect landscape --display character"
-            + " --caption-removal off --silence-cut on --speech-correction off"
+            + " --speech-correction off --subtitles on --bgm off --silence-cut on"
         #expect(model.options == flags)
         model.speakers = 3
         model.aspect = .portrait
@@ -146,7 +178,7 @@ struct VideoIntakeTests {
         #expect(model.options.contains("--speakers 3"))
     }
 
-    @Test func theTikTokButtonStartsTheIntakeScriptWithNoArguments() async {
+    @Test func theTikTokButtonStartsTheIntakeScriptWithTheSessionChoices() async {
         var commands: [String] = []
         let model = Self.model { command in
             commands.append(command)
@@ -154,10 +186,13 @@ struct VideoIntakeTests {
             guard command.hasSuffix("status") else { return (0, "started") }
             return command.contains("tiktok-requests.sh") ? (0, Self.status) : (0, "")
         }
-        Self.choose(model)
+        model.removeSubtitles = false
         await model.start()
         // A GUI process starts outside the checkout: the command must change into it first.
-        #expect(commands.first == "cd '/checkout' && bash scripts/tiktok-requests.sh")
+        #expect(
+            commands.first
+                == "cd '/checkout' && bash scripts/tiktok-requests.sh"
+                + " --subtitles on --bgm off --silence-cut on")
         #expect(model.jobs.count == 2)
         #expect(model.status.contains("バックグラウンド"))
     }
@@ -182,14 +217,14 @@ struct VideoIntakeTests {
             return (0, "")
         }
         model.source = .youtube
-        model.captionRemoval = true
+        Self.choose(model)
+        model.removeBGM = false
         model.silenceCut = false
-        model.speechCorrection = true
         model.urls = "https://www.youtube.com/watch?v=abcdefghijk\nhttps://youtu.be/zyxwvutsrqp"
         await model.start()
         let flags =
             " --speakers 1 --aspect auto --display fixed"
-            + " --caption-removal on --silence-cut off --speech-correction on"
+            + " --speech-correction on --subtitles off --bgm on --silence-cut off"
         let links = " 'https://www.youtube.com/watch?v=abcdefghijk' 'https://youtu.be/zyxwvutsrqp'"
         #expect(
             commands.first == "cd '/checkout' && bash scripts/youtube-requests.sh\(flags)\(links)")

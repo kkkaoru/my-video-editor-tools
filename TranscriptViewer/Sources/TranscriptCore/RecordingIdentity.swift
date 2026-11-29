@@ -1,22 +1,22 @@
 import Foundation
 
 /// Exact identity from a canonical dated delivery, independent of folder labels.
-struct RecordingIdentity: Equatable {
+public struct RecordingIdentity: Equatable {
     private static let timestampLength = 19
     private static let maximumStemLength = 160
     private static let zoneMarker = "_JST_"
     private static let deliverySuffix = "-review"
 
-    let recordingID: String
-    let broadcastStartJST: String
+    public let recordingID: String
+    public let broadcastStartJST: String
 
-    static func isRecordingID(_ value: String) -> Bool {
+    public static func isRecordingID(_ value: String) -> Bool {
         value.range(
             of: #"^(replay-[0-9]{1,32}|youtube-[A-Za-z0-9_-]{11})$"#,
             options: .regularExpression) == value.startIndex..<value.endIndex
     }
 
-    init?(movie: URL) {
+    public init?(movie: URL) {
         guard ["mp4", "mov", "m4v"].contains(movie.pathExtension) else { return nil }
         let stem = movie.deletingPathExtension().lastPathComponent
         guard stem.count <= Self.maximumStemLength, stem.hasSuffix(Self.deliverySuffix),

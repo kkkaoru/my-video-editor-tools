@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import TranscriptCore
 
@@ -88,24 +89,29 @@ struct SearchScreen: View {
                 Button {
                     session.play(hit)
                 } label: {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(hit.videoTitle)
-                            .font(.headline)
-                            .foregroundStyle(.secondary)
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text(PlaybackClock.label(hit.cue.startSeconds))
-                                .font(.title2.monospacedDigit())
-                            // The hit's video length, so a result can be judged without opening it.
-                            if let length = session.durations.label(for: hit.videoID) {
-                                Text("/ \(length)")
-                                    .font(.callout.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                    .accessibilityLabel("長さ \(length)")
+                    HStack(alignment: .top, spacing: 12) {
+                        SearchThumbnail(
+                            model: session.thumbnails, movie: hit.videoID,
+                            seconds: hit.cue.startSeconds)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(hit.videoTitle)
+                                .font(.headline)
+                                .foregroundStyle(.secondary)
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Text(PlaybackClock.label(hit.cue.startSeconds))
+                                    .font(.title2.monospacedDigit())
+                                // The hit's video length, so a result can be judged without opening it.
+                                if let length = session.durations.label(for: hit.videoID) {
+                                    Text("/ \(length)")
+                                        .font(.callout.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                        .accessibilityLabel("長さ \(length)")
+                                }
                             }
+                            Text(hit.cue.text)
+                                .font(.title2)
+                                .multilineTextAlignment(.leading)
                         }
-                        Text(hit.cue.text)
-                            .font(.title2)
-                            .multilineTextAlignment(.leading)
                     }
                     .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
                     .contentShape(Rectangle())
@@ -119,6 +125,33 @@ struct SearchScreen: View {
             }
             .accessibilityLabel("検索結果 \(session.searchHits.count)件")
         }
+    }
+}
+
+/// A hit's own frame at its timestamp, drawn in the one window every result shares whatever
+/// shape the movie is, and made only once the row has stayed on screen (user, 2026-11-27).
+struct SearchThumbnail: View {
+    /// The size every result's picture is drawn in: one aspect ratio for the whole list.
+    static let width: CGFloat = 96
+    static let height: CGFloat = 54
+
+    let model: VideoThumbnails
+    let movie: URL
+    let seconds: Double
+
+    var body: some View {
+        Group {
+            if let frame = model.image(for: movie, at: seconds) {
+                Image(nsImage: NSImage(cgImage: frame, size: .zero))
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+            } else {
+                Rectangle().fill(.quaternary)
+            }
+        }
+        .frame(width: Self.width, height: Self.height)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .task { await model.load(movie, at: seconds) }
     }
 }
 

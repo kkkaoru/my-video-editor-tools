@@ -50,6 +50,11 @@ enum DebugCapture {
         /// Interactive elements that cannot be used: a button left grayed out by the window's own
         /// state, which a report of names and frames alone could not tell apart (2026-11-21).
         let disabledTargets: [Element]
+        /// Interactive elements whose horizontal extent leaves the window's content width: a control
+        /// a person cannot reach without resizing the window (2026-12-01, the 効果音 window button).
+        /// Vertical overflow is left out because a scrolled pane's rows are legitimately below the
+        /// fold.
+        let clippedTargets: [Element]
     }
 
     /// `edits/work/viewer-debug` of this dist app's checkout; nil outside one.
@@ -137,6 +142,7 @@ enum DebugCapture {
         var seen: Set<ObjectIdentifier> = []
         walk(window, depth: 0, window: window, seen: &seen, into: &elements)
         let targets = elements.filter(\.interactive)
+        let contentWidth = window.contentView?.bounds.width ?? window.frame.width
         return Report(
             title: window.title, windowNumber: window.windowNumber, width: window.frame.width,
             height: window.frame.height,
@@ -145,7 +151,8 @@ enum DebugCapture {
                 $0.width < minimumTarget || $0.height < minimumTarget
             },
             unlabeled: targets.filter { $0.label.isEmpty },
-            disabledTargets: targets.filter { !$0.enabled })
+            disabledTargets: targets.filter { !$0.enabled },
+            clippedTargets: targets.filter { $0.x < -0.5 || $0.x + $0.width > contentWidth + 0.5 })
     }
 
     /// Accessibility children plus subviews: a hosting view lists its SwiftUI elements as the

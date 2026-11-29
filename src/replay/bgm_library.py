@@ -17,12 +17,15 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import urllib.parse
+import urllib.request
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -39,6 +42,10 @@ ROOT_CONFIG = Path("edits/bgm-library.json")
 YT_DLP_EXECUTABLE = Path(sys.executable).with_name("yt-dlp")
 YT_DLP_FLAGS = ("--ignore-config", "--js-runtimes", "node", "--no-playlist")
 METADATA_TIMEOUT_SECONDS = 120
+# A page that serves one audio file is read for its title and jacket only.
+PAGE_TIMEOUT_SECONDS = 30
+PAGE_LIMIT = 1_000_000
+PAGE_USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"
 DOWNLOAD_TIMEOUT_SECONDS = 1800
 DECODE_TIMEOUT_SECONDS = 600
 ENCODE_TIMEOUT_SECONDS = 1800
@@ -46,6 +53,8 @@ ENCODE_TIMEOUT_SECONDS = 1800
 LOSSLESS_CODEC = ("-c:a", "alac", "-sample_fmt", "s32p", "-bits_per_raw_sample", "24")
 SOURCE_STEM = ".source"
 SECONDS_PER_MINUTE = 60
+# A channel holds hours of material: its long videos are not BGM, so they stay out by default.
+DEFAULT_MAX_MINUTES = 60
 LEVEL_DIGITS = 2
 VARIANT_LABEL = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 
@@ -89,7 +98,7 @@ def track_record(
         "title": title,
         "channel": _channel(data),
         "channelURL": _text(data, "channel_url") or _text(data, "uploader_url"),
-        "url": f"https://www.youtube.com/watch?v={identifier}",
+        "url": _text(data, "webpage_url") or f"https://www.youtube.com/watch?v={identifier}",
         "duration": _number(data, "duration"),
         "timestamp": _number(data, "timestamp"),
         "audio": audio.name,
@@ -237,7 +246,13 @@ def _publish(
 
 def add(url: str, *, root: Path, ffmpeg: str, replace: bool = False) -> tuple[str, str]:
     """Download one track unless present (or `replace`); return its ID and status."""
-    identifier = video_id(url)
+    try:
+        identifier = video_id(url)
+    except ReplayError:
+        if is_youtube(url):
+            raise
+        # Any other page yt-dlp can resolve to one audio stream.
+        return add_page(url, root=root, ffmpeg=ffmpeg, replace=replace)
 
     def stage(staging: Path) -> tuple[object, Path, Path, dict[str, object]]:
         metadata = _yt_dlp(
@@ -263,6 +278,121 @@ def add(url: str, *, root: Path, ffmpeg: str, replace: bool = False) -> tuple[st
         return metadata, encoded, thumbnail, {}
 
     return _publish(identifier, root=root, ffmpeg=ffmpeg, stage=stage, replace=replace)
+
+
+def is_youtube(url: str) -> bool:
+    """Whether the URL belongs to YouTube: only its canonical watch form is accepted."""
+    host = urllib.parse.urlsplit(url).hostname or ""
+    return host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com")
+
+
+def page_title(url: str) -> str | None:
+    """The page's own `<title>`: the name a page that serves one audio file gives its track."""
+    request = urllib.request.Request(url, headers={"User-Agent": PAGE_USER_AGENT})
+    with urllib.request.urlopen(request, timeout=PAGE_TIMEOUT_SECONDS) as response:  # noqa: S310
+        html = response.read(PAGE_LIMIT).decode("utf-8", "replace")
+    found = re.search(r"<title[^>]*>(.*?)</title>", html, re.IGNORECASE | re.DOTALL)
+    title = " ".join(found.group(1).split()) if found else ""
+    return title or None
+
+
+def _blank_thumbnail(folder: Path, ffmpeg: str) -> Path:
+    """A page without artwork still publishes: a plain frame keeps the track playable."""
+    thumbnail = folder / "artwork.jpg"
+    done = subprocess.run(
+        [ffmpeg, "-v", "error", "-nostdin", "-f", "lavfi", "-i", "color=c=black:s=640x360",
+         "-frames:v", "1", str(thumbnail)],
+        capture_output=True, text=True, timeout=ENCODE_TIMEOUT_SECONDS, check=False,
+    )  # fmt: skip
+    if done.returncode != 0:
+        raise ReplayError(f"artwork failed: {done.stderr.strip()[-400:]}")
+    return thumbnail
+
+
+def add_page(url: str, *, root: Path, ffmpeg: str, replace: bool = False) -> tuple[str, str]:
+    """A page that serves one audio file: yt-dlp resolves the media, its `<title>` names it.
+
+    The ID comes from the URL, so the same page always lands in the same folder.
+    """
+    identifier = hashlib.sha1(url.encode("utf-8")).hexdigest()[:11]
+    host = urllib.parse.urlsplit(url).hostname or ""
+
+    def stage(staging: Path) -> tuple[object, Path, Path, dict[str, object]]:
+        metadata = _yt_dlp(
+            url, identifier,
+            ["--no-simulate", "--dump-single-json", "--no-overwrites",
+             "--ffmpeg-location", str(Path(ffmpeg).parent),
+             "-f", "ba", "--write-thumbnail", "--convert-thumbnails", "jpg",
+             "-o", str(staging / f"{SOURCE_STEM}.%(ext)s")],
+            DOWNLOAD_TIMEOUT_SECONDS,
+        )  # fmt: skip
+        sources = sorted(staging.glob(f"{SOURCE_STEM}.*"))
+        if len(sources) != 1:
+            raise ReplayError(f"Expected one downloaded audio stream, found {len(sources)}")
+        jackets = sorted(staging.glob("*.jpg"))
+        thumbnail = jackets[0] if jackets else _blank_thumbnail(staging, ffmpeg)
+        title = page_title(url) or _text(record(metadata), "title") or identifier
+        data = {"id": identifier, "title": title, "channel": host, "webpage_url": url}
+        encoded = _encode(
+            sources[0], thumbnail, identifier=identifier, ffmpeg=ffmpeg,
+            tags={"title": title, "artist": host, "comment": url},
+        )  # fmt: skip
+        sources[0].unlink()
+        return data, encoded, thumbnail, {}
+
+    return _publish(identifier, root=root, ffmpeg=ffmpeg, stage=stage, replace=replace)
+
+
+def channel_videos(url: str, *, max_seconds: float) -> tuple[list[str], list[str]]:
+    """The channel's watch URLs shorter than `max_seconds`, and a reason per one left out."""
+    listing = record(
+        _yt_dlp(
+            url, url, ["--flat-playlist", "--skip-download", "--dump-single-json"],
+            METADATA_TIMEOUT_SECONDS,
+        )
+    )  # fmt: skip
+    entries = listing.get("entries")
+    if not isinstance(entries, list):
+        raise ReplayError(f"{url}: not a channel listing")
+    taken: list[str] = []
+    skipped: list[str] = []
+    for entry in entries:
+        row = record(entry)
+        identifier = row.get("id")
+        if not isinstance(identifier, str) or not identifier:
+            continue
+        title = _text(row, "title") or identifier
+        duration = row.get("duration")
+        if not isinstance(duration, (int, float)) or duration <= 0:
+            skipped.append(f"{title} ({identifier}): 長さ不明")
+        elif duration >= max_seconds:
+            skipped.append(f"{title} ({identifier}): {duration / SECONDS_PER_MINUTE:.0f}分")
+        else:
+            taken.append(f"https://www.youtube.com/watch?v={identifier}")
+    return taken, skipped
+
+
+def add_channel(
+    url: str, *, root: Path, ffmpeg: str, max_minutes: int = DEFAULT_MAX_MINUTES,
+    replace: bool = False, report: Callable[[str], None] = print,
+) -> int:  # fmt: skip
+    """Register every video of a channel that fits `max_minutes`; return the failure count."""
+    if max_minutes <= 0:
+        raise ReplayError("--max-minutes must be positive")
+    videos, skipped = channel_videos(url, max_seconds=max_minutes * SECONDS_PER_MINUTE)
+    for reason in skipped:
+        report(json.dumps({"url": url, "status": "skipped", "reason": reason},
+                          ensure_ascii=False))  # fmt: skip
+    failures = 0
+    for video in videos:
+        try:
+            identifier, state = add(video, root=root, ffmpeg=ffmpeg, replace=replace)
+            report(json.dumps({"url": video, "id": identifier, "status": state}))
+        except (ReplayError, OSError, subprocess.SubprocessError) as error:
+            failures += 1
+            report(json.dumps({"url": video, "status": "failed", "error": str(error)},
+                              ensure_ascii=False))  # fmt: skip
+    return failures
 
 
 def add_loop(
@@ -346,6 +476,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     adding.add_argument("--root", type=Path, help="default: edits/bgm-library.json or edits")
     adding.add_argument("--ffmpeg", default=shutil.which("ffmpeg") or "ffmpeg")
     adding.add_argument("--replace", action="store_true", help="re-download existing tracks")
+    channel = commands.add_parser("add-channel", help="register a channel's videos as BGM")
+    channel.add_argument("url", help="e.g. https://www.youtube.com/@name/videos")
+    channel.add_argument("--max-minutes", type=int, default=DEFAULT_MAX_MINUTES,
+                         help="leave out videos this long or longer (default: 60)")  # fmt: skip
+    channel.add_argument("--root", type=Path, help="default: edits/bgm-library.json or edits")
+    channel.add_argument("--ffmpeg", default=shutil.which("ffmpeg") or "ffmpeg")
+    channel.add_argument("--replace", action="store_true", help="re-download existing tracks")
     looping = commands.add_parser("add-loop", help="publish a rebuilt BGM loop of a video")
     looping.add_argument("url")
     looping.add_argument("audio", type=Path, help="PCM WAV from replay.bgm_loop")
@@ -369,6 +506,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         lines = measure_library(args.root, force=args.force)
         print("\n".join(lines), flush=True)
         return int(any(line.startswith("failed") for line in lines))
+    if args.command == "add-channel":
+        return int(
+            add_channel(
+                args.url, root=args.root, ffmpeg=args.ffmpeg,
+                max_minutes=args.max_minutes, replace=args.replace,
+            )
+            > 0
+        )  # fmt: skip
     if args.command == "add-loop":
         identifier, state = add_loop(
             args.url, args.audio, root=args.root, ffmpeg=args.ffmpeg, replace=args.replace

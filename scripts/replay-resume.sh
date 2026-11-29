@@ -5,6 +5,9 @@
 # nothing.
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd -P)"
+# launchd starts with a minimal PATH: tmux and uv live in Homebrew's bin, and without it every
+# tick failed with "tmux: command not found" instead of restarting the runner (2026-11-26).
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 # The movie volume mounts after login. Launching now would fail steps on the boot disk and, after
 # three identical failures, hold the recording until the code changes.
 for _ in $(seq 1 60); do

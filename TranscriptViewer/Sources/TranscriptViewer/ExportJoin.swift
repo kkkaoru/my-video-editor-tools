@@ -1,4 +1,5 @@
 import Foundation
+import TranscriptCore
 
 /// The movies and ranges an export joins, in order, and the effect each group asks for at the
 /// boundary in front of it. A group's effect also covers its linked group, so a sequence can cut
@@ -11,6 +12,15 @@ enum ExportJoin {
         /// How this piece meets the piece before it; nil for the first piece.
         let transition: GroupTransition?
         let fadeSeconds: Double
+        /// Where this piece's registered images sit (its group's anchor); centred by default.
+        var imageAnchor: ImageAnchor = .center
+        /// The bed this piece's group registered: a linked group's own BGM is the one that plays,
+        /// never the group the link sits in (user, 2026-11-29).
+        var bgm: GroupBGM = GroupBGM()
+        /// The fade this piece's group gives a segment that sets none of its own.
+        var bgmFade: Double = ExportGroup.defaultBGMFade
+        /// The group's waveform placements whose source second falls in this piece's ranges.
+        var sounds: [GroupSound] = []
 
         var seconds: Double { ranges.reduce(0) { $0 + $1.duration } }
     }
@@ -19,24 +29,36 @@ enum ExportJoin {
     /// group where the link sits, then the ranges after it, so a link can fall between two
     /// ranges of the same group.
     /// `linkedRanges` reads another movie's saved group; nil when it is gone.
+    /// `linkedBGM` reads that group's own bed settings, so a link plays Video A's BGM across the
+    /// whole linked group and Video B's group settings are ignored (user, 2026-11-29).
     /// One piece per interval, so each interval carries its own transition (user, 2026-11-20);
     /// an interval without one follows its group.
     static func pieces(
         groups: [ExportGroup], movie: URL,
         linkedRanges: (URL, String) -> [ExportRange]? = {
             ExportJoin.savedRanges(movie: $0, group: $1)
+        },
+        linkedBGM: (URL, String) -> GroupBGM = { ExportJoin.savedBGM(movie: $0, group: $1) },
+        linkedFade: (URL, String) -> Double = { ExportJoin.savedBGMFade(movie: $0, group: $1) },
+        linkedSounds: (URL, String) -> [GroupSound] = {
+            ExportJoin.savedSounds(movie: $0, group: $1)
         }
     ) -> [Piece] {
         var result: [Piece] = []
         func add(
             _ pieceMovie: URL, _ ranges: [ExportRange], _ transition: GroupTransition?,
-            _ fade: Double
+            _ fade: Double, _ anchor: ImageAnchor, _ bgm: GroupBGM, _ bgmFade: Double,
+            _ sounds: [GroupSound]
         ) {
             guard !ranges.isEmpty else { return }
+            let covered = sounds.filter { sound in
+                ranges.contains { sound.at >= $0.start && sound.at < $0.end }
+            }
             result.append(
                 Piece(
                     movie: pieceMovie, ranges: ranges,
-                    transition: result.isEmpty ? nil : transition, fadeSeconds: fade))
+                    transition: result.isEmpty ? nil : transition, fadeSeconds: fade,
+                    imageAnchor: anchor, bgm: bgm, bgmFade: bgmFade, sounds: covered))
         }
         for group in groups {
             for item in group.items {
@@ -44,17 +66,25 @@ enum ExportJoin {
                 case .range(let range):
                     add(
                         movie, [range], range.transition(group: group.transition),
-                        range.fadeSeconds(group: group.fadeSeconds))
+                        range.fadeSeconds(group: group.fadeSeconds), group.imageAnchor,
+                        group.bgm, group.bgmFadeSeconds, group.sounds)
                 case .link(let link):
                     guard let linked = linkedRanges(link.movie, link.group), !linked.isEmpty else {
                         continue
                     }
-                    add(link.movie, linked, group.transition, group.fadeSeconds)
+                    // The link's own animation wins over the group it sits in (user, 2026-11-23),
+                    // and so does the linked group's bed and its sounds: Video A plays throughout.
+                    add(
+                        link.movie, linked, link.transition(group: group.transition),
+                        link.fadeSeconds(group: group.fadeSeconds), group.imageAnchor,
+                        linkedBGM(link.movie, link.group), linkedFade(link.movie, link.group),
+                        linkedSounds(link.movie, link.group))
                 case .movie(let inserted):
                     guard inserted.duration > 0 else { continue }
                     add(
                         inserted.url, [ExportRange(start: 0, end: inserted.duration)],
-                        group.transition, group.fadeSeconds)
+                        group.transition, group.fadeSeconds, group.imageAnchor, group.bgm,
+                        group.bgmFadeSeconds, [])
                 }
             }
         }
@@ -64,6 +94,21 @@ enum ExportJoin {
     /// Another movie's saved clip group, by name.
     static func savedRanges(movie: URL, group: String) -> [ExportRange]? {
         LoopClipFiles.savedGroups(of: movie).first { $0.name == group }?.ranges
+    }
+
+    /// Another movie's saved group's own bed settings, and the fade its segments get.
+    static func savedBGM(movie: URL, group: String) -> GroupBGM {
+        LoopClipFiles.savedGroups(of: movie).first { $0.name == group }?.bgm ?? GroupBGM()
+    }
+
+    static func savedBGMFade(movie: URL, group: String) -> Double {
+        LoopClipFiles.savedGroups(of: movie).first { $0.name == group }?.bgmFadeSeconds
+            ?? ExportGroup.defaultBGMFade
+    }
+
+    /// Another movie's saved group's waveform placements.
+    static func savedSounds(movie: URL, group: String) -> [GroupSound] {
+        LoopClipFiles.savedGroups(of: movie).first { $0.name == group }?.sounds ?? []
     }
 
     /// Whether the pieces need the joining pass: another movie, or any effect but a cut.

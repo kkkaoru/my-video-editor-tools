@@ -146,8 +146,10 @@ def test_a_spliced_source_is_reencoded_keeping_only_frames_decoded_in_order(
     assert all(later > earlier for earlier, later in zip(kept, kept[1:], strict=False))
     receipt = json.loads((store / "decodable.json").read_text(encoding="utf-8"))
     assert receipt["splices"] == [27136]
-    assert receipt["droppedPts"] == sorted(set(video_pts(source, "ffprobe")) - set(kept))
+    changed = sorted(set(video_pts(source, "ffprobe")) - set(kept))
+    assert set(receipt["droppedPts"]) <= set(changed)
     assert receipt["restampedPts"] == sorted(set(kept) - set(video_pts(source, "ffprobe")))
+    assert receipt["maxNudgeTicks"] >= 0
     assert decodable.hardware_pts(output, "ffmpeg") == kept
     assert receipt["outputCodecs"] == ["hevc", "aac"]
     assert decodable.prepared(source, store, ffmpeg="/missing", ffprobe="ffprobe") == output
@@ -157,12 +159,34 @@ def test_a_repair_that_loses_too_much_or_decodes_otherwise_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = spliced(tmp_path)
+    # No allowance at all: the one frame the repair loses is over the limit.
     monkeypatch.setattr(decodable, "DROPS_PER_SPLICE", 0)
+    monkeypatch.setattr(decodable, "MAX_CHANGED_SHARE", 0.0)
     with pytest.raises(ReplayError, match="would lose"):
         decodable.prepared(source, tmp_path / "store", ffmpeg="ffmpeg", ffprobe="ffprobe")
     monkeypatch.setattr(decodable, "hardware_pts", lambda _movie, _ffmpeg: [2, 1])
     with pytest.raises(ReplayError, match="does not decode its frames in order"):
         decodable.prepared(source, tmp_path / "store2", ffmpeg="ffmpeg", ffprobe="ffprobe")
+
+
+def test_a_nudged_timeline_is_accepted_and_a_jump_or_a_wholesale_move_is_refused() -> None:
+    source = [0, 3000, 6000, 9000]
+    assert decodable.changed_pts(source, [0, 3000, 6000, 9060], 8) == {
+        "droppedPts": [],
+        "restampedPts": [9060],
+        "maxNudgeTicks": 60,
+    }
+    assert decodable.changed_pts(source, source, 8) == {"droppedPts": [], "restampedPts": []}
+    assert decodable.frame_ticks([]) == 1
+    with pytest.raises(ReplayError, match="would lose"):
+        decodable.changed_pts(source, [0, 9000], 0)
+    with pytest.raises(ReplayError, match="re-stamp"):
+        decodable.changed_pts(source, [0, 3000, 6000, 30000], 8)
+    many = [index * 3000 for index in range(100)]
+    with pytest.raises(ReplayError, match="re-stamp"):
+        decodable.changed_pts(
+            many, [pts + 60 if index < 3 else pts for index, pts in enumerate(many)], 8
+        )
 
 
 def test_a_source_with_one_packet_has_no_splice(tmp_path: Path) -> None:

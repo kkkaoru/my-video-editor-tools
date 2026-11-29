@@ -2,6 +2,14 @@ import AppKit
 import SwiftUI
 import TranscriptCore
 
+/// The waveform canvas's frame in window coordinates, recorded as it lays out: SwiftUI publishes
+/// neither the canvas nor its trim handles to the accessibility tree, so a check that aims a real
+/// mouse at a handle needs it (user, 2026-12-02).
+@MainActor
+enum WaveformGeometry {
+    static var canvasFrame: CGRect = .zero
+}
+
 /// High-resolution bipolar audio waveform (peak min/max + RMS envelope) with an X-axis time
 /// ruler, zoom/pan controls for granular inspection, drag-to-add ranges, and draggable start/end
 /// trim handles. Clicking does not seek; granularity and ranges are controlled by user input.
@@ -15,9 +23,16 @@ struct CropWaveformView: View {
     let currentSeconds: Double
     @Bindable var model: ExportModel
     var onRequestWindow: (Double, Double, Int) -> Void = { _, _, _ in }
+    /// A ⌥-drag scrub of the playhead: the mouse moves the picture, one pixel at a time, and the
+    /// window's zoom decides how fine that pixel is (user, 2026-11-29).
+    var onScrub: (Double) -> Void = { _ in }
 
     @State private var draggedNew: ClosedRange<Double>?
     @State private var activeHandle: HandleDrag?
+    /// The mark being dragged, and where the mouse has it now, before the group is saved.
+    @State private var draggedSound: (id: UUID, seconds: Double)?
+    /// Library titles by track id, so a mark reads as the sound a person picked.
+    @State private var soundTitles: [String: String] = [:]
     /// Follows the playhead while it plays; off pins the window where the user put it.
     @AppStorage("TranscriptViewer.waveformFollowsPlayhead") private var followsPlayhead = true
 
@@ -54,6 +69,13 @@ struct CropWaveformView: View {
                     .help("再生に合わせて波形を自動でスクロールします。切ると表示位置を固定します")
                     .accessibilityLabel("再生位置に追従")
                 Spacer()
+                // The zoom slider lives in this header, not between the waveform and the panel's
+                // first row where it was intrusive: dragging it is still how the magnification
+                // is set (user, 2026-12-02).
+                Slider(value: zoomSliderValue, in: 0...1)
+                    .frame(width: 120)
+                    .accessibilityLabel("波形の拡大率")
+                    .help("波形の拡大率をドラッグで変えます")
                 Button {
                     adjustZoom(by: 1 / 1.5)
                 } label: {
@@ -63,18 +85,6 @@ struct CropWaveformView: View {
                 .disabled(model.waveformZoom <= 1.01)
                 .help("波形を縮小します")
                 .accessibilityLabel("波形を縮小")
-                // Logarithmic: 1x to 1024x across the slider, so every doubling is a step of
-                // its own and a fine adjustment is possible at any zoom.
-                Slider(
-                    value: Binding(
-                        get: { Self.zoomSliderValue(model.waveformZoom) },
-                        set: { setZoom(Self.zoomFromSlider($0)) }
-                    ),
-                    in: 0...1
-                )
-                .frame(width: 120)
-                .help("拡大率（1x〜1024x）を対数で変えます。拡大しても波形は消えません")
-                .accessibilityLabel("波形の拡大倍率")
                 Button {
                     adjustZoom(by: 1.5)
                 } label: {
@@ -91,24 +101,45 @@ struct CropWaveformView: View {
             }
             waveformCanvas
                 .frame(height: 64)
+                .overlay { soundMarks }
             timeAxis
             if model.waveformZoom > 1.01 {
+                // Buttons instead of a slider: the sliders here sat between the waveform and the
+                // panel's first row and read as noise (user, 2026-12-01).
                 HStack(spacing: 6) {
-                    Text(Self.axisLabel(visibleStartSeconds, span: visibleDurationSeconds))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                    Slider(
-                        value: $model.waveformWindowStart,
-                        in: 0...max(0.0001, 1.0 - visibleSpan)
+                    Button {
+                        pan(by: -1)
+                    } label: {
+                        Image(systemName: "chevron.left")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("波形の表示位置を前に戻します")
+                    .accessibilityLabel("波形の表示位置を前に戻す")
+                    Text(
+                        "\(Self.axisLabel(visibleStartSeconds, span: visibleDurationSeconds))–\(Self.axisLabel(visibleEndSeconds, span: visibleDurationSeconds))"
                     )
-                    .accessibilityLabel("波形の表示位置")
-                    Text(Self.axisLabel(visibleEndSeconds, span: visibleDurationSeconds))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                    Button {
+                        pan(by: 1)
+                    } label: {
+                        Image(systemName: "chevron.right")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("波形の表示位置を先に進めます")
+                    .accessibilityLabel("波形の表示位置を先に進める")
                 }
             }
         }
         .onAppear { requestVisibleWindow() }
+        .task {
+            guard soundTitles.isEmpty,
+                let root = SELibrary.root(near: Bundle.main.bundleURL)
+            else { return }
+            soundTitles = Dictionary(
+                uniqueKeysWithValues: SELibrary.load(in: root).sounds.map { ($0.id, $0.title) })
+        }
         .onChange(of: duration) { _, _ in requestVisibleWindow() }
         .onChange(of: model.waveformZoom) { _, _ in requestVisibleWindow() }
         .onChange(of: model.waveformWindowStart) { _, _ in requestVisibleWindow() }
@@ -122,6 +153,74 @@ struct CropWaveformView: View {
             guard following, duration > 0 else { return }
             model.centerWaveform(on: currentSeconds / duration)
         }
+    }
+
+    /// Moves the visible window by one window width, so panning needs no slider.
+    private func pan(by direction: Double) {
+        let span = visibleSpan
+        model.waveformWindowStart = min(
+            max(model.waveformWindowStart + direction * span, 0), max(0, 1 - span))
+    }
+
+    /// Where a second sits in the visible window.
+    private func xPosition(seconds: Double, width: CGFloat) -> CGFloat {
+        guard visibleDurationSeconds > 0 else { return 0 }
+        return CGFloat((seconds - visibleStartSeconds) / visibleDurationSeconds) * width
+    }
+
+    /// The second at a point of the visible window.
+    private func seconds(atX x: CGFloat, width: CGFloat) -> Double {
+        let fraction = min(max(Double(x / max(width, 1)), 0), 1)
+        return visibleStartSeconds + fraction * visibleDurationSeconds
+    }
+
+    /// The selected group's registered sounds, where they play. A library sound dropped here is
+    /// registered at that second, and dragging a mark retimes it (user, 2026-12-01).
+    private var soundMarks: some View {
+        GeometryReader { geometry in
+            let width = max(geometry.size.width, 1)
+            ZStack(alignment: .topLeading) {
+                ForEach(model.groupSounds) { sound in
+                    mark(sound, width: width)
+                }
+            }
+        }
+        .accessibilityLabel("効果音の印。ライブラリからドロップで登録、ドラッグで位置を変えます")
+    }
+
+    private func mark(_ sound: GroupSound, width: CGFloat) -> some View {
+        let shown = draggedSound?.id == sound.id ? (draggedSound?.seconds ?? sound.at) : sound.at
+        let x = xPosition(seconds: shown, width: width)
+        let title = soundTitles[sound.track] ?? sound.track
+        return VStack(spacing: 0) {
+            Text(title)
+                .font(.caption2)
+                .lineLimit(1)
+                .padding(.horizontal, 3)
+                .background(.background.opacity(0.92))
+                .clipShape(RoundedRectangle(cornerRadius: 3))
+            Rectangle()
+                .fill(Color.orange)
+                .frame(width: 2, height: 24)
+        }
+        .frame(width: 88)
+        .offset(x: min(max(x - 44, 0), max(width - 88, 0)))
+        .gesture(
+            DragGesture()
+                .onChanged { value in
+                    draggedSound = (
+                        sound.id, seconds(atX: x + value.translation.width, width: width)
+                    )
+                }
+                .onEnded { _ in
+                    if let draggedSound, draggedSound.id == sound.id {
+                        model.setGroupSoundAt(draggedSound.seconds, sound: sound.id)
+                    }
+                    draggedSound = nil
+                }
+        )
+        .accessibilityLabel(
+            "登録済み効果音 \(title) \(String(format: "%.2f", shown))秒（ドラッグで移動）")
     }
 
     private func requestVisibleWindow() {
@@ -149,6 +248,12 @@ struct CropWaveformView: View {
     /// The magnification at the slider's position (0...1).
     static func zoomFromSlider(_ value: Double) -> Double {
         pow(ExportModel.maximumWaveformZoom, min(max(value, 0), 1))
+    }
+
+    private var zoomSliderValue: Binding<Double> {
+        Binding(
+            get: { Self.zoomSliderValue(model.waveformZoom) },
+            set: { setZoom(Self.zoomFromSlider($0)) })
     }
 
     private var waveformCanvas: some View {
@@ -191,6 +296,19 @@ struct CropWaveformView: View {
                         .offset(x: x0)
                 }
                 if duration > 0 {
+                    ForEach(model.groupSounds) { sound in
+                        let fraction = sound.at / duration
+                        if fraction >= model.waveformWindowStart
+                            && fraction <= model.waveformWindowStart + visibleSpan
+                        {
+                            Rectangle()
+                                .fill(Color.orange)
+                                .frame(width: 2, height: height)
+                                .offset(x: xForFraction(fraction, width: width))
+                                .accessibilityLabel(
+                                    "効果音 \(String(format: "%.2f", sound.at))秒")
+                        }
+                    }
                     let headFraction = currentSeconds / duration
                     if headFraction >= model.waveformWindowStart
                         && headFraction <= model.waveformWindowStart + visibleSpan
@@ -202,7 +320,21 @@ struct CropWaveformView: View {
                     }
                 }
             }
+            .coordinateSpace(.named(Self.canvasSpace))
             .contentShape(Rectangle())
+            .onGeometryChange(for: CGRect.self) { proxy in
+                proxy.frame(in: .global)
+            } action: { frame in
+                WaveformGeometry.canvasFrame = frame
+            }
+            // The drop target is the canvas itself. A full-size transparent layer on top of it
+            // took the mouse from the start/end handles and made them undraggable (user,
+            // 2026-12-02).
+            .dropDestination(for: String.self) { ids, location in
+                guard duration > 0, let id = ids.first else { return false }
+                model.addGroupSound(id, at: secondsForX(location.x, width: width))
+                return true
+            }
             .background {
                 WaveformPanCatcher { points in
                     pan(by: points, width: width)
@@ -238,6 +370,29 @@ struct CropWaveformView: View {
                             model.saveGroups()
                         }
                     }
+            )
+            // ⌥-drag scrubs the playhead instead of adding a range, so the current position is
+            // placed by the mouse at whatever the zoom shows (user, 2026-11-29).
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 0)
+                    .modifiers(.option)
+                    .onChanged { value in
+                        guard duration > 0 else { return }
+                        onScrub(
+                            WaveformScrub.seconds(
+                                x: value.location.x, width: width,
+                                windowStart: model.waveformWindowStart, span: visibleSpan,
+                                duration: duration))
+                    }
+            )
+            // The 効果音 tab places the armed sound at the clicked source second, on the group,
+            // not inside a cut interval (user, 2026-11-30).
+            .simultaneousGesture(
+                SpatialTapGesture().onEnded { value in
+                    guard model.groupAudioTab == .se, duration > 0 else { return }
+                    model.placeArmedSound(
+                        at: fractionForX(value.location.x, width: width) * duration)
+                }
             )
         }
     }
@@ -356,21 +511,20 @@ struct CropWaveformView: View {
                             .frame(width: 6, height: height)
                             .offset(x: max(0, x0 - 3))
                             .gesture(
-                                DragGesture(minimumDistance: 1)
-                                    .onChanged { value in
-                                        activeHandle = HandleDrag(rangeID: range.id, isStart: true)
-                                        let sec = secondsForX(value.location.x, width: width)
-                                        if let idx = model.ranges.firstIndex(where: {
-                                            $0.id == range.id
-                                        }) {
-                                            model.ranges[idx].start = min(
-                                                max(0, sec), model.ranges[idx].end - 0.05)
-                                        }
-                                    }
-                                    .onEnded { _ in
-                                        activeHandle = nil
-                                        model.saveGroups()
-                                    }
+                                DragGesture(
+                                    minimumDistance: 1,
+                                    coordinateSpace: .named(Self.canvasSpace)
+                                )
+                                .onChanged { value in
+                                    activeHandle = HandleDrag(rangeID: range.id, isStart: true)
+                                    model.setRangeEdge(
+                                        range.id, isStart: true,
+                                        to: secondsForX(value.location.x, width: width))
+                                }
+                                .onEnded { _ in
+                                    activeHandle = nil
+                                    model.saveGroups()
+                                }
                             )
                     }
                     // End trim handle
@@ -380,21 +534,21 @@ struct CropWaveformView: View {
                             .frame(width: 6, height: height)
                             .offset(x: min(width - 6, x1 - 3))
                             .gesture(
-                                DragGesture(minimumDistance: 1)
-                                    .onChanged { value in
-                                        activeHandle = HandleDrag(rangeID: range.id, isStart: false)
-                                        let sec = secondsForX(value.location.x, width: width)
-                                        if let idx = model.ranges.firstIndex(where: {
-                                            $0.id == range.id
-                                        }) {
-                                            model.ranges[idx].end = max(
-                                                min(duration, sec), model.ranges[idx].start + 0.05)
-                                        }
-                                    }
-                                    .onEnded { _ in
-                                        activeHandle = nil
-                                        model.saveGroups()
-                                    }
+                                DragGesture(
+                                    minimumDistance: 1,
+                                    coordinateSpace: .named(Self.canvasSpace)
+                                )
+                                .onChanged { value in
+                                    activeHandle = HandleDrag(rangeID: range.id, isStart: false)
+                                    model.setRangeEdge(
+                                        range.id, isStart: false,
+                                        to: secondsForX(value.location.x, width: width),
+                                        limit: duration)
+                                }
+                                .onEnded { _ in
+                                    activeHandle = nil
+                                    model.saveGroups()
+                                }
                             )
                     }
                 }
@@ -402,13 +556,33 @@ struct CropWaveformView: View {
         }
     }
 
+    /// The canvas's coordinate space. A trim handle is 6 points wide, so a drag reported in the
+    /// handle's own space is always x≈0 and every drag collapsed that edge onto the section's
+    /// start (user, 2026-12-02).
+    static let canvasSpace = "cropWaveformCanvas"
+
+    static func x(ofFraction fraction: Double, width: CGFloat, windowStart: Double, span: Double)
+        -> CGFloat
+    {
+        CGFloat((fraction - windowStart) / max(span, 1e-6)) * width
+    }
+
+    static func fraction(atX x: CGFloat, width: CGFloat, windowStart: Double, span: Double)
+        -> Double
+    {
+        let local = min(max(Double(x / max(width, 1)), 0), 1)
+        return min(max(windowStart + local * span, 0), 1)
+    }
+
     private func xForFraction(_ fraction: Double, width: CGFloat) -> CGFloat {
-        CGFloat((fraction - model.waveformWindowStart) / max(visibleSpan, 1e-6)) * width
+        Self.x(
+            ofFraction: fraction, width: width,
+            windowStart: model.waveformWindowStart, span: visibleSpan)
     }
 
     private func fractionForX(_ x: CGFloat, width: CGFloat) -> Double {
-        let local = min(max(Double(x / max(width, 1)), 0), 1)
-        return min(max(model.waveformWindowStart + local * visibleSpan, 0), 1)
+        Self.fraction(
+            atX: x, width: width, windowStart: model.waveformWindowStart, span: visibleSpan)
     }
 
     private func secondsForX(_ x: CGFloat, width: CGFloat) -> Double {

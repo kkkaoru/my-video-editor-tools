@@ -126,6 +126,8 @@ struct RootViewTests {
         session.selectedVideoID = fixture.video.id
         await model.load(video: fixture.video)
         session.currentSeconds = 5
+        // The window opens on 切り抜き (user, 2026-12-02); this check is about the 要約 tab.
+        session.detailTab = .summary
         let summary = try TranscriptRootView(session: session).inspect().find(
             NarrativeSummaryView.self)
         let section = try summary.find(ViewType.Button.self) {
@@ -406,7 +408,9 @@ struct RootViewTests {
         let content = try view.inspect().find(ViewType.Picker.self) {
             try $0.labelView().text().string() == "表示内容"
         }
-        #expect(try content.selectedValue(DetailTab.self) == .summary)
+        // A video opens on 切り抜き (user, 2026-12-02).
+        #expect(try content.selectedValue(DetailTab.self) == .export)
+        try content.select(value: DetailTab.summary)
         #expect(try view.inspect().findAll(NarrativeSummaryView.self).count == 1)
         try content.select(value: DetailTab.clips)
         #expect(try view.inspect().findAll(ClipsPanel.self).count == 1)

@@ -13,6 +13,8 @@ final class VideoBGMModel {
     /// Reads high-resolution min/max/rms waveform bins for `[start, end]` of `movie`.
     typealias LoadWaveformWindow =
         @Sendable (URL, Double, Double, Int) async -> [BGMLevel.WaveformBin]?
+    /// Where a track's volume-free opening ends, in seconds.
+    typealias LoadLeadIn = @Sendable (URL) async -> Double?
     /// Where `python -m replay.excitement` caches them, in this dist app's checkout.
     nonisolated static let levelCache = BGMLibraryModel.checkout?.appending(
         path: "edits/excitement-cache", directoryHint: .isDirectory)
@@ -55,6 +57,9 @@ final class VideoBGMModel {
         (movie: URL, start: Double, end: Double, bins: [BGMLevel.WaveformBin])?
     private var loading: Set<URL> = []
     private var loadingWaveform: Set<URL> = []
+    /// Measured quiet opening per track id, and the tracks being measured.
+    private var leadInMeasured: [String: Double] = [:]
+    private var loadingLeadIn: Set<String> = []
     /// The open video's full-length audio decode; at most one runs, so browsing many videos
     /// cannot stack readers and stall the player (2026-11-17 hang report).
     @ObservationIgnored private var waveformTask: Task<Void, Never>?
@@ -74,6 +79,7 @@ final class VideoBGMModel {
     @ObservationIgnored var loadWaveformWindow: LoadWaveformWindow = { movie, start, end, columns in
         await BGMLevel.measureWaveform(of: movie, start: start, end: end, columns: columns)
     }
+    @ObservationIgnored var loadLeadIn: LoadLeadIn = { await BGMLeadIn.detect(in: $0) }
     @ObservationIgnored private weak var video: AVPlayer?
 
     init(library: BGMLibraryModel, settings: [String: VideoBGMSetting] = VideoBGMModel.saved()) {
@@ -104,7 +110,12 @@ final class VideoBGMModel {
         return movie.flatMap { BGMLibrary.separatedBed(beside: $0) }
     }
     var hasSeparatedBed: Bool { movie.flatMap { BGMLibrary.separatedBed(beside: $0) } != nil }
+    /// Whether the row's controls do anything: an empty library still leaves the recording's own
+    /// bed to choose, so only a movie without one has nothing to control.
+    var controlsAvailable: Bool { !library.tracks.isEmpty || hasSeparatedBed }
     var track: BGMTrack? { separatedBed ?? library.tracks.first { $0.id == trackID } }
+    /// The open track's measured quiet opening, in seconds, for the controls to show.
+    var detectedLeadIn: Double? { track.flatMap { leadInMeasured[$0.id] } }
     var defaultTrack: BGMTrack? { library.tracks.first { $0.id == library.defaultID } }
     var results: [BGMTrack] { BGMLibrary.search(library.tracks, query: query) }
     var videoLevels: [Double]? { movie.flatMap { videoMeasured[$0] } }
@@ -172,8 +183,8 @@ final class VideoBGMModel {
     /// The video started again from its first frame: the BGM starts over too, so a looped pass
     /// is heard like the first one (user, 2026-11-19).
     func restartForLoop() {
-        guard player.currentItem != nil else { return }
-        player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+        guard let track, player.currentItem != nil else { return }
+        seekToStart(track)
         seconds = 0
         player.volume = volume
         if videoPlaying, !stopped { player.play() }
@@ -188,9 +199,9 @@ final class VideoBGMModel {
     /// beginning, as 順に再生 asks; a group played on its own carries the music on where it is.
     func beginSequence(restart: Bool = true) {
         sequence = true
-        guard player.currentItem != nil else { return }
+        guard let track, player.currentItem != nil else { return }
         if restart {
-            player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+            seekToStart(track)
             seconds = 0
         }
         player.volume = volume
@@ -257,6 +268,10 @@ final class VideoBGMModel {
         if player.timeControlStatus == .paused { player.play() }
     }
 
+    /// The bed's multiplier for the segment under the playhead, set from the open group's own
+    /// settings: the viewer then pauses, resumes and fades where the export does (user, 2026-11-26).
+    var segmentGain: Double = 1
+
     /// The BGM player's volume now, scaled with the video's own volume. Automatic mode uses
     /// stored levels and assumes typical ones where none are stored, never the manual volume.
     /// When `setting.compressorEnabled` is on and instantaneous speech levels are available,
@@ -288,7 +303,7 @@ final class VideoBGMModel {
         } else {
             duck = 1
         }
-        return baseGain * duck * videoVolume
+        return baseGain * duck * videoVolume * Float(segmentGain)
     }
 
     /// Maps `seconds` into a level array: 1 Hz cached excitement levels index by whole seconds,
@@ -315,7 +330,8 @@ final class VideoBGMModel {
             videoLevels: movie.flatMap { _ in videoLevels },
             measuredDuration: movie.flatMap {
                 videoMeasuredFromWaveform.contains($0) ? measuredDuration[$0] : nil
-            })
+            },
+            start: startOffset(track))
     }
 
     /// `exportMusic(over:)` for a movie the panel never opened: its saved setting, the library's
@@ -327,7 +343,7 @@ final class VideoBGMModel {
         library: URL? = BGMLibrary.root(near: Bundle.main.bundleURL),
         settings: [String: VideoBGMSetting] = saved(),
         defaultID: String? = UserDefaults.standard.string(forKey: BGMLibraryModel.defaultKey)
-    ) -> CaptionExportMusic? {
+    ) async -> CaptionExportMusic? {
         // A movie whose own audio carries music is exported with it: a library BGM on top is two
         // beds at once, the doubling the viewer plays without.
         guard !LoopClipFiles.holdsBGM(movie) else { return nil }
@@ -338,7 +354,8 @@ final class VideoBGMModel {
         {
             return Self.music(
                 track: bed, setting: setting, ranges: ranges,
-                videoLevels: storedLevels(movie, cache: levelCache), measuredDuration: nil)
+                videoLevels: storedLevels(movie, cache: levelCache), measuredDuration: nil,
+                start: await startOffset(of: bed, setting: setting))
         }
         let tracks = library.map { BGMLibrary.load(in: $0).tracks } ?? []
         guard let id = setting.trackID(default: defaultID),
@@ -346,18 +363,30 @@ final class VideoBGMModel {
         else { return nil }
         return Self.music(
             track: track, setting: setting, ranges: ranges,
-            videoLevels: storedLevels(movie, cache: levelCache), measuredDuration: nil)
+            videoLevels: storedLevels(movie, cache: levelCache), measuredDuration: nil,
+            start: await startOffset(of: track, setting: setting))
+    }
+
+    /// The offset a setting gives a track the app never opened: its own seconds, or its measured
+    /// quiet opening (user, 2026-11-23).
+    nonisolated static func startOffset(of track: BGMTrack, setting: VideoBGMSetting) async
+        -> Double
+    {
+        guard setting.skipLeadIn, setting.startSeconds == 0, !track.timed else {
+            return track.timed ? 0 : setting.startOffset(detected: nil)
+        }
+        return setting.startOffset(detected: await BGMLeadIn.detect(in: track.audioURL))
     }
 
     /// The gain a piece of `ranges` mixes at, given the levels known for its video.
     nonisolated static func music(
         track: BGMTrack, setting: VideoBGMSetting, ranges: [ExportRange], videoLevels: [Double]?,
-        measuredDuration: Double?
+        measuredDuration: Double?, start: Double = 0
     ) -> CaptionExportMusic {
         guard setting.mode == .automatic else {
             return CaptionExportMusic(
                 file: track.audioURL, gain: setting.volume,
-                compressorEnabled: setting.compressorEnabled)
+                compressorEnabled: setting.compressorEnabled, start: start)
         }
         var videoDB = BGMLevel.typicalVideoDB
         if let videoLevels, !videoLevels.isEmpty {
@@ -376,7 +405,7 @@ final class VideoBGMModel {
             gain: BGMLevel.gain(
                 video: videoDB, bgm: track.loudness ?? BGMLevel.typicalBGMDB,
                 offsetDB: setting.offsetDB),
-            compressorEnabled: setting.compressorEnabled)
+            compressorEnabled: setting.compressorEnabled, start: start)
     }
 
     private func refresh() {
@@ -384,6 +413,7 @@ final class VideoBGMModel {
             stop()
             return
         }
+        measureLeadIn(track)
         if setting.mode == .automatic, let movie { levels(movie) }
         player.volume = volume
         // Paused, not unloaded: resuming continues the track where it stopped.
@@ -417,12 +447,47 @@ final class VideoBGMModel {
             MainActor.assumeIsolated { if !track.timed { self?.restart() } }
         }
         playingID = track.id
+        measureLeadIn(track)
+        seekToStart(track)
     }
 
     private func restart() {
         loopRestarts += 1
-        player.seek(to: .zero)
+        if let track { seekToStart(track) } else { player.seek(to: .zero) }
         player.play()
+    }
+
+    /// Where the chosen track starts: nothing for a timed track, which is authored to the video's
+    /// own clock, otherwise the setting's offset (user, 2026-11-23).
+    func startOffset(_ track: BGMTrack) -> Double {
+        track.timed ? 0 : setting.startOffset(detected: leadInMeasured[track.id])
+    }
+
+    /// Moves the player to where the track starts, so its volume-free opening is skipped.
+    private func seekToStart(_ track: BGMTrack) {
+        player.seek(
+            to: CMTime(seconds: startOffset(track), preferredTimescale: 600),
+            toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
+    /// Measures a track's quiet opening once per launch, when the setting skips it.
+    private func measureLeadIn(_ track: BGMTrack) {
+        guard setting.skipLeadIn, setting.startSeconds == 0,
+            leadInMeasured[track.id] == nil, loadingLeadIn.insert(track.id).inserted
+        else { return }
+        let loadLeadIn = loadLeadIn
+        let audio = track.audioURL
+        Task {
+            let measured = await loadLeadIn(audio)
+            loadingLeadIn.remove(track.id)
+            guard let measured else { return }
+            leadInMeasured[track.id] = measured
+            // A track still waiting on its opening starts where the measurement now says.
+            let now = player.currentTime().seconds
+            if playingID == track.id, player.currentItem != nil, now.isFinite, now < 0.05 {
+                seekToStart(track)
+            }
+        }
     }
 
     /// Cancels any pending window fetch and measures high-resolution waveform bins for `[start, end]`.

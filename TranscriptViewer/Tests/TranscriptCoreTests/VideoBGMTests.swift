@@ -72,6 +72,30 @@ struct VideoBGMTests {
         #expect(model.exportMusic(over: ranges)?.gain == 0.25)
     }
 
+    @Test func theLeadInIsSkippedInBothPlaybackAndExport() async throws {
+        let fixture = try BGMFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        try fixture.add()
+        let library = BGMLibraryModel(root: fixture.root, volume: 1, defaultID: "CYzeUrG3p9o")
+        let model = VideoBGMModel(library: library, settings: [:])
+        model.store = { _ in }
+        model.loadLevels = { _ in [Double](repeating: -20, count: 30) }
+        model.loadLeadIn = { _ in 1.75 }
+        model.open(Self.video("first"))
+        let bgm = try #require(model.track)
+        // Off by default: a delivery keeps the timing it was made with.
+        #expect(model.startOffset(bgm) == 0)
+        #expect(model.exportMusic(over: [])?.start == 0)
+        model.setting.skipLeadIn = true
+        try await Self.waitUntil { model.detectedLeadIn != nil }
+        #expect(model.startOffset(bgm) == 1.75)
+        #expect(model.exportMusic(over: [])?.start == 1.75)
+        // The user's own seconds win over the measured opening.
+        model.setting.startSeconds = 0.5
+        #expect(model.startOffset(bgm) == 0.5)
+        #expect(model.exportMusic(over: [])?.start == 0.5)
+    }
+
     @Test func aClipWhoseAudioHoldsItsBGMPlaysWithoutOne() throws {
         let fixture = try BGMFixture()
         defer { #expect(throws: Never.self) { try fixture.remove() } }
@@ -91,7 +115,7 @@ struct VideoBGMTests {
         #expect(saved == 0)
     }
 
-    @Test func aChosenLibraryTrackWinsOverTheSeparatedBedBesideTheMovie() throws {
+    @Test func aChosenLibraryTrackWinsOverTheSeparatedBedBesideTheMovie() async throws {
         let fixture = try BGMFixture()
         defer { #expect(throws: Never.self) { try fixture.remove() } }
         try fixture.add()
@@ -122,22 +146,48 @@ struct VideoBGMTests {
         model.setting.separatedBed = true
         let ranges = [ExportRange(start: 0, end: 10)]
         #expect(
-            VideoBGMModel.music(
+            await VideoBGMModel.music(
                 for: movie, ranges: ranges, library: fixture.root,
                 settings: saved.last ?? [:], defaultID: "CYzeUrG3p9o"
             )?.file.lastPathComponent == "a.bgm.m4a")
         #expect(
-            VideoBGMModel.music(
+            await VideoBGMModel.music(
                 for: movie, ranges: ranges, library: fixture.root,
                 settings: ["a.mp4": VideoBGMSetting()], defaultID: "CYzeUrG3p9o"
             )?.file.lastPathComponent == "a.bgm.m4a")
         var chosen = VideoBGMSetting()
         chosen.selection = .track("HWsOivtPz-o")
         #expect(
-            VideoBGMModel.music(
+            await VideoBGMModel.music(
                 for: movie, ranges: ranges, library: fixture.root, settings: ["a.mp4": chosen],
                 defaultID: "CYzeUrG3p9o"
             )?.file.lastPathComponent.contains("Amber") == true)
+        model.player.replaceCurrentItem(with: nil)
+        library.player.replaceCurrentItem(with: nil)
+    }
+
+    @Test func theRecordingOwnBedKeepsTheRowUsableWithoutALibrary() throws {
+        let fixture = try BGMFixture()
+        defer { #expect(throws: Never.self) { try fixture.remove() } }
+        // No library track at all: the movie's own bed is the only music there is.
+        let folder = fixture.root.deletingLastPathComponent().deletingLastPathComponent()
+            .appending(path: "delivery", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let movie = folder.appending(path: "a.mp4")
+        try Data("movie".utf8).write(to: movie)
+        let library = BGMLibraryModel(root: fixture.root, volume: 1, defaultID: nil)
+        let model = VideoBGMModel(library: library, settings: [:])
+        model.loadLevels = { _ in nil }
+        model.open(VideoTranscript(title: "a", movieURL: movie, transcriptURL: movie, cues: []))
+        #expect(library.tracks.isEmpty)
+        #expect(!model.controlsAvailable)
+
+        try Data("bed".utf8).write(to: folder.appending(path: "a.bgm.m4a"))
+        model.open(VideoTranscript(title: "a", movieURL: movie, transcriptURL: movie, cues: []))
+        #expect(model.controlsAvailable)
+        #expect(model.track?.id == BGMLibrary.separatedBedID)
+        model.setting.separatedBed = false
+        #expect(model.track == nil)
         model.player.replaceCurrentItem(with: nil)
         library.player.replaceCurrentItem(with: nil)
     }

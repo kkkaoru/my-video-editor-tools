@@ -58,7 +58,9 @@ struct ClipPointsTests {
         #expect(cursor.step(at: 100.1) == .keep)
         #expect(cursor.step(at: 120.05) == .jump(to: 300))
         #expect(cursor.index == 1)
-        #expect(cursor.step(at: 120.1) == .keep)
+        // A stale report in the space asks for the seek again.
+        #expect(cursor.step(at: 120.1) == .jump(to: 300))
+        #expect(cursor.settled == false)
         #expect(cursor.step(at: 300) == .keep)
         #expect(cursor.step(at: 320) == .finish)
 
@@ -84,6 +86,21 @@ struct ClipPointsTests {
                 summary: ""
             ).patternLabel == "引き→山場")
         #expect(twoRangeClip.patternLabel == nil)
+    }
+
+    /// Playback stops at the space between ranges: a time observation that lands past the end
+    /// is the range ending, not a seek away, and a stale report from inside the space asks for
+    /// the seek again instead of playing through it (user, 2026-12-02).
+    @Test func aTimePastTheEndStopsAtTheSpaceInsteadOfPlayingThroughIt() {
+        var late = ClipCursor(clip: twoRangeClip, index: 0, repeatMode: .stop)
+        #expect(late.step(at: 100.5) == .keep)
+        #expect(late.step(at: 121.6) == .finish)
+        var next = ClipCursor(clip: twoRangeClip, index: 0, repeatMode: .next)
+        #expect(next.step(at: 100.5) == .keep)
+        #expect(next.step(at: 120) == .jump(to: 300))
+        #expect(next.step(at: 240) == .jump(to: 300))
+        #expect(next.step(at: 300.2) == .keep)
+        #expect(next.settled)
     }
 
     /// A range button in a clip group: loop that range, carry on with the next one, or stop

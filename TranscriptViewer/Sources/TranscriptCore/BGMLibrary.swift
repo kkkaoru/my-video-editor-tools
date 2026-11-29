@@ -76,6 +76,22 @@ public enum BGMLibrary {
         return configuredRoot(config)
     }
 
+    /// The library the running code resolves tracks in: `root(near:)`, else the checkout the
+    /// working directory sits in, so a debug run resolves the same library the app does instead
+    /// of silently losing a group's chosen track (user, 2026-11-29).
+    public static func runningRoot(fileManager: FileManager = .default) -> URL? {
+        if let root = root(near: Bundle.main.bundleURL, fileManager: fileManager) { return root }
+        var folder = URL(fileURLWithPath: fileManager.currentDirectoryPath)
+        for _ in 0..<6 {
+            let edits = folder.appending(path: "edits", directoryHint: .isDirectory)
+            if let resolved = configuredRoot(edits.appending(path: configName)) { return resolved }
+            let plain = edits.appending(path: folderName, directoryHint: .isDirectory)
+            if fileManager.fileExists(atPath: plain.path(percentEncoded: false)) { return plain }
+            folder = folder.deletingLastPathComponent()
+        }
+        return nil
+    }
+
     /// An absolute, normalized, unlinked directory path from a small plain configuration file.
     static func configuredRoot(_ config: URL) -> URL? {
         guard
@@ -126,6 +142,16 @@ public enum BGMLibrary {
         }
     }
 
+    /// Whether `url` names a channel's listing rather than one video: `/@handle`, `/channel/`,
+    /// `/c/` or `/user/`, with any tab suffix (`/videos`, `/shorts`, …).
+    public static func isChannelURL(_ url: String) -> Bool {
+        guard let parsed = URL(string: url),
+            parsed.host()?.lowercased().hasSuffix("youtube.com") == true
+        else { return false }
+        let path = parsed.path(percentEncoded: false).lowercased()
+        return ["/@", "/channel/", "/c/", "/user/"].contains { path.hasPrefix($0) }
+    }
+
     private static func fold(_ text: String) -> String {
         text.folding(
             options: [.caseInsensitive, .widthInsensitive, .diacriticInsensitive], locale: nil)
@@ -138,9 +164,12 @@ public enum BGMLibrary {
             throw TranscriptError.unreadableDirectory(folder.path)
         }
         let record = try JSONDecoder().decode(Record.self, from: data)
+        // A YouTube page must name this track's ID; any other https page (one that serves a
+        // single audio file) is kept as it is.
+        let youTube = "https://www.youtube.com/watch?v="
         guard record.version == 1, record.id == folder.lastPathComponent,
-            record.url == "https://www.youtube.com/watch?v=\(record.source ?? record.id)",
-            let page = URL(string: record.url)
+            let page = URL(string: record.url), page.scheme == "https", page.host() != nil,
+            !record.url.hasPrefix(youTube) || record.url == youTube + (record.source ?? record.id)
         else { throw TranscriptError.unreadableDirectory(folder.path) }
         return BGMTrack(
             id: record.id, title: record.title, channel: record.channel,

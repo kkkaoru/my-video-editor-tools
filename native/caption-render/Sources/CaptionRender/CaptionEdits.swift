@@ -747,7 +747,13 @@ public struct CaptionEdits: Codable, Equatable, Sendable {
       onsets.append(max(onset, onsets.last ?? onset))
     }
     let shift = start - (onsets.first ?? start)
-    return onsets.map { min($0 + shift, end - 1) }
+    let shifted = onsets.map { $0 + shift }
+    // An edit longer than its window at the title's own pace would pile its tail onto the last
+    // frame (a second line that never shows); compress the whole run into the window instead.
+    guard let first = shifted.first, let last = shifted.last, last > end - 1, end - 1 > first
+    else { return shifted.map { min($0, end - 1) } }
+    let span = end - 1 - first
+    return shifted.map { first + ($0 - first) * span / (last - first) }
   }
 }
 

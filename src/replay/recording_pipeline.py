@@ -18,8 +18,7 @@ while its measured utilization leaves room:
         ; publish ── youtube-encode (Compressor's YouTube setting, beside the delivery)
         ; youtube-encode ── web-hls-encode (the web viewer's HLS ladder of the master-to-be)
         ; youtube-encode + summary ── youtube-master (the verified encode replaces it)
-        ; summary + web-hls-encode ── clips-answers (the clip points, while the uploads run)
-        ; youtube-master + clips-answers ── clips (stored for the final delivery, then ready)
+        ; summary + web-hls-encode ── clips (the clip points, stored once the master is up)
         ; youtube-master + web-hls-encode ── web-hls (the ladder published)
 
 The caption half (``replay.recording_caption_steps``) reads ``captions.json``, written beside
@@ -119,7 +118,7 @@ ORDER = (
     "voice-repair", "cut-plan",
     "paging", "voice-audio", "onsets", "placement", "caption-parts", "compose", "finish",
     "voice-remux", "publish", "caption-plan",
-    "summarize", "excitement", "upload", "summary", "clips-answers", "clips", "retire-renders",
+    "summarize", "excitement", "upload", "summary", "clips", "retire-renders",
     "youtube-encode",
     "web-hls-encode", "youtube-master", "web-hls", "speech-edit",
 )  # fmt: skip
@@ -135,12 +134,11 @@ SCHEDULE = {
     # never redoes the master.
     "youtube-master": (*DEPENDENCIES["youtube-master"], "summary"),
     # The clip work starts when the HLS encode ends, while the master and the ladder upload
-    # (user, 2026-11-06).
-    "clips-answers": (*DEPENDENCIES["clips-answers"], "web-hls-encode"),
+    # (user, 2026-11-06). Its answers are computed here: the separate pre-computation stage
+    # held ~30 GB of clip models beside them (user, 2026-11-29).
     # Clips are stored under the published movie's content key: stored before the master, the
-    # viewer stopped finding them when the master replaced the movie (found 2026-11-06). Their
-    # answers are computed first (clips-answers), so this only stores them.
-    "clips": (*DEPENDENCIES["clips"], "youtube-master", "clips-answers"),
+    # viewer stopped finding them when the master replaced the movie (found 2026-11-06).
+    "clips": (*DEPENDENCIES["clips"], "youtube-master"),
 }
 OUTER_CAP = 24 * HOUR  # a backstop (stages.Stage allows at most 24 h); IDLE_SECONDS bound each step
 TIMEOUTS = dict.fromkeys(
@@ -150,7 +148,7 @@ TIMEOUTS = dict.fromkeys(
         "analysis",
         "placement", "onsets", "caption-parts", "compose", "finish",
         "voice-audio", "voice-remux", "publish", "caption-plan",
-        "excitement", "upload", "summarize", "summary", "clips-answers", "clips", "retire-renders",
+        "excitement", "upload", "summarize", "summary", "clips", "retire-renders",
         "youtube-encode", "web-hls-encode", "youtube-master", "web-hls", "speech-edit",
     ),
     OUTER_CAP,
@@ -170,7 +168,7 @@ IDLE_SECONDS = {
     "compose": 2 * HOUR, "finish": 2 * HOUR, "voice-audio": 2 * HOUR, "voice-remux": 2 * HOUR,
     "publish": 2 * HOUR, "caption-plan": HOUR,
     "excitement": HOUR, "upload": 2 * HOUR, "summarize": 2 * HOUR, "summary": 2 * HOUR,
-    "clips-answers": 2 * HOUR, "clips": 2 * HOUR, "retire-renders": HOUR,
+    "clips": 2 * HOUR, "retire-renders": HOUR,
     "youtube-encode": 2 * HOUR,
     "web-hls-encode": 2 * HOUR, "youtube-master": 2 * HOUR, "web-hls": 2 * HOUR,
     "speech-edit": 2 * HOUR,
@@ -186,8 +184,7 @@ IDLE_SECONDS = {
 # asr its prefill (at the matmul peak alone) slowed to a quarter (11/1, 2026-11-03).
 # speech-edit computes the edited movie's clip points again (clips' models).
 GPU_STEPS = frozenset(
-    {"separation", "asr", "yolo-track", "onsets", "compose", "clips-answers", "clips",
-     "speech-edit"}
+    {"separation", "asr", "yolo-track", "onsets", "compose", "clips", "speech-edit"}
 )  # fmt: skip
 SERIAL_STEPS = {
     "compose": "compose-leases",

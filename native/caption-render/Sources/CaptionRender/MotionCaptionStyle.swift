@@ -306,11 +306,15 @@ public struct MotionCaptionTitle: Codable, Equatable, Sendable {
   }
 
   /// Graphemes shown on `frame`: Type On End shows each from its onset frame onward; the movie's
-  /// first frame (its thumbnail) shows each title on it whole (user, 2026-11-12).
+  /// first frame (its thumbnail) shows each title on it whole (user, 2026-11-12). The whole line
+  /// is up for the title's last third however late its onsets land: a plan that types the tail in
+  /// during the final frames shows a short title half-written, or — on a viewer that skips a
+  /// frame — never complete (user, 2026-12-02).
   public func visible(at frame: Int) -> Int {
     guard (startFrame..<endFrame).contains(frame) else { return 0 }
     guard frame > 0 else { return graphemeFrames.count }
-    return graphemeFrames.count { $0 <= frame }
+    let wholeFrom = endFrame - max(4, (endFrame - startFrame) / 3)
+    return graphemeFrames.count { min($0, wholeFrom) <= frame }
   }
 
   /// Throws `CaptionRenderError.invalid` unless the text is non-empty, the frames are ordered

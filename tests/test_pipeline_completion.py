@@ -208,7 +208,7 @@ def test_carried_words_that_do_not_lead_their_caption_are_refused(carried: str) 
         completion.spoken("いい天気\nです", carried)
 
 
-def test_a_carrying_delivery_publishes_and_passes_with_the_spoken_srt(
+def test_a_carrying_delivery_publishes_and_passes_with_the_drawn_srt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     paths = recording(tmp_path, monkeypatch)
@@ -220,10 +220,34 @@ def test_a_carrying_delivery_publishes_and_passes_with_the_spoken_srt(
         candidate=paths["candidate"], revision="pipeline-abc",
     )  # fmt: skip
     assert delivery.with_suffix(".srt").read_text(encoding="utf-8") == (
-        "1\n00:00:00,000 --> 00:00:01,000\nあい\n\n2\n00:00:01,000 --> 00:00:02,000\nうえ\n"
+        "1\n00:00:00,000 --> 00:00:01,000\nあい\n\n2\n00:00:01,000 --> 00:00:02,000\nい\nうえ\n"
     )
     good_movie(monkeypatch)
     assert completion.assess(index, delivery=delivery, root=paths["root"]) == {}
+
+
+def test_a_republished_master_draws_its_srt_from_the_sources_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The plan reaches the new revision only after publish, so its owner names it."""
+    paths = recording(tmp_path, monkeypatch)
+    source = tmp_path / "source" / f"{STEM}.mp4"
+    source.parent.mkdir()
+    source.write_bytes(b"movie")
+    plan = json.loads(
+        (paths["storage"] / f"revisions/pipeline-abc/delivery/{STEM}.captions.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    plan["titles"] = [title("あい!", 0, 30), title("う", 60, 90)]
+    source.with_suffix(".captions.json").write_text(
+        json.dumps(plan, ensure_ascii=False), encoding="utf-8"
+    )
+    delivery, _index = completion.publish(
+        paths["root"], movie=paths["movie"], steps=paths["steps"],
+        candidate=paths["candidate"], revision="pipeline-abc", plan_from=source,
+    )  # fmt: skip
+    assert "あい!" in delivery.with_suffix(".srt").read_text(encoding="utf-8")
 
 
 def test_publishing_again_is_idempotent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -265,7 +289,12 @@ def test_each_stage_fails_on_its_own_evidence(
 ) -> None:
     paths, index = published(tmp_path, monkeypatch)
     good_movie(monkeypatch, frames=89)
-    write_plan(paths["storage"], [title("あい", 0, 30), title("う", 60, 89)], frames=89)
+    plan = json.loads(
+        write_plan(
+            paths["storage"], [title("あい", 0, 30), title("う", 60, 89)], frames=89
+        ).read_text(encoding="utf-8")
+    )
+    completion.write_sidecar(paths["delivery"], plan, [])
     monkeypatch.setattr(movie_decode, "decodes", lambda _m, **_k: False)
     (paths["work"] / "configs/chunk-00001.json").write_text("{}", encoding="utf-8")
     failures = completion.stage_failures(
@@ -339,6 +368,11 @@ def test_a_plan_must_be_valid_this_movies_and_show_every_caption(
         "the caption plan is invalid: A caption plan has exactly"
     )
     write_plan(paths["storage"], [title("あい", 0, 30)])
+    completion.write_sidecar(
+        paths["delivery"],
+        json.loads((paths["delivery"].with_name(f"{STEM}.captions.json")).read_text("utf-8")),
+        [],
+    )
     assert completion.stage_failures(data, ffmpeg="f", ffprobe="p") == {
         "dynamic_captions": "no title shows the caption 'う' at frame 60"
     }
@@ -489,3 +523,61 @@ def test_kept_music_whose_receipts_disagree_fails(
             paths["root"], movie=paths["movie"], steps=paths["steps"],
             candidate=paths["candidate"], revision="pipeline-def",
         )  # fmt: skip
+
+
+def test_the_sidecar_is_the_plans_pages_with_their_saved_edits() -> None:
+    plan: dict[str, object] = {
+        "titles": [
+            title("えーちょっと", 0, 30),
+            title("カシミラ\nやることがあったからー", 30, 60),
+            title("深夜のコンビニ\n行きたくないかっていう", 60, 90),
+        ]
+    }
+    edits = [
+        {"startFrame": 0, "text": "えーちょっと", "removed": True},
+        {"startFrame": 30, "text": "カシミラ\nやることがあったからー",
+         "newText": "かしみる\nやることがあったからー、"},
+        {"startFrame": 60, "text": "深夜のコンビニ\n行きたくないかっていう",
+         "newText": "深夜のコンビニ\n行きたくないか"},
+    ]  # fmt: skip
+    assert completion.plan_srt(plan, edits) == (
+        "1\n00:00:01,000 --> 00:00:02,000\nかしみる\nやることがあったからー、\n"
+        "\n2\n00:00:02,000 --> 00:00:03,000\n深夜のコンビニ\n行きたくないか\n"
+    )
+
+
+def test_an_edit_is_keyed_to_its_page_by_words_when_the_frames_moved() -> None:
+    plan: dict[str, object] = {
+        "titles": [title("かしみる", 30, 60), title("やることがあった", 60, 90)]
+    }
+    edits = [{"startFrame": 0, "text": "かしみる", "newText": "カシミラ"}]
+    assert completion.plan_srt(plan, edits) == (
+        "1\n00:00:01,000 --> 00:00:02,000\nカシミラ\n"
+        "\n2\n00:00:02,000 --> 00:00:03,000\nやることがあった\n"
+    )
+
+
+def test_a_new_revision_carries_the_corrections_beside_its_movie_and_into_its_srt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths, index = published(tmp_path, monkeypatch)
+    delivery = paths["storage"] / "revisions" / "pipeline-abc" / "delivery" / f"{STEM}.mp4"
+    titles = [title("あ", 0, 15), title("あい", 15, 30), title("う", 60, 90)]
+    plan = json.loads(write_plan(paths["storage"], titles).read_text(encoding="utf-8"))
+    old = paths["storage"] / "revisions" / "pipeline-old" / "delivery"
+    old.mkdir(parents=True)
+    (old / f"{STEM}.caption-edits.json").write_text(
+        json.dumps({"version": 1, "titles": [{"text": "あい", "newText": "アイ"}]}),
+        encoding="utf-8",
+    )
+    edits = completion.carried_edits(delivery, plan)
+    assert edits[0]["newText"] == "アイ"
+    assert edits[0]["startFrame"] == 15  # keyed to this plan's page
+    carried = delivery.with_name(f"{delivery.stem}.caption-edits.json")
+    assert json.loads(carried.read_text(encoding="utf-8"))["titles"] == edits
+    sidecar = completion.write_sidecar(delivery, plan, edits)
+    assert "アイ" in sidecar.read_text(encoding="utf-8")
+    pinned = json.loads(index.read_text(encoding="utf-8"))["srt"]
+    assert pinned["sha256"] == completion.sha256(sidecar)
+    good_movie(monkeypatch)
+    assert completion.assess(index, delivery=delivery, root=paths["root"]) == {}

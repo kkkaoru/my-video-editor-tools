@@ -66,22 +66,39 @@ struct CaptionOverlayTests {
   @Test func keepsOnlyTheCurrentStateOfEachVisibleTitle() throws {
     var overlay = try Self.overlay()
     #expect(try overlay.layers(at: 0).count == 1)
-    // The first frame shows the title whole, the next only its first graphemes: drawn again.
+    // A four-frame title is whole from its start (see `visible(at:)`), so the next frame draws
+    // nothing new.
     #expect(try overlay.layers(at: 1).count == 1)
-    #expect(overlay.drawn == 2)
+    #expect(overlay.drawn == 1)
     let both = try overlay.layers(at: 2)
     #expect(both.count == 2)
-    #expect(overlay.drawn == 4)
+    #expect(overlay.drawn == 2)
     #expect(both[0].rect == both[0].bitmap.rect)
     #expect(try overlay.layers(at: 3).count == 2)
-    #expect(overlay.drawn == 4)
+    #expect(overlay.drawn == 2)
     #expect(try overlay.layers(at: 4).count == 1)
     #expect(overlay.states.keys.sorted() == [1])
     #expect(try overlay.layers(at: 9).isEmpty)
     #expect(overlay.states.isEmpty)
     // Seeking back lays the title out again.
     #expect(try overlay.layers(at: 0).count == 1)
-    #expect(overlay.drawn == 5)
+    #expect(overlay.drawn == 3)
+  }
+
+  @Test func aTypeOnTitleRedrawsOnlyWhenItsGraphemesChange() throws {
+    // A span long enough keeps its onsets, so the whole-line dwell never flattens the reveal.
+    let title = MotionCaptionTitle(
+      text: "あいうえお", startFrame: 0, endFrame: 30, x: 0, y: 0,
+      graphemeFrames: [0, 6, 12, 18, 24])
+    var overlay = try CaptionOverlay(
+      titles: [title], style: Self.style, fill: nil, shadow: nil, canvasWidth: 320,
+      canvasHeight: 320)
+    #expect(try overlay.layers(at: 1).count == 1)
+    #expect(overlay.drawn == 1)
+    #expect(try overlay.layers(at: 6).count == 1)
+    #expect(overlay.drawn == 2)
+    #expect(try overlay.layers(at: 7).count == 1)
+    #expect(overlay.drawn == 2)
   }
 
   @Test func drawsAFrameAsTheMovieComposesIt() throws {

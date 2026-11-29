@@ -247,7 +247,7 @@ def test_the_intake_choices_reach_the_settings(
         movie,
         display="character",
         speakers=3,
-        caption_removal=False,
+        subtitles=True,
         silence_cut=False,
         speech_correction=False,
     )
@@ -255,6 +255,21 @@ def test_the_intake_choices_reach_the_settings(
     assert settings["cleanup"] == {"sourceCaptions": False, "commentBoxes": False}
     assert settings["cut"] == {"nonSpeech": False}
     assert settings["audio"] == {"repair": False}
+    video_config.validated(settings)
+
+
+def test_keeping_the_music_records_why(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The BGM choice is the delivered-audio intent: original mix, with its reason."""
+    movie = original(tmp_path, provisional=False)
+    (movie.parent / "channel.json").write_text(json.dumps({"channel": "label"}), encoding="utf-8")
+    output = json.dumps({"streams": [{"width": 1080, "height": 1920}]})
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: SimpleNamespace(stdout=output))
+    settings = youtube_intake.measured_config(movie, bgm=True)
+    assert settings["audio"] == {
+        "repair": True,
+        "delivery": "original-mix",
+        "intent": video_config.SESSION_BGM_INTENT,
+    }
     video_config.validated(settings)
 
 

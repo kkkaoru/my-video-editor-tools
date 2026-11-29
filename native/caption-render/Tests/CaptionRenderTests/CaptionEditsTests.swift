@@ -225,6 +225,24 @@ struct CaptionEditsTests {
       CaptionEdits.retimed("ここ", from: 5, to: 50, keeping: nil, pace: (0, 1)) == [5, 5])
   }
 
+  /// 2026-11-28: an edited title longer than its window at the title's pace piled its tail onto
+  /// the last frame, so a short second line never showed in the Viewer or the export.
+  @Test func anEditTooLongForItsWindowShowsEveryGraphemeBeforeTheEnd() {
+    let title = MotionCaptionTitle(
+      text: "告白ではなくホートユー行ってから", startFrame: 100, endFrame: 142, x: 0, y: 0,
+      graphemeFrames: (0..<17).map { 100 + $0 * 41 / 16 })
+    let pace = (frames: 41, graphemes: 16)
+    let onsets = CaptionEdits.retimed(
+      "告白ではなくfor Two 行ってから", from: 100, to: 126, keeping: title, pace: pace)
+    #expect(onsets.count == 19)
+    #expect(onsets.allSatisfy { $0 < 126 })
+    // The last grapheme lands on the last frame, and the one before it on an earlier one, so the
+    // closing line is not squeezed into a single frame.
+    #expect(onsets.last == 125)
+    #expect(onsets[onsets.count - 2] < 125)
+    #expect(onsets == onsets.sorted())
+  }
+
   @Test func shownWholeWhenTypingIsOffAndEditsOfAWholeTitleStayWhole() throws {
     let plan = try CaptionPlan.decode(try CaptionSpeakerIconsTests.boxedPlan())
     let off = try CaptionEdits(typeOn: false).applied(to: plan)

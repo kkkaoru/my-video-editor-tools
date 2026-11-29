@@ -57,7 +57,7 @@ struct ClipJoinDriverTests {
             "library \(library?.path ?? "none") settings \(settings.count) default \(defaultID ?? "none")"
         )
         let open = try #require(pieces.first { $0.movie == movieA })
-        job.music = VideoBGMModel.music(
+        job.music = await VideoBGMModel.music(
             for: movieA, ranges: open.ranges, library: library, settings: settings,
             defaultID: defaultID)
         for (index, piece) in pieces.enumerated() {

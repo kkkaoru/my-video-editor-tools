@@ -545,7 +545,7 @@ struct CaptionExportTests {
     _ = try await CaptionExport.export(
       movie: movie, plan: plan, ranges: [CaptionExportRange(start: 0, end: 1)],
       standIn: CaptionExportStandIn(
-        image: try #require(green), slot: CGRect(x: 10, y: 10, width: 40, height: 40),
+        image: green, slot: CGRect(x: 10, y: 10, width: 40, height: 40),
         fadeSeconds: 0),
       output: output)
     let frames = try await Synthetic.frames(output)
@@ -572,6 +572,151 @@ struct CaptionExportTests {
     let centreIndex = (140 * 320 + 160) * 4
     let centre = Array(hiddenFrames[15][centreIndex..<(centreIndex + 4)])
     #expect(abs(Int(centre[1]) - Int(Synthetic.grey)) < 15)
+  }
+
+  /// Either end of a stand-in's window animates on its own (user, 2026-11-23): a slide-in
+  /// arrives from the left, a slide-out leaves to the right, and each leaves the other end alone.
+  @Test func theStandInAnimatesItsEntryAndItsExitSeparately() async throws {
+    let directory = try Synthetic.directory()
+    defer { Synthetic.remove(directory) }
+    let movie = try await Synthetic.movie(in: directory)
+    let plan = try CaptionPlan.decode(Synthetic.plan())
+    let context = try #require(
+      CGContext(
+        data: nil, width: 16, height: 16, bitsPerComponent: 8, bytesPerRow: 64,
+        space: CGColorSpace(name: CGColorSpace.sRGB)!,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    context.setFillColor(red: 0, green: 1, blue: 0, alpha: 1)
+    context.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+    let green = try #require(context.makeImage())
+    let slot = CGRect(x: 10, y: 10, width: 40, height: 40)
+    let output = directory.appendingPathComponent("stand-in-both-ends.mp4")
+    _ = try await CaptionExport.export(
+      movie: movie, plan: plan, ranges: [CaptionExportRange(start: 0, end: 1)],
+      standIn: CaptionExportStandIn(
+        image: green, slot: slot, windows: [(0, 30)], fadeSeconds: 0,
+        animation: .slide, exitAnimation: .slide),
+      output: output)
+    let frames = try await Synthetic.frames(output)
+    func pixel(_ frame: Int) -> [UInt8] {
+      let index = (20 * 320 + 20) * 4
+      return Array(frames[frame][index..<(index + 4)])
+    }
+    #expect(pixel(0)[1] < 200)  // still sliding in from the left
+    #expect(pixel(15)[1] > 200)  // in place in the middle of the window
+    #expect(pixel(29)[1] < 200)  // sliding out to the right: gone on the window's last frames
+
+    // An exit on its own leaves the picture in place until the window starts to close.
+    let entryFree = directory.appendingPathComponent("stand-in-exit-only.mp4")
+    _ = try await CaptionExport.export(
+      movie: movie, plan: plan, ranges: [CaptionExportRange(start: 0, end: 1)],
+      standIn: CaptionExportStandIn(
+        image: green, slot: slot, windows: [(0, 30)], fadeSeconds: 0, exitAnimation: .scale),
+      output: entryFree)
+    let scaleFrames = try await Synthetic.frames(entryFree)
+    let index = (20 * 320 + 20) * 4
+    let firstPixel = Array(scaleFrames[0][index..<(index + 4)])
+    #expect(firstPixel[1] > 200)
+  }
+
+  /// The clip's own length and curve reach the rendered frames: half way through a one-second
+  /// scale-in an ease-in has grown the picture far less than the straight ramp, and neither has
+  /// finished, which the old fixed 0.3 s ramp would have (user, 2026-11-29).
+  @Test func theChosenDurationAndEasingReachTheRenderedFrames() async throws {
+    let directory = try Synthetic.directory()
+    defer { Synthetic.remove(directory) }
+    let movie = try await Synthetic.movie(in: directory)
+    let plan = try CaptionPlan.decode(Synthetic.plan())
+    let context = try #require(
+      CGContext(
+        data: nil, width: 16, height: 16, bitsPerComponent: 8, bytesPerRow: 64,
+        space: CGColorSpace(name: CGColorSpace.sRGB)!,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    context.setFillColor(red: 0, green: 1, blue: 0, alpha: 1)
+    context.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+    let green = try #require(context.makeImage())
+    let slot = CGRect(x: 10, y: 10, width: 40, height: 40)
+    /// How wide the picture is, in output pixels, on the frame half way through its entry.
+    func grownWidth(_ easing: CaptionStandInEasing) async throws -> Int {
+      let output = directory.appendingPathComponent("eased-\(easing.rawValue).mp4")
+      _ = try await CaptionExport.export(
+        movie: movie, plan: plan, ranges: [CaptionExportRange(start: 0, end: 1)],
+        standIn: CaptionExportStandIn(
+          image: green, slot: slot, windows: [(0, 30)], fadeSeconds: 0,
+          animation: .scale, animationSeconds: 1, easing: easing),
+        output: output)
+      let frames = try await Synthetic.frames(output)
+      let half = frames[15]
+      var first = -1
+      var last = -1
+      for column in 0..<120 {
+        let index = (20 * 320 + column) * 4
+        if half[index + 1] > 200, half[index] < 100, half[index + 2] < 100 {
+          if first < 0 { first = column }
+          last = column
+        }
+      }
+      return first < 0 ? 0 : last - first + 1
+    }
+    let straight = try await grownWidth(.linear)
+    let easedIn = try await grownWidth(.quadIn)
+    // Both are still growing: the 0.3 s ramp every clip had would be whole (40) by this frame.
+    #expect(straight < 40, "the entry ignored the clip's own length")
+    #expect(straight > 20)
+    // The curve is the clip's: an ease-in is behind the straight ramp at the same moment.
+    #expect(easedIn < straight - 2, "the entry ignored the clip's own curve")
+  }
+
+  /// A stand-in with no exit animation keeps the whole picture on its last frames, so an image
+  /// that runs unbroken across a cut is not faded away just before it (user, 2026-11-24).
+  @Test func aStandInWithoutAnExitAnimationIsWholeToItsLastFrame() {
+    let window = (start: 100, end: 130)
+    for frame in 100..<130 {
+      #expect(
+        CaptionExport.standInExitProgress(
+          delivery: frame, window: window, span: 9, exitAnimation: .none) == 1)
+    }
+    // The last frame before the window closes is still the full picture.
+    #expect(
+      CaptionExport.standInExitProgress(
+        delivery: 129, window: window, span: 9, exitAnimation: .none) == 1)
+    // An exit animation still ramps to nothing over its last `span` frames.
+    #expect(
+      CaptionExport.standInExitProgress(
+        delivery: 121, window: window, span: 9, exitAnimation: .fade) == 1)
+    #expect(
+      CaptionExport.standInExitProgress(
+        delivery: 126, window: window, span: 9, exitAnimation: .fade) < 0.5)
+    #expect(
+      CaptionExport.standInExitProgress(
+        delivery: 129, window: window, span: 9, exitAnimation: .fade) < 0.2)
+  }
+
+  /// The exit ramp takes the shape the clip chose: half way through it an ease-in has barely
+  /// started while an ease-out is nearly gone, and every curve still meets the same ends
+  /// (user, 2026-11-29).
+  @Test func theExitRampFollowsTheChosenEasing() {
+    let window = (start: 100, end: 130)
+    let half = 125  // five frames of a ten-frame ramp left
+    let linear = CaptionExport.standInExitProgress(
+      delivery: half, window: window, span: 10, exitAnimation: .fade)
+    #expect(abs(linear - 0.5) < 1e-9)
+    let easedIn = CaptionExport.standInExitProgress(
+      delivery: half, window: window, span: 10, exitAnimation: .fade, easing: .quadIn)
+    let easedOut = CaptionExport.standInExitProgress(
+      delivery: half, window: window, span: 10, exitAnimation: .fade, easing: .quadOut)
+    #expect(easedIn > linear)
+    #expect(easedOut < linear)
+    for easing in CaptionStandInEasing.allCases {
+      #expect(
+        CaptionExport.standInExitProgress(
+          delivery: 120, window: window, span: 10, exitAnimation: .fade, easing: easing) == 1,
+        "\(easing.rawValue) does not start whole")
+      #expect(
+        CaptionExport.standInExitProgress(
+          delivery: 130, window: window, span: 10, exitAnimation: .fade, easing: easing) == 0,
+        "\(easing.rawValue) is still there when the window ends")
+    }
   }
 
   /// The stand-in is burned straight into the output frame, so it takes the output's scale. Laid

@@ -18,7 +18,7 @@ from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 
-from replay import caption_faces, caption_layout_file, caption_plan
+from replay import caption_faces, caption_layout_file
 
 OPTIONS = {
     "offset_x": "offsetX", "offset_y": "offsetY", "margin": "margin", "face_gap": "faceGap",

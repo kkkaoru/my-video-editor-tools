@@ -72,10 +72,11 @@ public struct CaptionOverlay {
   /// nil keeps the titles where they are: pass it only for a plan already resolved
   /// (`CaptionPlacement.resolve`); a version-2 plan as written needs at least `.plan` for its
   /// stacking. A version-2 plan's speakers are drawn in their own colours unless
-  /// `speakerFills` says otherwise.
+  /// `speakerFills` says otherwise. `style` draws the plan's titles in another registered
+  /// style (a subtitle preset) instead of the plan's own.
   public init(
     plan: CaptionPlan, layout: CaptionLayout? = nil, faces: CaptionFaces? = nil,
-    fill: CaptionFill? = nil, shadow: CaptionShadow? = nil,
+    style: MotionCaptionStyle? = nil, fill: CaptionFill? = nil, shadow: CaptionShadow? = nil,
     speakerFills: [String: CaptionFill] = [:], underlay: MotionCaptionBitmap? = nil
   ) throws {
     let placed = try layout.map {
@@ -83,7 +84,7 @@ public struct CaptionOverlay {
     }
     let plan = placed ?? plan
     try self.init(
-      titles: plan.titles, style: plan.style, fill: fill, shadow: shadow,
+      titles: plan.titles, style: style ?? plan.style, fill: fill, shadow: shadow,
       speakerFills: plan.speakerFills().merging(speakerFills) { $1 }, underlay: underlay,
       canvasWidth: plan.width,
       canvasHeight: plan.height)
