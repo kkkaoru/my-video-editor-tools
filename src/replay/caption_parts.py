@@ -67,23 +67,71 @@ def cue_time(cue: dict[str, object], key: str) -> Fraction:
     return Fraction(str(record(cue["cue"])[key]))
 
 
+def busy_spans(cues: Sequence[dict[str, object]]) -> list[tuple[Fraction, Fraction]]:
+    """The stretches the captions cover, overlaps joined, in order."""
+    spans = sorted((cue_time(cue, "start"), cue_time(cue, "end")) for cue in cues)
+    merged: list[tuple[Fraction, Fraction]] = []
+    for start, end in spans:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def free_spans(
+    spans: Sequence[tuple[Fraction, Fraction]], span: Fraction
+) -> list[tuple[Fraction, Fraction]]:
+    """The stretches no caption covers, from the movie's start to ``span``."""
+    free: list[tuple[Fraction, Fraction]] = []
+    at = Fraction(0)
+    for start, end in spans:
+        if start > at:
+            free.append((at, start))
+        at = max(at, end)
+    if span > at:
+        free.append((at, span))
+    return free
+
+
+def frame_in(span: tuple[Fraction, Fraction], low: int, limit: int) -> int | None:
+    """The latest whole frame inside ``span`` that is after ``low`` and within ``limit``."""
+    first = max(math.ceil(span[0] * RATE), low + 1)
+    frame = min(math.floor(span[1] * RATE), limit)
+    return frame if first <= frame else None
+
+
 def boundaries(cues: Sequence[dict[str, object]], total: int) -> list[int]:
-    """Latest whole frame inside a long-enough gap that keeps each window within the limit."""
-    starts = [cue_time(cue, "start") for cue in cues]
-    ends = [cue_time(cue, "end") for cue in cues]
+    """Latest whole frame inside a long-enough gap that keeps each window within the limit.
+
+    A gap is a stretch no caption covers, so captions that overlap or run into each other never
+    put a boundary inside one. A stretch of speech leaves no gap of ``MIN_GAP``; the widest one
+    still splits two captions apart rather than cutting through one, so continuous speech is
+    windowed instead of refused. The silence before the first caption and after the last one
+    counts too: a delivery that opens with minutes of speechless footage has room to cut there
+    (user, 2026-12-01).
+    """
+    span = Fraction(total, RATE)
+    gaps = free_spans(busy_spans(cues), span)
     edges: list[int] = []
     low = 0
     while total - low > MAX_SECONDS * RATE:
         limit = low + MAX_SECONDS * RATE
-        best: int | None = None
-        for index in range(1, len(cues)):
-            gap_low, gap_high = ends[index - 1], starts[index]
-            if gap_high - gap_low < MIN_GAP:
-                continue
-            first = max(math.ceil(gap_low * RATE), low + 1)
-            frame = min(math.floor(gap_high * RATE), limit)
-            if first <= frame and (best is None or frame > best):
+        roomy = [gap for gap in gaps if gap[1] - gap[0] >= MIN_GAP]
+        best = None
+        for gap in roomy:
+            frame = frame_in(gap, low, limit)
+            if frame is not None and (best is None or frame > best):
                 best = frame
+        if best is None:
+            widest: tuple[Fraction, int] | None = None
+            for gap in gaps:
+                frame = frame_in(gap, low, limit)
+                if frame is None:
+                    continue
+                if widest is None or (gap[1] - gap[0], frame) > widest:
+                    widest = (gap[1] - gap[0], frame)
+            best = None if widest is None else widest[1]
         if best is None:
             raise ReplayError(f"No caption gap allows a boundary in ({low}, {limit}]")
         edges.append(best)

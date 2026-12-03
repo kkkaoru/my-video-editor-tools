@@ -38,9 +38,13 @@ class IndivisibleFit:
         *,
         layout: CaptionMeasurer,
         maximum_height: float | None,
+        wrap_whole: bool = False,
     ) -> None:
         self.layout = layout
         self.maximum_height = maximum_height
+        # The finest available alignment keeps some tokens whole, so their text is wrapped at
+        # the measured width instead of being refused for timing that no alignment can supply.
+        self.wrap_whole = wrap_whole
         self.evidence: dict[str, CaptionScale] = {}
         self.scoped_evidence: dict[tuple[str, float], CaptionScale] = {}
         self.occurrences = support_occurrences(tokens)
@@ -128,10 +132,20 @@ class IndivisibleFit:
     def _wrap(self, text: str, context: tuple[SpokenToken, ...] | None) -> str:
         try:
             return self._phrase_lines(text)
-        except caption_linguistics.CaptionLayoutError:
+        except caption_linguistics.CaptionLayoutError as refused:
             occurrence = self._occurrence(text, context)
-            if occurrence is None:
+            if occurrence is not None:
+                return self._scaled(text, occurrence, context)
+            if not self.wrap_whole:
                 raise
+            try:
+                return self._split_word(text)
+            except caption_linguistics.CaptionLayoutError:
+                raise refused from None
+
+    def _scaled(
+        self, text: str, occurrence: _Occurrence, context: tuple[SpokenToken, ...] | None
+    ) -> str:
         # Splitting the word keeps the style's size; scaling is the fallback when no split fits.
         try:
             return self._split_word(text)

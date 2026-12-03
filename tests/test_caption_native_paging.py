@@ -610,6 +610,76 @@ def test_sustained_token_display_is_capped_and_recorded(exact: NativeCaptionLayo
     assert "".join(cue.text for cue in cues).replace("\n", "") == "あるよ"
 
 
+def test_refined_stream_is_duration_limited_like_native(
+    tmp_path: Path, exact: NativeCaptionLayout, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The refined retry pages a duration-limited stream, exactly like the native one.
+
+    The native stream is clipped by ``limit_durations`` before paging; a refined character the
+    aligner could only place across a pause must be clipped alike, not refused, or one sustained
+    character fails a whole segment.
+    """
+    media = fixture_index(tmp_path)
+    (tmp_path / "segments.json").write_text(
+        json.dumps(
+            {"rate": 30, "segments": [{"segment": 0, "offsetFrame": 0, "frames": 150, "jobs": [0]}]}
+        )
+    )
+    calls: list[tuple[SpokenToken, ...]] = []
+
+    def paged(
+        tokens: tuple[SpokenToken, ...], **kwargs: object
+    ) -> tuple[tuple[CaptionCue, ...], int, list[object]]:
+        calls.append(tuple(tokens))
+        if len(calls) == 1:
+            raise ValueError(
+                "Native token exceeds display budget; finer alignment is required: 'ab' at 0.1..0.5"
+            )
+        cue = CaptionCue("".join(token.text for token in tokens), tokens[0].start, tokens[-1].end)
+        return (cue,), 0, []
+
+    monkeypatch.setattr(paging, "NativeCaptionLayout", lambda **kwargs: exact)
+    monkeypatch.setattr(paging, "paged_cues", paged)
+    prepared = tmp_path / "paged" / "prepared" / "tempo" / "candidate.wav"
+    prepared.parent.mkdir(parents=True)
+    prepared.write_bytes(b"stage audio")
+    handed: list[object] = []
+
+    def sustained(
+        directory: object,
+        entries: object,
+        rate: object,
+        audio: object,
+        scratch: Path,
+        **kwargs: object,
+    ) -> dict[int, tuple[SpokenToken, ...]]:
+        handed.append(audio)
+        scratch.mkdir(parents=True, exist_ok=True)
+        (scratch / paging.caption_ctc_refine.REFINED_NAME).write_text("{}")
+        return {0: (SpokenToken("ぼ", 0.1, 3.7, "u"), SpokenToken("ん", 3.7, 3.9, "u"))}
+
+    monkeypatch.setattr(paging.caption_ctc_refine, "refine", sustained)
+    result = paging.run(
+        tmp_path,
+        tmp_path / "paged",
+        executable=exact.executable,
+        style=exact.style,
+        point_size=10,
+        width=24,
+        evidence=(),
+        source_media=media,
+    )
+    assert len(calls) == 2
+    assert handed == [prepared]  # the stage's materialized audio, not an absent sibling
+    refined = calls[1]
+    assert refined[0].end - refined[0].start < 3.0  # capped like the native stream
+    assert result.is_file()
+    part = record(json.loads((tmp_path / "paged" / "part-0000.json").read_text()))
+    clipped = part["durationLimitedTokens"]
+    assert isinstance(clipped, list)
+    assert record(record(clipped[0])["clipped"])["text"] == "ぼ"
+
+
 def test_split_pages_keep_frame_grid_boundaries_in_proportion() -> None:
     pages = paging.split_pages(CaptionCue("x", 1.0, 2.0), ("ああ", "あああああああ\nあ"), rate=30)
     assert [(p.text, p.start, p.end) for p in pages] == [
@@ -618,11 +688,11 @@ def test_split_pages_keep_frame_grid_boundaries_in_proportion() -> None:
     ]
 
 
-def test_split_pages_give_each_page_a_frame_even_in_a_short_cue() -> None:
-    pages = paging.split_pages(CaptionCue("x", 1.0, 1.05), ("あ", "い", "う"), rate=30)
-    assert [p.start for p in pages] == [1.0, 31 / 30, 32 / 30]
-    assert pages[-1].end == 33 / 30
-    assert all(int(p.start * 30 + 1e-9) < round(p.end * 30) for p in pages)
+def test_split_pages_keep_a_short_cue_inside_its_own_frames() -> None:
+    # Three pages in a two-frame cue would run the cue on and push the next caption off its own
+    # frame, so the whole text stays on one page over the cue's own frames.
+    pages = paging.split_pages(CaptionCue("あいう", 1.0, 1.05), ("あ", "い", "う"), rate=30)
+    assert [(p.text, p.start, p.end) for p in pages] == [("あいう", 1.0, 1.05)]
 
 
 def three_segments(root: Path) -> Path:
@@ -788,3 +858,34 @@ def test_split_pages_carry_the_words_on_their_first_page_only() -> None:
     pages = paging.split_pages(cue, ("ああい", "あああ"), rate=30)
     assert [(p.text, p.carried) for p in pages] == [("ああい", "ああ"), ("あああ", "")]
     assert paging.split_pages(cue, ("ああ", "い"), rate=30)[0].carried == ""
+
+
+def test_crowded_neighbour_onset_keeps_text_on_the_earlier_onset() -> None:
+    """A recognizer can invert neighbours; text that cannot get its own frame keeps the onset."""
+    cues = (
+        CaptionCue("て", 84.36666666666666, 84.5),
+        CaptionCue("み", 84.2643333333333, 84.6),
+        CaptionCue("る", 85.0, 85.2),
+    )
+
+    ordered = paging._monotonic_cues(cues, rate=30)
+
+    assert [(cue.text, cue.start, cue.end) for cue in ordered] == [
+        ("てみ", 84.36666666666666, 84.6),
+        ("る", 85.0, 85.2),
+    ]
+
+
+def test_cue_outlasting_its_successor_stops_when_the_successor_appears() -> None:
+    """Splitting a cue that outlasts its successor would start a page after the replacement."""
+    cues = (
+        CaptionCue("て", 84.0, 84.5),
+        CaptionCue("み", 84.2643333333333, 84.9),
+    )
+
+    ordered = paging._monotonic_cues(cues, rate=30)
+
+    assert [(cue.text, cue.start, cue.end) for cue in ordered] == [
+        ("て", 84.0, 84.2643333333333),
+        ("み", 84.2643333333333, 84.9),
+    ]

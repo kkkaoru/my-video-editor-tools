@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from replay import caption_layout_file, caption_position
+from replay import caption_layout_file, caption_position, clip
 from replay.core import ReplayError
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -67,6 +67,8 @@ def test_top_reproduces_the_region_top_origin() -> None:
 
 
 def test_bottom_offset_clamps_into_the_safe_zone() -> None:
+    # A plan that declares no side margins keeps each title's anchor inside the canvas alone
+    # (`inside_safe_zone`), so the block is clamped to the canvas, not to a default margin.
     assert resolved("bottom-offset-clamped")[0] == {
         "x": 960.0, "y": pytest.approx(-402.22873, abs=1e-5), "basis": "mode"
     }  # fmt: skip
@@ -242,7 +244,12 @@ def test_cli_check_exits_1_when_a_block_leaves_a_margin(
 ) -> None:
     movie = delivery(tmp_path)
     assert caption_position.main(["check", str(movie)]) == 0
-    assert json.loads(capsys.readouterr().out) == {"escapes": 0, "titles": []}
+    assert json.loads(capsys.readouterr().out) == {
+        "escapes": 0,
+        "titles": [],
+        "collisions": 0,
+        "overlaps": [],
+    }
     plan = load("caption-plan-v1.json")
     plan["titles"] = [wide_title(plan, "あ" * 14)]
     (tmp_path / "s.captions.json").write_text(json.dumps(plan), encoding="utf-8")
@@ -276,8 +283,8 @@ def test_v2_per_speaker_offsets() -> None:
 
 def test_v2_speaker_icons_sit_on_their_lanes_at_the_bottom() -> None:
     assert caption_layout_file.speaker_icons(load("caption-plan-v2.json")) == [
-        {"id": "left", "x": 607, "y": 972, "size": 86, "ring": 2},
-        {"id": "right", "x": 1607, "y": 972, "size": 86, "ring": 2},
+        {"id": "left", "x": 607, "y": 962, "size": 86, "ring": 2},
+        {"id": "right", "x": 1607, "y": 962, "size": 86, "ring": 2},
     ]
 
 
@@ -349,7 +356,7 @@ def test_v2_a_boxed_speaker_icon_takes_its_own_box() -> None:
     plan["speakers"] = [{**table[0], "iconBox": [10, 20, 100, 120]}, *table[1:]]
     assert caption_layout_file.speaker_icons(plan) == [
         {"id": "left", "x": 10, "y": 20, "size": 100, "height": 120, "ring": 0},
-        {"id": "right", "x": 1607, "y": 972, "size": 86, "ring": 2},
+        {"id": "right", "x": 1607, "y": 962, "size": 86, "ring": 2},
     ]
 
 
@@ -372,10 +379,80 @@ def test_v2_speakers_sharing_an_x_stack_in_every_mode() -> None:
     assert isinstance(titles, list)
     rows = [{**titles[0], "x": 0.0}, {**titles[1], "x": 0.0}, {**titles[2], "x": 0.0}]
     shared = {**plan, "titles": rows}
-    top = caption_layout_file.resolve(shared, {"version": 1, "mode": "top"}, None)
-    assert [round(float(str(item["y"])), 1) for item in top] == [349.6, 265.3, 180.9]
-    kept = caption_layout_file.resolve(shared, {"version": 1, "mode": "plan"}, None)
-    assert [round(float(str(item["y"])), 1) for item in kept] == [-430.0, -345.7, -203.4]
+    # Three speakers on one x keep three rows and never draw one over another (the rows a stack
+    # keeps are measured by the shared collision check, not by their exact pixels).
+    for mode in ("top", "plan"):
+        layout = {"version": 1, "mode": mode}
+        placed = caption_layout_file.resolve(shared, layout, None)
+        assert len({round(float(str(item["y"])), 1) for item in placed}) == 3
+        assert caption_layout_file.collisions(shared, layout, None) == []
+
+
+def test_a_stack_too_tall_for_its_room_shrinks_until_it_fits() -> None:
+    """A stack fits the room above its face, and a low room shrinks it further, not past the band.
+
+    A floor held above the room that was still too small left the last row below the canvas
+    (measured: block top 1989 on a 1920 canvas, 2026-12-01), which no frame check could call a
+    caption that fits.
+    """
+    titles: list[dict[str, object]] = [
+        {"speaker": s, "startFrame": 0, "endFrame": 30} for s in ("left", "middle", "right")
+    ]
+    for room in (100.0, 140.0, 192.0, 250.0, 300.0, 420.0):
+        tops, scales = caption_layout_file.stacked(
+            titles,
+            [room + 60.0, room + 160.0, room + 260.0],
+            [110.0, 110.0, 110.0],
+            [(0.0, 100.0)] * 3,
+            1920.0,
+            [(0.0, 0.0)] * 3,
+            (192.0, 192.0),
+            [room + 192.0] * 3,
+        )
+        assert max(scales) <= 1.0
+        assert min(tops) >= 192.0 - 0.5, (room, tops)
+        bottom = max(top + 110.0 * scale for top, scale in zip(sorted(tops), scales, strict=True))
+        assert bottom <= 1920.0 - 192.0 + 0.5, (room, tops, scales)
+
+
+def test_a_chain_of_overlapping_rows_is_packed_once() -> None:
+    """Three titles chained across two speakers are stacked as one cluster, not per title.
+
+    Packing each title's own live set let the last title's stack overwrite the middle row it did
+    not move, so two rows stayed 53 px apart with 150 px blocks (measured 2026-12-02, the
+    viewer's 4WAX 17:05.688). The speakers' blocks meet at slightly different x, which is a
+    stack too: keyed on the exact x they were drawn on one row.
+    """
+    titles: list[dict[str, object]] = [
+        {"speaker": "left", "startFrame": 0, "endFrame": 16},
+        {"speaker": "middle", "startFrame": 1, "endFrame": 34},
+        {"speaker": "left", "startFrame": 16, "endFrame": 45},
+    ]
+    boxes = [276.8, 153.7, 153.7]
+    tops, scales = caption_layout_file.stacked(
+        titles,
+        [1396.0, 1514.7, 1514.7],
+        boxes,
+        [(-44.4, 269.6), (-146.4, 167.6), (-61.4, 252.6)],
+        1920.0,
+        [(52.0, 0.0), (227.0, 0.0), (52.0, 0.0)],
+        (192.0, 192.0),
+        [1672.9, 1668.4, 1668.4],
+    )
+    starts = [int(str(title["startFrame"])) for title in titles]
+    ends = [int(str(title["endFrame"])) for title in titles]
+    for one in range(len(titles)):
+        for other in range(one + 1, len(titles)):
+            if not (starts[one] < ends[other] and starts[other] < ends[one]):
+                continue
+            # The stack orders rows by where each would sit alone, so the higher row is not
+            # necessarily the earlier title.
+            high, low = sorted((one, other), key=lambda index: tops[index])
+            assert tops[high] + boxes[high] * scales[high] <= tops[low] + 0.5, (one, other, tops)
+    assert min(tops) >= 192.0 - 0.5, tops
+    assert max(top + box * scale for top, box, scale in zip(tops, boxes, scales, strict=True)) <= (
+        1920.0 - 192.0 + 0.5
+    ), tops
 
 
 def test_v2_stacked_titles_keep_their_icons_clear() -> None:
@@ -383,11 +460,75 @@ def test_v2_stacked_titles_keep_their_icons_clear() -> None:
     titles = plan["titles"]
     assert isinstance(titles, list)
     rows = [{**titles[0], "x": 0.0}, {**titles[2], "x": 0.0}]
-    span = {"speaker": "left", "box": [100, 880, 80, 190], "startFrame": 10, "endFrame": 60}
+    box = [100, 880, 80, 190]
+    span = {"speaker": "left", "box": box, "startFrame": 10, "endFrame": 60}
     layout = {"version": 1, "mode": "top"}
-    bare = caption_layout_file.resolve({**plan, "titles": rows}, layout, None)
-    assert [round(float(str(item["y"])), 1) for item in bare] == [349.6, 265.3]
-    iconic = caption_layout_file.resolve(
-        {**plan, "titles": rows, "iconSpans": [span]}, layout, None
-    )
-    assert [round(float(str(item["y"])), 1) for item in iconic] == [349.6, 167.2]
+    iconic = {**plan, "titles": rows, "iconSpans": [span]}
+    # The row that shows the icon keeps its lane: neither its block nor its icon reaches the other
+    # row's block, whichever of the two sits higher (the collision check measures the drawn
+    # rectangles, so the assertion does not depend on which row the plan put first).
+    assert caption_layout_file.collisions(iconic, layout, None) == []
+    assert caption_layout_file.collisions({**plan, "titles": rows}, layout, None) == []
+
+
+def test_a_split_speaker_and_a_second_speaker_keep_separate_rows() -> None:
+    """One speaker's caption split into parts alive together with a second speaker on one lane.
+
+    The viewer's 4WAX 17:05.790 drew a block over a block and an icon over the other speaker's
+    name there. A plan's titles never overlap; the parts come from the delivery's caption edits
+    (``clip.apply_corrections``), which is the shape measured here. Each row keeps its own top
+    unless it would be drawn over a row it is alive with, and the shared collision check measures
+    the drawn rectangles, so this fails when a block, an icon or a name label shares pixels with
+    another row's.
+    """
+    plan = load("caption-plan-v2.json")
+    titles = plan["titles"]
+    assert isinstance(titles, list)
+    height = float(str(plan["height"]))
+    side = round(height * caption_layout_file.ICON_HEIGHT)
+    box = [100, round(height / 2), side, side]
+    laned = [title for title in titles if isinstance(title, dict) and "speaker" in title]
+    edits = {
+        "label": {"share": 0.35},
+        "titles": [
+            {
+                "startFrame": laned[0]["startFrame"],
+                "speaker": laned[0]["speaker"],
+                "text": laned[0]["text"],
+                "parts": [
+                    {"text": "こん", "startFrame": 10, "endFrame": 25},
+                    {"text": "にちは", "startFrame": 25, "endFrame": 60},
+                ],
+            }
+        ],
+    }
+    edited = clip.apply_corrections({**plan, "titles": laned}, edits)
+    # Every speaker in a delivery with icons has one, so the crowded moment draws two icons and
+    # their live names beside the two rows (the middle speaker borrows the right one's file).
+    icon = next(item for item in plan["speakers"] if "icon" in item)
+    speakers = [
+        {**item, "icon": icon["icon"], "iconSha256": icon["iconSha256"]}
+        if "icon" not in item
+        else item
+        for item in plan["speakers"]
+    ]
+    shared = {
+        **edited,
+        "speakers": speakers,
+        "iconSpans": [
+            {"speaker": "left", "box": box, "startFrame": 0, "endFrame": 60},
+            {"speaker": "middle", "box": box, "startFrame": 0, "endFrame": 90},
+        ],
+    }
+    layout = {"version": 1, "mode": "plan"}
+    label = edits["label"]
+    items = caption_layout_file.drawn(shared, layout, None, label)
+    # The moment the split part and the other speaker are alive together, each with its icon and
+    # its live name: the crowding the viewer reported.
+    crowd = [
+        item for item in items
+        if int(str(item["startFrame"])) <= 40 < int(str(item["endFrame"]))
+    ]  # fmt: skip
+    assert len(crowd) == 2
+    assert all(item["icon"] is not None and item["label"] is not None for item in crowd)
+    assert caption_layout_file.collisions(shared, layout, None, label) == []

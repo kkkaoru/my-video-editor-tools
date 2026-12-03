@@ -134,6 +134,30 @@ def test_split_cut_fails_without_any_boundary() -> None:
         captions.split_cut(captions.Cut(0, 400, 0), tokens, starts, RATE)
 
 
+def test_split_cut_bounds_a_long_token_free_lead_in() -> None:
+    # An intro or music before speech: no token boundary exists inside the lead-in, so the
+    # job's time bound is the only place the cut can be split.
+    tokens = [token("a", 120.3, 120.6), token("b", 125.0, 125.4)]
+    starts = [item.start for item in tokens]
+    pieces = captions.split_cut(captions.Cut(0, 4000, 0), tokens, starts, RATE)
+    limit = captions.MAX_JOB_SECONDS * RATE
+    assert [(piece.source_start, piece.source_end) for piece in pieces] == [
+        (0, limit),
+        (limit, 4000),
+    ]
+
+
+def test_split_cut_bounds_a_cut_holding_one_token() -> None:
+    tokens = [token("only", 120.3, 120.6)]
+    starts = [item.start for item in tokens]
+    pieces = captions.split_cut(captions.Cut(0, 4000, 0), tokens, starts, RATE)
+    limit = captions.MAX_JOB_SECONDS * RATE
+    assert [(piece.source_start, piece.source_end) for piece in pieces] == [
+        (0, limit),
+        (limit, 4000),
+    ]
+
+
 def test_native_partition_retains_dense_overlapping_tokens_without_legacy_splitting() -> None:
     tokens = [token("long", 0.0, 12.5)] + [token(str(index), 12.0, 12.1) for index in range(60)]
     segments = captions.partition(
@@ -484,3 +508,42 @@ def test_same_frame_onsets_merge_with_union_clock() -> None:
             "into": {"text": "きは", "start": 1.01, "end": 1.1, "utterance": "u"},
         }
     ]
+
+
+def test_a_cut_of_one_voice_is_split_inside_the_export_bound() -> None:
+    """Continuous speech leaves no hold-safe gap, so a back-to-back boundary inside the bound wins.
+
+    A combine exports at most ``SEGMENT_LIMIT_SECONDS`` of output per segment, so a piece longer
+    than a job may never be made, even where the only gaps are back-to-back token boundaries.
+    """
+    rate = 30
+    cut = captions.Cut(0, 30 * 600, 0)
+    tokens = [
+        captions.Token(f"word{index}", index * 0.9, index * 0.9 + 0.89, "u") for index in range(660)
+    ]
+    starts = [token.start for token in tokens]
+    pieces = captions.split_cut(cut, tokens, starts, rate)
+    assert pieces
+    assert max(piece.frames for piece in pieces) <= captions.MAX_JOB_SECONDS * rate
+    # Nothing is moved or lost: the pieces are the cut, end to end.
+    assert pieces[0].output_start == 0 and pieces[-1].output_end == cut.output_end
+    for earlier, later in zip(pieces, pieces[1:], strict=False):
+        assert earlier.output_end == later.output_start
+
+
+def test_a_cut_of_one_voice_is_segmented_inside_the_export_bound() -> None:
+    """A hold-safe boundary may not exist at all, so a segment closes at a token boundary.
+
+    Continuous speech leaves no hold-safe gap; a combine still exports at most
+    ``SEGMENT_LIMIT_SECONDS`` per segment, so the segments close at back-to-back boundaries and
+    the combine trims the hidden hold.
+    """
+    rate = 30
+    cut = captions.Cut(0, 30 * 600, 0)
+    tokens = [
+        captions.Token(f"word{index}", index * 0.9, index * 0.9 + 0.89, "u") for index in range(660)
+    ]
+    segments = captions.partition([cut], tokens, (), rate=rate, require_foreground=False)
+    assert len(segments) > 1
+    assert max(segment.frames for segment in segments) <= captions.SEGMENT_LIMIT_SECONDS * rate
+    assert sum(len(job.tokens) for segment in segments for job in segment.jobs) == len(tokens)

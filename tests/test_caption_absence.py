@@ -264,3 +264,23 @@ def test_a_recording_that_keeps_its_captions_is_summarised_and_verified_again(
         json.dumps({"version": 1, "cleanup": {"sourceCaptions": True}}), encoding="utf-8"
     )
     assert absence.verify(pinned) == "the recording now removes its source captions"
+
+
+def test_a_bust_layout_leaves_no_caption_absence_summary(tmp_path: Path) -> None:
+    """Her panel is cut out of the source and drawn over the picture, so nothing is cropped away."""
+    root = tmp_path / "replay-youtube-x"
+    root.mkdir()
+    (root / "video-config.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "orientation": {
+                    "aspect": [9, 16],
+                    "follow": "bust",
+                    "inset": [1400, 540, 520, 520],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert absence.left_out(root, tmp_path / "absence") is None

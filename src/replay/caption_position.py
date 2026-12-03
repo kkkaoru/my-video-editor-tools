@@ -9,7 +9,8 @@
 ``set`` changes only the options it is given and keeps the others of the existing
 ``<stem>.caption-layout.json``; ``resolve`` prints how many titles each basis placed (and with
 ``--titles`` every resolved title) for the plan beside the movie (``replay.caption_layout_file``).
-``check`` exits 1 and lists the resolved titles whose block still leaves the plan's safe margins.
+``check`` exits 1 and lists the resolved titles whose block still leaves the plan's safe margins
+and the pairs of drawn rectangles (block or speaker icon) that share pixels.
 """
 
 import argparse
@@ -65,11 +66,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps({**summary, **({"resolved": titles} if args.titles else {})}, indent=1))
     elif args.command == "check":
         plan = caption_layout_file.read_plan(movie)
-        found = caption_layout_file.escapes(
-            plan, caption_layout_file.read(movie), caption_faces.read(movie)
-        )
-        print(json.dumps({"escapes": len(found), "titles": found}, indent=1))
-        return 1 if found else 0
+        layout, faces = caption_layout_file.read(movie), caption_faces.read(movie)
+        # The live name under each icon is the edits' setting, not the plan's (the Viewer hands it
+        # to the plan it draws), so a name drawn over a caption is measured here too.
+        edits = movie.with_name(movie.stem + ".caption-edits.json")
+        label = json.loads(edits.read_text(encoding="utf-8")).get("label") if edits.exists() else None
+        found = caption_layout_file.escapes(plan, layout, faces)
+        over = caption_layout_file.collisions(plan, layout, faces, label)
+        print(json.dumps({"escapes": len(found), "titles": found,
+                          "collisions": len(over), "overlaps": over}, indent=1))  # fmt: skip
+        return 1 if found or over else 0
     else:
         print(caption_faces.write(caption_faces.build(args.work.resolve(), movie), movie))
     return 0

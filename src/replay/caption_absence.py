@@ -102,6 +102,10 @@ def left_out(edit_root: Path, root: Path) -> dict[str, str] | None:
     present, orientation = video_config.setting(edit_root, "orientation")
     if not present or orientation in ("source", video_config.REFRAME):
         return None
+    # A bust layout crops nothing away: her panel is cut out of the source and drawn over the
+    # picture, so the source's captions are still in the delivery.
+    if not isinstance(orientation, dict) or "stack" not in orientation:
+        return None
     if not video_config.stack(orientation)[1]:
         return None
     summary_path = root / "summary.json"

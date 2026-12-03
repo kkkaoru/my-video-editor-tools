@@ -374,16 +374,24 @@ def split_cut(
             time_limit = bisect_left(starts, current.output_start / rate + MAX_JOB_SECONDS)
             target = min(target, max(indices.start + 1, time_limit - 1))
         frame = None
+        # A hold-safe gap beyond the job's time is worse than a back-to-back boundary inside it:
+        # the segment a combine exports is bounded, and the combine trims the hidden hold.
         for index, held in _candidates(target, indices, maximum_tokens):
-            frame = _free_frame(tokens, starts, index, rate, current, held=held)
-            if (
-                maximum_tokens != MAX_JOB_TOKENS
-                and frame is not None
-                and frame - current.output_start > MAX_JOB_SECONDS * rate
+            if not 1 <= index < len(tokens):
+                continue
+            candidate = _free_frame(tokens, starts, index, rate, current, held=held)
+            if candidate is None or candidate - current.output_start > MAX_JOB_SECONDS * rate:
+                continue
+            frame = candidate
+            break
+        if frame is None:
+            # A token-free stretch longer than the job's time (an intro or music before speech)
+            # has no token boundary to split at, so the bound itself is the only split point.
+            limit = current.output_start + MAX_JOB_SECONDS * rate
+            if limit < current.output_end and not _straddles(
+                tokens, starts, limit / rate, held=False
             ):
-                frame = None
-            if frame is not None:
-                break
+                frame = limit
         if frame is None:
             raise ReplayError("No token-free split point inside a retained cut")
         head, current = _split(current, frame)
@@ -469,7 +477,7 @@ def partition(
     segments: list[Segment] = []
     index = 0
     for number, members in enumerate(
-        _group(units, tokens, starts, rate=rate, over=segment_over, held=True)
+        _group(units, tokens, starts, rate=rate, over=segment_over, held=False)
     ):
         offset = members[0].output_start
         jobs: list[Job] = []

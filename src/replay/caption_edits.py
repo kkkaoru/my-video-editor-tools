@@ -231,6 +231,44 @@ def new_index(said: str, new: str, index: int) -> int:
     return len(new)
 
 
+def following(
+    titles: Sequence[dict[str, Any]], *, stacking_unassigned: bool = True
+) -> list[dict[str, Any]]:
+    """``CaptionEdits.yieldSameSpeaker``: the earlier caption of one speaker ends where a later one
+    starts, so a split part never runs into that speaker's next caption, and one left with no
+    frames is dropped. Unassigned captions may overlap only where the plan stacks them (version 2);
+    a version-1 plan holds one at a time, so an edit retimed over its neighbour is trimmed.
+    """
+
+    def key(title: dict[str, Any]) -> object | None:
+        speaker = title.get("speaker")
+        return speaker if speaker is not None else (None if stacking_unassigned else "")
+
+    result: list[dict[str, Any]] = []
+    ends: dict[object, int] = {}
+    for title in titles:
+        speaker = key(title)
+        if speaker is None:
+            result.append(title)
+            continue
+        start = int(str(title["startFrame"]))
+        index = next(
+            (number for number in range(len(result) - 1, -1, -1) if key(result[number]) == speaker),
+            None,
+        )
+        end = ends.get(speaker)
+        if end is not None and start < end and index is not None:
+            previous = result[index]
+            if start > int(str(previous["startFrame"])):
+                result[index] = {**previous, "endFrame": start}
+                ends[speaker] = start
+            else:
+                result.pop(index)
+        result.append(title)
+        ends[speaker] = max(ends.get(speaker) or 0, int(str(title["endFrame"])))
+    return result
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("edits", type=Path, help="the saved caption edits to carry")

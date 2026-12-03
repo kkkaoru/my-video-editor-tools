@@ -26,10 +26,28 @@ def test_the_latest_gap_inside_the_limit_is_chosen() -> None:
     assert parts.boundaries(cues, 150 * 30) == [3150]
 
 
-def test_a_gap_shorter_than_two_frames_is_not_a_boundary() -> None:
+def test_captions_running_into_each_other_still_split_between_two_of_them() -> None:
+    # A stretch with no gap of two frames: the cut still falls between captions, never inside one.
     cues = [cue(0, 100), cue(100.01, 150)]
+    assert parts.boundaries(cues, 150 * 30) == [3000]
+
+
+def test_captions_that_overlap_never_put_a_boundary_inside_one() -> None:
+    # Overlapping captions leave a gap after the last of them, not between every pair, so the
+    # boundary is read off the coverage: 100.0 s to 100.5 s is the only room before the limit.
+    cues = [cue(0, 60), cue(50, 100), cue(100.5, 150)]
+    assert parts.boundaries(cues, 150 * 30) == [3015]
+
+
+def test_a_delivery_that_opens_speechless_cuts_in_the_silence() -> None:
+    cues = [cue(109.367, 109.4), cue(109.4, 110.1), cue(110.82, 111.96)]
+    assert parts.boundaries(cues, 4000) == [3281]
+
+
+def test_a_stretch_with_no_junction_at_all_is_refused() -> None:
+    cues = [cue(0, 400)]
     with pytest.raises(ReplayError, match="No caption gap"):
-        parts.boundaries(cues, 150 * 30)
+        parts.boundaries(cues, 400 * 30)
 
 
 def test_windows_hold_every_cue_once_with_their_frame_range() -> None:

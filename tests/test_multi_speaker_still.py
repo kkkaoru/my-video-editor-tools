@@ -120,7 +120,7 @@ def test_rows_stack_the_speakers_top_first() -> None:
     shape = still.geometry(found)
     assert (shape.font_size, shape.wrap, shape.unassigned_top, shape.left) == (52.0, 9, 700, True)
     assert {who: round(x, 4) for who, x in shape.lanes.items()} == {
-        "left": -254.2709, "right": -254.2709}  # fmt: skip
+        "left": -248.2709, "right": -248.2709}  # fmt: skip
     assert round(shape.top, 4) == 16.7011
     assert {who: round(y, 4) for who, y in shape.tops.items()} == {
         "left": 16.7011, "right": 318.7011}  # fmt: skip
@@ -659,11 +659,11 @@ def test_rows_icons_ring_the_face_in_the_speakers_colour(tmp_path: Path) -> None
     assert still.speaker_table(found, tmp_path / "s.png")["speakers"] == [
         {"id": "left", "name": "左の人", "icon": str((tmp_path / "s.speaker-left.png").resolve()),
          "iconSha256": hashlib.sha256(written[0].read_bytes()).hexdigest(),
-         "iconBox": [54, 48, 200, 278]},
+         "iconBox": [60, 48, 200, 278]},
         {"id": "right", "name": "右の人", "color": "#AABBCC",
          "icon": str((tmp_path / "s.speaker-right.png").resolve()),
          "iconSha256": hashlib.sha256(written[1].read_bytes()).hexdigest(),
-         "iconBox": [54, 350, 200, 278]},
+         "iconBox": [60, 350, 200, 278]},
     ]  # fmt: skip
 
 
@@ -786,7 +786,7 @@ def test_render_places_the_rows_above_the_scene_of_its_still(
     still.render(lower)
     plan = json.loads((tmp_path / "low" / "m.captions.json").read_text("utf-8"))
     # a floor below the scene (over the picture, above the faces) gives the rows more room
-    assert (plan["style"]["fontSize"], plan["speakers"][0]["iconBox"][1]) == (118, 182)
+    assert (plan["style"]["fontSize"], plan["speakers"][0]["iconBox"][1]) == (116, 192)
 
 
 def test_row_captions_take_the_largest_size_that_fits_three_lines() -> None:
@@ -794,7 +794,7 @@ def test_row_captions_take_the_largest_size_that_fits_three_lines() -> None:
     assert still.row_height(10) == pytest.approx(47.0419, abs=1e-4)
     assert still.fitted(rows, 1173).font_size == 111  # the height above the scene decides
     wrapped = config(captions={**CAPTIONS, "rows": ["left", "right"], "wrap": 12})
-    assert still.fitted(wrapped, 1173).font_size == 90  # three lines must hold a 24-grapheme cue
+    assert still.fitted(wrapped, 1173).font_size == 88  # three lines must hold a 24-grapheme cue
     assert still.fitted(rows, 600).font_size == 52  # never below the config's size
 
 
@@ -832,7 +832,7 @@ def test_rows_are_paged_at_natural_breaks_in_three_lines_at_most() -> None:
     assert [title["text"] for title in titles if "speaker" not in title] == [
         "わいわい", "がやがや", "おわり"]  # fmt: skip
     rows = config(captions={**CAPTIONS, "rows": ["left", "right"]})
-    assert round(still.row_width(rows), 4) == 732.5418
+    assert round(still.row_width(rows), 4) == 720.5418
 
 
 def test_contrast_is_the_wcag_ratio_of_two_colours() -> None:
@@ -1065,9 +1065,9 @@ def test_a_long_name_moves_the_icon_in_so_it_stays_inside_the_margin() -> None:
     found = config(speakers=[long, RIGHT], captions={**CAPTIONS, "rows": ["left", "right"]})
     assert still.icon_inset(found) == 68  # nine graphemes at 36 px and the outline: 336 px
     assert still.icon_column(found) == 336
-    assert round(still.row_width(found), 4) == 596.5418
+    assert round(still.row_width(found), 4) == 584.5418
     assert {who: round(x, 4) for who, x in still.geometry(found).lanes.items()} == {
-        "left": -118.2709, "right": -118.2709}  # fmt: skip
+        "left": -112.2709, "right": -112.2709}  # fmt: skip
     assert still.icon_inset(config(captions={**CAPTIONS, "rows": ["left", "right"]})) == 0
 
 
@@ -1130,7 +1130,7 @@ def test_render_keeps_both_speakers_when_they_talk_at_once(
                                     floor=None, source=None))  # fmt: skip
     plan = json.loads((tmp_path / "d" / "m.captions.json").read_text("utf-8"))
     # a drawn backdrop is not the scene: the rows sit above the characters' panel
-    assert [item["iconBox"][:2] for item in plan["speakers"]] == [[54, 49], [54, 567]]
+    assert [item["iconBox"][:2] for item in plan["speakers"]] == [[60, 49], [60, 567]]
 
 
 def test_a_backdrop_image_replaces_the_blurred_rows(tmp_path: Path) -> None:

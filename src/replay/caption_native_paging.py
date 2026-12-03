@@ -19,6 +19,7 @@ from pathlib import Path
 
 from replay import (
     caption_anchor_fit,
+    caption_ctc_refine,
     caption_indivisible_fit,
     caption_joint_fit,
     caption_line_legality,
@@ -122,6 +123,34 @@ def limit_durations(
     return limited, rows
 
 
+def _monotonic_cues(cues: tuple[CaptionCue, ...], *, rate: int) -> tuple[CaptionCue, ...]:
+    """Make caption onsets distinct and keep a cue from outlasting its successor.
+
+    A recognizer can invert or crowd neighbouring onsets, and a cue can outlast the one that
+    replaced it. Either leaves a page starting after the caption it follows, which the
+    display-frame gate refuses instead of delaying. Text order is fixed, so text that cannot get
+    its own frame keeps the earlier onset, and a cue stops when its successor appears.
+    """
+    ordered: list[CaptionCue] = []
+    carried = ""  # text that cannot get its own frame leads the next page
+    carried_end = Fraction(0)
+    for cue in cues:
+        if ordered and display_time(cue.start) - display_time(ordered[-1].start) < 1 / rate:
+            carried += cue.text
+            carried_end = cue.end
+            continue
+        ordered.append(replace(cue, text=carried + cue.text) if carried else cue)
+        carried = ""
+    if carried and ordered:
+        last = ordered[-1]
+        ordered[-1] = replace(last, text=last.text + carried, end=max(last.end, carried_end))
+    for index in range(len(ordered) - 1):
+        cue, following = ordered[index], ordered[index + 1]
+        if display_time(following.start) < display_time(cue.end):
+            ordered[index] = replace(cue, end=following.start)
+    return tuple(ordered)
+
+
 def paged_cues(
     tokens: tuple[SpokenToken, ...],
     *,
@@ -131,6 +160,7 @@ def paged_cues(
     maximum_height: float | None = None,
     split_wide: bool = False,
     prefetch: NativeCaptionStyle | None = None,
+    wrap_whole: bool = False,
 ) -> tuple[tuple[CaptionCue, ...], int, int]:
     """Use the same recognized onsets and phrase-aware reset/hold/frame policy.
 
@@ -163,7 +193,9 @@ def paged_cues(
                 maximum_height=maximum_height, split_wide=split_wide,
             )  # fmt: skip
         layout.prepare_lines(probe.measurable())
-    fit = IndivisibleFit(tokens, layout=layout, maximum_height=maximum_height)
+    fit = IndivisibleFit(
+        tokens, layout=layout, maximum_height=maximum_height, wrap_whole=wrap_whole
+    )
 
     policy = CaptionPolicy(
         frame_rate=rate,
@@ -177,7 +209,7 @@ def paged_cues(
         maximum_lines=caption_style_defaults.MAX_CAPTION_LINES,
         maximum_characters=80,
     )
-    raw = make_captions(tokens, policy=policy)
+    raw = _monotonic_cues(make_captions(tokens, policy=policy), rate=rate)
     raw = tuple(
         ScaledCaptionCue(
             cue.text,
@@ -216,22 +248,23 @@ def paged_cues(
 def split_pages(cue: CaptionCue, pages: tuple[str, ...], *, rate: int) -> tuple[CaptionCue, ...]:
     """Consecutive pages over the cue's display time, each lasting in proportion to its length.
 
-    Page boundaries fall on the frame grid so every page owns at least one display frame (a
-    proportional split of a short cue could otherwise hide pages and delay the next caption).
-    A cue with fewer frames than pages runs on by one frame per missing page.
+    Page boundaries fall on the frame grid so every page owns at least one display frame. A cue
+    with fewer frames than pages keeps its whole text on one page: running it on would push every
+    following caption off its own frame, and that accumulated delay is refused downstream.
     """
     start, end = display_time(cue.start), display_time(cue.end)
     first = math.ceil(start * rate)
     natural = math.ceil(end * rate) - first
-    frames = max(natural, len(pages))
+    if natural < len(pages):
+        return (cue,)
+    frames = natural
     sizes = [len(page.replace("\n", "")) for page in pages]
     total, done, edges = sum(sizes), 0, [first]
     for index, size in enumerate(sizes[:-1]):
         done += size
         edge = first + round(frames * done / total)
         edges.append(min(max(edge, edges[-1] + 1), first + frames - (len(sizes) - 1 - index)))
-    last = end if natural >= len(pages) else Fraction(first + frames, rate)
-    times = [start, *(Fraction(edge, rate) for edge in edges[1:]), last]
+    times = [start, *(Fraction(edge, rate) for edge in edges[1:]), end]
     # The carried words lead the first page only, when it shows more than them.
     first_page = pages[0].replace("\n", "")
     carried = (
@@ -409,6 +442,7 @@ def run(
         settings["tokenSources"] = source_pins
     parts: list[dict[str, object]] = []
     failures: list[dict[str, object]] = []
+    refined: dict[int, tuple[caption_timing.SpokenToken, ...]] | None = None
     coverage_start: Fraction | None = None
     coverage_end = Fraction(0)
     for value in entries:
@@ -479,6 +513,10 @@ def run(
                 if long_executable is None
                 else partial(LongLineCaptionLayout, long_executable=long_executable)
             )
+            # A measurement directory without its part cannot be reused and would block
+            # the factory's exclusive create, so an aborted attempt is cleared here.
+            if not (output / f"part-{number:04d}.json").exists():
+                shutil.rmtree(output / f"metrics-{number:04d}", ignore_errors=True)
             native = factory(
                 executable=executable,
                 directory=output / f"metrics-{number:04d}",
@@ -498,12 +536,54 @@ def run(
                 else native
             )
             limited, clipped = limit_durations(tokens)
+            outcome: tuple[tuple[caption_timing.CaptionCue, ...], int, int] | None = None
+            error: ValueError | None = None
             try:
-                cues, hidden, widened = paged_cues(
+                outcome = paged_cues(
                     limited, layout=layout, rate=rate, duration=duration,
                     split_wide=split_wide, prefetch=style,
                 )  # fmt: skip
-            except ValueError as error:
+            except ValueError as raised:
+                error = raised
+                # The planner names the only legal remedy: measured finer alignment.
+                if token_sources is None and str(raised).startswith(
+                    "Native token exceeds display budget;"
+                ):
+                    if refined is None:
+                        # The workflow materializes the stage audio under its prepared inputs; a
+                        # direct run keeps the tempo candidate beside the output directory.
+                        audio = output / "prepared" / "tempo" / "candidate.wav"
+                        if not audio.is_file():
+                            audio = output.parent / "tempo" / "candidate.wav"
+                        refined = caption_ctc_refine.refine(
+                            directory,
+                            entries,
+                            rate,
+                            audio,
+                            output / "ctc-refine",
+                            checkout=Path(__file__).resolve().parents[2],
+                        )
+                        if refined is not None:
+                            pinned = output / "ctc-refine" / caption_ctc_refine.REFINED_NAME
+                            base_inputs[str(pinned.resolve())] = file_digest(pinned)
+                            all_inputs[str(pinned.resolve())] = file_digest(pinned)
+                    finer = None if refined is None else refined.get(number)
+                    if finer is not None:
+                        # A refined character the aligner could only place across a pause is a
+                        # sustained token, so it is capped like the native stream, not refused.
+                        finer, refined_clipped = limit_durations(finer)
+                        clipped = [*clipped, *refined_clipped]
+                        try:
+                            outcome = paged_cues(
+                                finer, layout=layout, rate=rate, duration=duration,
+                                split_wide=split_wide, prefetch=style, wrap_whole=True,
+                            )  # fmt: skip
+                            error = None
+                        except ValueError as retried:
+                            error = retried
+            if outcome is None:
+                if error is None:
+                    raise ReplayError("Paging produced neither cues nor a refusal")
                 if prefill:
                     continue
                 if not collect_layout_failures or not str(error).startswith(
@@ -512,7 +592,8 @@ def run(
                         "Native token timing is too coarse for focused captions",
                     )
                 ):
-                    raise
+                    # The captured refusal, not an active exception: re-raise it by name.
+                    raise error
                 failure_path = output / f"failure-{number:04d}.json"
                 save(
                     failure_path,
@@ -539,6 +620,7 @@ def run(
                 coverage_end = max(coverage_end, offset + duration)
                 print(f"FAILED_PAGING_SEGMENT {number}: {error}", flush=True)
                 continue
+            cues, hidden, widened = outcome
             pins = (
                 layout.verify_inputs()
                 | base_inputs

@@ -309,3 +309,16 @@ def test_a_unit_whose_token_lost_a_recognizer_loop_binds_no_source_support() -> 
         SpokenToken("ン", 1.0, 1.3, "u"),
     )
     IndivisibleFit(tokens, layout=Measurements(), maximum_height=None)
+
+
+def test_the_finest_alignment_wraps_a_token_it_keeps_whole() -> None:
+    """A token no alignment can split is wrapped, not refused, once refinement is exhausted."""
+    tokens = (SpokenToken("ふふふふふん", 0, 2.8, "u"),)
+    with pytest.raises(ValueError, match="Native token exceeds display budget"):
+        paged_cues(tokens, layout=Measurements(), rate=30, duration=Fraction(3))
+    cues, hidden, widened = paged_cues(
+        tokens, layout=Measurements(), rate=30, duration=Fraction(3), wrap_whole=True
+    )
+    assert hidden == widened == 0
+    assert "".join(cues[0].text.split()) == "ふふふふふん"
+    assert "\n" in cues[0].text
