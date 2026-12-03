@@ -376,6 +376,27 @@ def test_dense_independent_cues_do_not_accumulate_display_delay(rate: int) -> No
         fcp_measured.ensure_display_frames(captions, rate=rate, duration=Fraction(1))
 
 
+def test_dense_retained_cues_are_replanned_away_instead_of_delayed() -> None:
+    # Per-character onsets can outrun the frame grid. Every caption here extends the previous
+    # one, so the earlier ones can be reclaimed without losing text, where delaying would refuse.
+    text = "あいうえおかきくけこ"
+    captions = [
+        PositionedCue(CaptionCue(text[:size], size / 1000, (size + 1) / 1000), 540, 300)
+        for size in range(1, len(text) + 1)
+    ]
+    captions[-1] = PositionedCue(CaptionCue(text, 0.01, 0.5), 540, 300)
+
+    shown, _ = fcp_measured.ensure_display_frames(captions, rate=30, duration=Fraction(1))
+
+    # Frames are reclaimed, not accumulated: fewer captions, every one still showing more text
+    # than the last, and the full text survives to the end.
+    assert 1 <= len(shown) < len(captions)
+    assert shown[-1].cue.text == text
+    assert [item.cue.text for item in shown] == sorted(
+        (item.cue.text for item in shown), key=len
+    )
+
+
 def test_a_short_run_of_subframe_cues_moves_the_next_one_within_the_budget() -> None:
     captions = [
         PositionedCue(CaptionCue("first", 0.001, 0.002), 540, 300),

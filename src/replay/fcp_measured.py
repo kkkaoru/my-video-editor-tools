@@ -127,15 +127,23 @@ def drop_retained_hidden_prefixes(
     """
     kept: list[PositionedCue] = []
     for index, item in enumerate(captions):
-        following = captions[index + 1] if index + 1 < len(captions) else None
         visible = math.ceil(display_time(item.cue.end) * rate) > math.ceil(
             display_time(item.cue.start) * rate
         )
-        prefix = item.cue.text.replace("\n", "")
-        retained = following is not None and following.cue.text.replace("\n", "").startswith(prefix)
-        if visible or not retained:
+        if visible or not _retained(captions, index):
             kept.append(item)
     return kept, len(captions) - len(kept)
+
+
+def _retained(captions: list[PositionedCue], index: int) -> bool:
+    """Whether the next caption displays this one's text plus more."""
+    following = captions[index + 1] if index + 1 < len(captions) else None
+    return following is not None and _prefixes(captions[index].cue.text, following.cue.text)
+
+
+def _prefixes(earlier: str, later: str) -> bool:
+    """Whether ``later`` shows every character of ``earlier``."""
+    return later.replace("\n", "").startswith(earlier.replace("\n", ""))
 
 
 def ensure_display_frames(
@@ -145,31 +153,45 @@ def ensure_display_frames(
 
     A caption shown on no frame is extended to the end of its first frame, and a following
     caption's first display frame may move by at most ``DISPLAY_DELAY_FRAMES``. Denser independent
-    replacements must be replanned; delay must never accumulate silently.
-    Text, order and positions are unchanged.
+    replacements must be replanned; delay must never accumulate silently. An earlier caption this
+    one already extends is shown nowhere new, so it is dropped to reclaim its frames.
+    Text, order and positions are otherwise unchanged.
     """
     result: list[PositionedCue] = []
-    widened = 0
+    extended: list[bool] = []
     previous_end = Fraction(0)
     for item in captions:
         start = max(display_time(item.cue.start), previous_end)
-        end = display_time(item.cue.end)
         first = Fraction(math.ceil(start * rate), rate)
-        if end <= first:
-            end = min(first + Fraction(1, rate), duration)
-            widened += 1
         # The budget is in whole display frames, however close to a frame boundary the
         # recognized start falls.
-        if first * rate - math.ceil(display_time(item.cue.start) * rate) > DISPLAY_DELAY_FRAMES:
-            raise ValueError("Caption density exceeds the display-delay budget")
+        while first * rate - math.ceil(display_time(item.cue.start) * rate) > DISPLAY_DELAY_FRAMES:
+            if not result or not _prefixes(result[-1].cue.text, item.cue.text):
+                raise ValueError(
+                    "Caption density exceeds the display-delay budget: "
+                    f"{result[-1].cue.text!r} at {result[-1].cue.start} then "
+                    f"{item.cue.text!r} at {item.cue.start}"
+                    if result
+                    else "Caption density exceeds the display-delay budget"
+                )
+            result.pop()
+            extended.pop()
+            previous_end = display_time(result[-1].cue.end) if result else Fraction(0)
+            start = max(display_time(item.cue.start), previous_end)
+            first = Fraction(math.ceil(start * rate), rate)
+        end = display_time(item.cue.end)
+        widened = end <= first
+        if widened:
+            end = min(first + Fraction(1, rate), duration)
         if end > duration or end <= first or end <= start:
             raise ValueError("Caption has no frame support inside the declared duration")
         if start != display_time(item.cue.start) or end != display_time(item.cue.end):
             cue = replace(item.cue, start=float(start), end=float(end))
             item = replace(item, cue=cue)
         result.append(item)
+        extended.append(widened)
         previous_end = display_time(item.cue.end)
-    return result, widened
+    return result, sum(extended)
 
 
 def combine_measured_captions(

@@ -37,6 +37,7 @@ class TrackingPosition:
     time: Fraction
     x: float
     y: float
+    width: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
