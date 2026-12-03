@@ -162,6 +162,17 @@ def queue_names(queue: Path) -> list[str]:
     return names
 
 
+def queue_paused(queue: Path) -> bool:
+    """Whether the queue stops new launches (``recording_queue pause-all``).
+
+    The pause is the queue's, not a recording's state, so no per-recording line carries it: a
+    paused queue then reads exactly like a pipeline that never started, with no progress at all.
+    """
+    if not queue.is_file():
+        return False
+    return record(json.loads(queue.read_text(encoding="utf-8"))).get("paused") is True
+
+
 def runner_log(jobs: Path) -> Path:
     """The newest launch's tick log: each runner launch writes its own timestamped file."""
     found = sorted(jobs.glob("queue-runner*.log"), key=modified_time)
@@ -219,8 +230,31 @@ def finished(name: str, *, state: str, defaults: dict[str, object], checkout: Pa
     return len(finished_steps(steps)) >= len(STEPS)
 
 
+def downloading_names(captures: Path | None, queued: set[str]) -> list[str]:
+    """Captures still being fetched: the intake queues a recording only once its file is whole."""
+    if captures is None:
+        return []
+    found: list[str] = []
+    for path in sorted(captures.glob("*.json"), key=modified_time):
+        if path.stem in queued:
+            continue
+        try:
+            row = record(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            continue
+        if row.get("status") == "running":
+            found.append(path.stem)
+    return found
+
+
 def status_lines(
-    queue: Path, log: Path, *, jobs: Path, defaults: dict[str, object], checkout: Path
+    queue: Path,
+    log: Path,
+    *,
+    jobs: Path,
+    defaults: dict[str, object],
+    checkout: Path,
+    captures: Path | None = None,
 ) -> Iterator[str]:
     """One line per recording still to do: its state, finished steps and the steps left.
 
@@ -228,9 +262,11 @@ def status_lines(
     ``queued`` instead of missing until the runner's next tick; the tick only adds the state of
     the ones it has already seen. Finished recordings leave the list here, so no caller has to
     filter them again. A failed intake is a line too: it is why a recording the user asked for
-    is not in the list at all.
+    is not in the list at all. A capture still downloading is listed as ``downloading``, because
+    the intake queues it only after the file is whole and it would otherwise be invisible.
     """
     states = {str(row["recording"]): row for row in last_tick(log)}
+    paused = queue_paused(queue)
     for name in queue_names(queue):
         layout = pipelines.layout_of(name, defaults, checkout)
         done = [found[0] for found in finished_steps(layout.steps)]
@@ -245,17 +281,31 @@ def status_lines(
         estimate = finish_line(name, left, defaults=defaults, checkout=checkout, layout=layout)
         if estimate is not None:
             yield estimate
+        if paused:
+            yield "  queue: paused (no step is launched until resume)"
         yield from running_lines(name, defaults=defaults, checkout=checkout)
+    for name in downloading_names(captures, set(queue_names(queue))):
+        yield f"{name}: downloading, 0/{len(STEPS)} steps, last -, next {STEPS[0]}"
+        if paused:
+            yield "  queue: paused (no step is launched until resume)"
     failure = intake_failure(jobs)
     if failure is not None:
         yield failure
 
 
 def status_problems(
-    queue: Path, log: Path, *, jobs: Path, defaults: dict[str, object], checkout: Path
+    queue: Path,
+    log: Path,
+    *,
+    jobs: Path,
+    defaults: dict[str, object],
+    checkout: Path,
+    captures: Path | None = None,
 ) -> list[str]:
     """What the printed status gets wrong: a recording it hides, or a finished one it keeps."""
-    printed = list(status_lines(queue, log, jobs=jobs, defaults=defaults, checkout=checkout))
+    printed = list(
+        status_lines(queue, log, jobs=jobs, defaults=defaults, checkout=checkout, captures=captures)
+    )
     listed = {line.split(":", 1)[0] for line in printed if " steps, " in line}
     states = {str(row["recording"]): str(row["state"]) for row in last_tick(log)}
     wanted = [
@@ -265,6 +315,7 @@ def status_problems(
             name, state=states.get(name, "queued"), defaults=defaults, checkout=checkout
         )
     ]
+    wanted += downloading_names(captures, set(queue_names(queue)))
     problems = [
         f"{name} is queued but missing from the status list"
         for name in wanted
@@ -394,13 +445,23 @@ def main(argv: Sequence[str] | None = None, *, sleep: Callable[[float], None] = 
         log = runner_log(args.jobs)
         if args.status:
             for line in status_lines(
-                args.queue, log, jobs=intake, defaults=defaults, checkout=checkout
+                args.queue,
+                log,
+                jobs=intake,
+                defaults=defaults,
+                checkout=checkout,
+                captures=args.captures,
             ):
                 print(line)
         if not args.check:
             return 0
         problems = status_problems(
-            args.queue, log, jobs=intake, defaults=defaults, checkout=checkout
+            args.queue,
+            log,
+            jobs=intake,
+            defaults=defaults,
+            checkout=checkout,
+            captures=args.captures,
         )
         if args.captures is not None:
             problems += [

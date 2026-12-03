@@ -59,6 +59,7 @@ from types import FrameType
 from replay import caption_absence as absence
 from replay import media_analysis, packet_clock, video_config
 from replay import replay_cleanup_plan as cleanup_plan
+from replay import source_bust as busted
 from replay import source_comment_clean as comments
 from replay import source_stack as stacked
 from replay import source_vertical as vertical
@@ -584,21 +585,36 @@ def clear_partial_chunks(work: Path, media: Path) -> None:
 
 
 def laid_out(pipeline: Pipeline) -> Path:
-    """The source to compose, in the stack layout the recording asks for now."""
+    """The source to compose, in the stack or bust layout the recording asks for now."""
     edit_root, source = pipeline.path_of("editRoot"), pipeline.path_of("source")
     stack = stacked.intent(edit_root)
-    if stack is None:
+    if stack is not None:
+        return stacked.relaid(
+            stack,
+            source,
+            recomposed(pipeline, edit_root, vertical.DIRECTORY),
+            ffmpeg=pipeline.text("ffmpeg"),
+            ffprobe=pipeline.text("ffprobe"),
+        )
+    bust = busted.intent(edit_root)
+    if bust is None:
         return source
-    storage = load_config(edit_root).storage_root
-    if storage is None:
-        raise ReplayError("A stacked recording needs its storage root")
-    return stacked.relaid(
-        stack,
+    return busted.relaid(
+        bust,
         source,
-        storage.parent / vertical.DIRECTORY / edit_root.name,
+        recomposed(pipeline, edit_root, busted.DIRECTORY),
         ffmpeg=pipeline.text("ffmpeg"),
         ffprobe=pipeline.text("ffprobe"),
+        native=pipeline.text("native"),
     )
+
+
+def recomposed(pipeline: Pipeline, edit_root: Path, directory: str) -> Path:
+    """Where a layout's copies of this recording live, beside its storage root."""
+    storage = load_config(edit_root).storage_root
+    if storage is None:
+        raise ReplayError("A recomposed recording needs its storage root")
+    return storage.parent / directory / edit_root.name
 
 
 def cleanup(pipeline: Pipeline, run: Runner) -> dict[str, object]:
@@ -1000,7 +1016,15 @@ def recognized(pipeline: Pipeline, run: Runner, config: Path, prepared: Path, lo
     manifest.unlink(missing_ok=True)  # an interrupted publication left no labels
     arguments = [str(prepared / "mono.wav"), str(directory), str(pipeline_run), str(labels),
                  str(manifest)]  # fmt: skip
-    run(module(pipeline, "asr_context_streams", "publish", *arguments), log)
+    # Parakeet is the default engine; the whisper path stays selectable (``engine: turbo``) and is
+    # also what a replay without ``asrTiming`` gets, because parakeet's times come from that clock.
+    tools = timing_tools(pipeline.data)
+    if str(settings.get("engine") or "parakeet") == "parakeet" and tools is not None:
+        run(module(pipeline, "asr_context_streams", "publish-parakeet", *arguments,
+                   "--timing-binary", str(tools["binary"]),
+                   "--timing-model", str(tools["model"])), log)  # fmt: skip
+    else:
+        run(module(pipeline, "asr_context_streams", "publish", *arguments), log)
 
 
 def analysis(pipeline: Pipeline, _run: Runner) -> dict[str, object]:

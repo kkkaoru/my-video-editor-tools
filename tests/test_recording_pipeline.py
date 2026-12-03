@@ -787,6 +787,54 @@ def test_a_stacked_orientation_is_recomposed_between_the_decodable_and_lead_in_c
     )
 
 
+def test_a_bust_orientation_is_cut_out_between_the_decodable_and_lead_in_copies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The intake's measured window is what the recording is composed with, not a re-measurement."""
+    root = edit_root(tmp_path)
+    monkeypatch.undo()
+    (root / "video-config.json").write_text(
+        json.dumps({
+            "version": 1,
+            "orientation": {"aspect": [9, 16], "follow": "bust", "inset": [1400, 540, 520, 520]},
+        }),
+        encoding="utf-8",
+    )  # fmt: skip
+    calls: list[tuple[Path, Path, object, str]] = []
+
+    def prepared(
+        source: Path, directory: Path, inset: object, *, ffmpeg: str, ffprobe: str, native: str
+    ) -> Path:
+        calls.append((source, directory, inset, native))
+        return directory / source.name
+
+    class Config:
+        source = tmp_path / "source.mp4"
+        storage_root: Path | None = tmp_path / "deliveries/youtube-x"
+
+    monkeypatch.setattr(
+        "replay.source_decodable.prepared", lambda source, directory, **_k: directory / source.name
+    )
+    monkeypatch.setattr("replay.source_bust.prepared", prepared)
+    monkeypatch.setattr("replay.source_stack.prepared", lambda *_a, **_k: pytest.fail("stack"))
+    monkeypatch.setattr("replay.source_vertical.prepared", lambda *_a, **_k: pytest.fail("crop"))
+    monkeypatch.setattr("replay.source_lead_in.prepared", lambda source, *_a, **_k: source)
+    monkeypatch.setattr(pipeline, "load_config", lambda _root: Config)
+    monkeypatch.setattr(pipeline, "bind_source", lambda _r, _s: pytest.fail("rebound"))
+    data: dict[str, object] = {"ffmpeg": "/ffmpeg", "ffprobe": "/ffprobe", "native": "/n"}
+    assert pipeline.zero_origin_source(data, root) == (
+        tmp_path / "deliveries/source-bust/replay-42/source.mp4"
+    )
+    assert calls == [
+        (
+            tmp_path / "deliveries/source-decodable/replay-42/source.mp4",
+            tmp_path / "deliveries/source-bust/replay-42",
+            (1400, 540, 520, 520),
+            "/n",
+        )
+    ]
+
+
 def test_named_overlays_are_filled_in_the_decodable_copy_before_the_lead_in(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1288,3 +1336,43 @@ def test_a_speech_edit_of_a_recording_published_before_its_ladder_binds_what_exi
     (layout.steps / "clips.json").unlink()
     with pytest.raises(ReplayError, match="step has not passed; speech-edit waits for it"):
         recording_steps.inputs(loaded, "speech-edit", pipeline.graph_of("speech-edit"))
+
+
+def test_a_step_waits_for_a_volume_that_went_away_and_comes_back(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    before = {"/Volumes/m.2-ssd": volume_events.Volume("uuid-1", 7)}
+    away = {"before": before, "now": {}}
+    waits: list[dict[str, volume_events.Volume]] = []
+
+    def current() -> dict[str, volume_events.Volume]:
+        return away["now"]
+
+    def wait(snapshot: dict[str, volume_events.Volume]) -> str | None:
+        waits.append(snapshot)
+        away["now"] = before
+        return None
+
+    pipeline.wait_for_volumes("youtube-encode", before, current=current, wait=wait)
+    assert waits == [before]
+    out = capsys.readouterr().out
+    assert "waiting for it" in out
+    assert "the volume is back" in out
+
+
+def test_a_step_refuses_when_the_volume_never_returns() -> None:
+    before = {"/Volumes/m.2-ssd": volume_events.Volume("uuid-1", 7)}
+    with pytest.raises(StageError, match="did not return"):
+        pipeline.wait_for_volumes(
+            "youtube-encode", before, current=dict, wait=lambda _snapshot: "away"
+        )
+
+
+def test_a_step_runs_at_once_when_every_volume_is_still_there() -> None:
+    before = {"/Volumes/m.2-ssd": volume_events.Volume("uuid-1", 7)}
+    pipeline.wait_for_volumes(
+        "youtube-encode",
+        before,
+        current=lambda: before,
+        wait=lambda _snapshot: pytest.fail("waited although every volume was mounted"),
+    )

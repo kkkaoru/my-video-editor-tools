@@ -65,7 +65,7 @@ def test_external_workflow_check_rejects_state_overlapping_outputs(fixture: "Fix
         timeout=20,
     )
     assert result.returncode != 0
-    assert result.stderr == "Workflow stopped (StageError); inspect its private state.\n"
+    assert result.stderr.startswith("Workflow stopped (StageError): ")
     assert not (fixture.work / "state").exists()
 
 

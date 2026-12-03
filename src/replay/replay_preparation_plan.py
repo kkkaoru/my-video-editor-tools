@@ -43,7 +43,13 @@ MAX_INPUTS = 220
 TOOL_NAMES = frozenset({"python", "ffmpeg", "ffprobe", "env"})
 # A derived source (re-encoded for native decoding, given a lead-in) records its origin.
 # source_decodable, source_vertical (a 9:16 crop) and source_lead_in, in pipeline order.
-DERIVATION_RECORDS = ("decodable.json", "vertical.json", "lead-in.json", "overlay-clean.json")
+DERIVATION_RECORDS = (
+    "decodable.json",
+    "vertical.json",
+    "lead-in.json",
+    "overlay-clean.json",
+    "bust.json",
+)
 SETTINGS_FIELDS = frozenset(
     {"version", "tools", "hfHome", "device", "clockTimeoutSeconds", "separationTimeoutSeconds"}
 )

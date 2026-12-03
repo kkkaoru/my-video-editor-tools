@@ -207,6 +207,30 @@ def test_the_status_lists_a_recording_queued_since_the_runner_last_ticked(
     assert [line for line in out if " steps, " in line][1].startswith("7: running, 0/")
 
 
+def test_a_paused_queue_names_the_pause_instead_of_showing_no_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The queue's pause stops every launch: without its own line, its rows read as stalled."""
+    values = setup(tmp_path, monkeypatch, [{"recording": "7", "state": "ready"}])
+    monkeypatch.setattr(pipelines, "load_defaults", lambda _path: values["defaults"])
+    monkeypatch.setattr(recording_progress, "running_steps", lambda *_a, **_k: [])
+    monkeypatch.chdir(tmp_path)
+    arguments = ["--queue", "q.json", "--defaults", "d.json", "--jobs", "jobs", "--status"]
+    (tmp_path / "q.json").write_text(
+        json.dumps({"version": 1, "slots": 1, "paused": True, "recordings": ["7"]}),
+        encoding="utf-8",
+    )
+    assert watch.main(arguments) == 0
+    printed = capsys.readouterr().out.splitlines()
+    assert "  queue: paused (no step is launched until resume)" in printed
+    (tmp_path / "q.json").write_text(
+        json.dumps({"version": 1, "slots": 1, "paused": False, "recordings": ["7"]}),
+        encoding="utf-8",
+    )
+    assert watch.main(arguments) == 0
+    assert "paused" not in capsys.readouterr().out
+
+
 def test_a_done_recording_is_not_in_the_status_list(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -311,3 +335,30 @@ def test_the_check_names_a_hidden_recording_and_a_finished_one_still_listed(
     assert "8 is queued but missing from the status list" in out
     assert "7 finished but is still in the status list" in out
     assert out.endswith("status check: 2 problem(s)\n")
+
+
+def test_a_capture_still_downloading_is_listed_before_its_intake_queues_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The intake queues a recording only once its file is whole, so a download has no row."""
+    values = setup(tmp_path, monkeypatch, [])
+    captures = tmp_path / "captures"
+    captures.mkdir()
+    (captures / "9.json").write_text(json.dumps({"status": "running"}), encoding="utf-8")
+    (captures / "8.json").write_text(json.dumps({"status": "complete"}), encoding="utf-8")
+    monkeypatch.setattr(pipelines, "load_defaults", lambda _path: values["defaults"])
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "q.json").write_text(json.dumps({"recordings": []}), encoding="utf-8")
+    arguments = ["--queue", "q.json", "--defaults", "d.json", "--jobs", "jobs",
+                 "--captures", "captures", "--status"]  # fmt: skip
+    assert watch.main(arguments) == 0
+    printed = [line for line in capsys.readouterr().out.splitlines() if " steps, " in line]
+    assert printed == [f"9: downloading, 0/{len(watch.STEPS)} steps, last -, next {watch.STEPS[0]}"]
+    # The check must not call that row a finished recording still in the list.
+    assert watch.main([*arguments[:-1], "--check"]) == 0, capsys.readouterr().out
+    # Once the intake queues it, the queue row is the only one.
+    (tmp_path / "q.json").write_text(json.dumps({"recordings": ["9"]}), encoding="utf-8")
+    assert watch.main(arguments) == 0
+    printed = [line for line in capsys.readouterr().out.splitlines() if " steps, " in line]
+    assert printed[0].startswith("9: queued, 0/")
+    assert len(printed) == 1

@@ -46,7 +46,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime
@@ -72,6 +72,7 @@ from replay import recording_priority as priority
 from replay import recording_retirement as retirement
 from replay import recording_steps as steps
 from replay import recording_viewer_steps as viewer
+from replay import source_bust as busted
 from replay import source_decodable as decodable
 from replay import source_lead_in as lead_in
 from replay import source_overlay_clean as overlays
@@ -402,11 +403,20 @@ def zero_origin_source(defaults: dict[str, object], edit_root: Path) -> Path:
         )  # fmt: skip
     aspect = vertical.intent(edit_root)
     panels = stacked.intent(edit_root)
-    if aspect is None and panels is None:
+    bust = None if (aspect is not None or panels is not None) else busted.intent(edit_root)
+    if aspect is None and panels is None and bust is None:
         aspect = portrait_crop(edit_root, readable, tools["ffprobe"])
     directory = config.storage_root.parent / vertical.DIRECTORY / edit_root.name
     if panels is not None:
         framed = stacked.prepared(readable, directory, panels, **tools)
+    elif bust is not None:
+        framed = busted.prepared(
+            readable,
+            config.storage_root.parent / busted.DIRECTORY / edit_root.name,
+            bust,
+            **tools,
+            native=str(defaults["native"]),
+        )
     elif aspect is not None:
         framed = vertical.prepared(
             readable,
@@ -652,6 +662,23 @@ def published_evidence(pipeline: steps.Pipeline) -> set[Path]:
     return retirement.named(retirement.evidence_files(pipeline, storage))
 
 
+def wait_for_volumes(
+    step: str,
+    before: volume_events.Snapshot,
+    *,
+    current: Callable[[], volume_events.Snapshot] = volume_events.snapshot,
+    wait: Callable[[volume_events.Snapshot], str | None] = volume_events.await_return,
+) -> None:
+    """Wait, bounded, for a volume this run found to be mounted again before ``step`` starts."""
+    if not volume_events.detached(before, current()):
+        return
+    print(f"{step}: a volume this run found is away; waiting for it", flush=True)
+    reason = wait(before)
+    if reason is not None:
+        raise StageError(f"{step} needs a volume that did not return: {reason}")
+    print(f"{step}: the volume is back", flush=True)
+
+
 def stage_of(layout: Layout, python: str, name: str) -> Stage:
     receipts = [layout.steps / f"{parent}.json" for parent in DEPENDENCIES[name]]
     owner = "recording_caption_steps" if name in captions.STEPS else "recording_steps"
@@ -703,10 +730,14 @@ def run(
             print(f"forced: removed {item['path']} ({item['bytes']} bytes)", flush=True)
         python = str(defaults["python"])
         stages = tuple(stage_of(layout, python, name) for name in names)
+        # The volumes this run found: a step that starts while one of them is away waits for it to
+        # come back rather than failing on a file that is only unreachable for the moment.
+        volumes_at_start = volume_events.snapshot()
 
         def execute(stage: Stage, _state: Path) -> Result:
             if stage.name in skipped:
                 return "skipped"
+            wait_for_volumes(stage.name, volumes_at_start)
             if steps.finished(pipeline, stage.name, graph_of(stage.name)):
                 return "reused"
             logs = layout.steps / "logs"

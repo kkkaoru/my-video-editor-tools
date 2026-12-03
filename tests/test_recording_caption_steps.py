@@ -1,5 +1,6 @@
 """Caption steps rebind the reference plans, call the producers in order and reset on force."""
 
+import hashlib
 import json
 import time
 import wave
@@ -583,6 +584,34 @@ def test_a_missing_closure_file_is_refused(tmp_path: Path) -> None:
     (tmp_path / "c.json").write_text('{"inputs": {"/missing.py": "0"}}', encoding="utf-8")
     with pytest.raises(ReplayError, match="missing"):
         captions.refreshed_closure(tmp_path / "c.json", tmp_path / "out.json")
+
+
+def test_a_swept_closure_reference_is_restored_from_its_relocation(tmp_path: Path) -> None:
+    # The reference lived in a scratch directory that cleanup swept; the step read it by path and
+    # died minutes later with a bare FileNotFoundError. It is now restored like every other pin.
+    moved = tmp_path / "moved" / "CODE-CLOSURE-v2.json"
+    moved.parent.mkdir()
+    moved.write_text('{"inputs": {}}', encoding="utf-8")
+    table = tmp_path / "RELOCATED.tsv"
+    table.write_text(
+        "name\told_path\tnew_path\tfiles\tbytes\tmoved_at\n"
+        f"swept\t{tmp_path / 'old'}\t{tmp_path / 'moved'}\t1\t16\t2026-10-16T21:16:00\n",
+        encoding="utf-8",
+    )
+    entry: dict[str, object] = {
+        "path": str(tmp_path / "old" / "CODE-CLOSURE-v2.json"),
+        "sha256": hashlib.sha256(moved.read_bytes()).hexdigest(),
+    }
+    assert captions.restored_reference(entry, table) == tmp_path / "old" / "CODE-CLOSURE-v2.json"
+    assert (tmp_path / "old" / "CODE-CLOSURE-v2.json").read_bytes() == moved.read_bytes()
+
+
+def test_a_closure_reference_that_was_not_relocated_names_itself(tmp_path: Path) -> None:
+    table = tmp_path / "RELOCATED.tsv"
+    table.write_text("name\told_path\tnew_path\tfiles\tbytes\tmoved_at\n", encoding="utf-8")
+    entry: dict[str, object] = {"path": str(tmp_path / "gone.json"), "sha256": "0" * 64}
+    with pytest.raises(ReplayError, match="gone.json"):
+        captions.restored_reference(entry, table)
 
 
 def test_the_cli_runs_one_caption_step(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1791,7 +1820,10 @@ def test_the_separated_bed_is_cut_to_the_delivery_beside_it(tmp_path: Path) -> N
     cuts.write_text(
         json.dumps(
             {"fps": 30, "sourceFrames": 300,
-             "cuts": [{"source_start_frame": 30, "source_end_frame": 60}]}
+             "cuts": [
+                 {"source_start_frame": 0, "source_end_frame": 120, "output_start_frame": 0},
+                 {"source_start_frame": 150, "source_end_frame": 300, "output_start_frame": 120},
+             ]}
         ),
         encoding="utf-8",
     )  # fmt: skip
@@ -1801,11 +1833,45 @@ def test_the_separated_bed_is_cut_to_the_delivery_beside_it(tmp_path: Path) -> N
         commands.append(command)
         Path(command[-1]).write_bytes(b"cut")
 
-    assert captions.kept_spans(json.loads(cuts.read_text(encoding="utf-8"))) == [(0, 30), (60, 300)]
+    # The plan's rows are what survives, not the gaps between them (youtube-nq7rRvTu82Q).
+    assert captions.kept_spans(json.loads(cuts.read_text(encoding="utf-8"))) == [
+        (0, 120),
+        (150, 300),
+    ]
     assert captions.bed_sidecar(pipeline, run, movie) == movie.with_name("d-review.bgm.m4a")
     assert commands[0][commands[0].index("-filter_complex") + 1] == (
-        "[0:a]asplit=2[s0][s1];[s0]atrim=0.000000:1.000000,asetpts=PTS-STARTPTS[a0];"
-        "[s1]atrim=2.000000:10.000000,asetpts=PTS-STARTPTS[a1];[a0][a1]concat=n=2:v=0:a=1[out]"
+        "[0:a]asplit=2[s0][s1];[s0]atrim=0.000000:4.000000,asetpts=PTS-STARTPTS[a0];"
+        "[s1]atrim=5.000000:10.000000,asetpts=PTS-STARTPTS[a1];[a0][a1]concat=n=2:v=0:a=1[out]"
+    )
+
+
+def test_a_plan_that_keeps_the_whole_source_beds_the_whole_delivery(tmp_path: Path) -> None:
+    """The nq7 shape: one span covering the source must not bed only its 17 s remainder."""
+    pipeline = steps.load(configure(tmp_path))
+    movie = tmp_path / "storage/delivery/d-review.mp4"
+    movie.parent.mkdir(parents=True)
+    (pipeline.work / "separation-v1").mkdir(parents=True, exist_ok=True)
+    (pipeline.work / "separation-v1/bgm.m4a").write_bytes(b"bed")
+    (pipeline.work / "cut-plan-v1").mkdir(exist_ok=True)
+    cuts = pipeline.work / "cut-plan-v1/supported-cuts.json"
+    cuts.write_text(
+        json.dumps(
+            {"fps": 30, "sourceFrames": 216684,
+             "cuts": [{"source_start_frame": 0, "source_end_frame": 216163}]}
+        ),
+        encoding="utf-8",
+    )  # fmt: skip
+    commands: list[Sequence[str]] = []
+
+    def run(command: Sequence[str], _log: Path) -> None:
+        commands.append(command)
+        Path(command[-1]).write_bytes(b"cut")
+
+    assert captions.kept_spans(json.loads(cuts.read_text(encoding="utf-8"))) == [(0, 216163)]
+    captions.bed_sidecar(pipeline, run, movie)
+    assert commands[0][commands[0].index("-filter_complex") + 1] == (
+        "[0:a]asplit=1[s0];[s0]atrim=0.000000:7205.433333,asetpts=PTS-STARTPTS[a0];"
+        "[a0]concat=n=1:v=0:a=1[out]"
     )
 
 
@@ -2040,11 +2106,12 @@ def test_a_multi_speaker_config_diarizes_once_and_takes_the_speakers_plan(
     plan = {"version": 1, "titles": [], "burned": False}
     assert captions.speaker_plan(pipeline, run, plan)["version"] == 2
     assert captions.speaker_plan(pipeline, run, plan)["version"] == 2
-    # One diarization for both calls, on the prepared mono, and the cuts as inclusive frames.
+    # One diarization for both calls, on the prepared mono, and the removed spans as inclusive
+    # frames: the delivery keeps source frames 30-59 of 300, so 0-29 and 60-299 were removed.
     assert len(commands) == 1
     assert commands[0][3] == "replay.speaker_turns"
     assert str(mono) in commands[0]
-    assert [cuts for _, cuts in seen] == [((30, 59),), ((30, 59),)]
+    assert [cuts for _, cuts in seen] == [((0, 29), (60, 299)), ((0, 29), (60, 299))]
 
 
 def test_one_speaker_keeps_the_single_speaker_plan_without_diarizing(

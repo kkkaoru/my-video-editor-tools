@@ -497,6 +497,18 @@ def running_copy(name: str) -> str:
     return name
 
 
+def restored_reference(entry: dict[str, object], table: Path) -> Path:
+    """A pinned reference made present again from its relocation before it is read.
+
+    Every other pinned input goes through ``restore`` (``paging_config``); the code closure is
+    read by path, so a reference swept from a scratch directory failed the step minutes later as
+    a bare FileNotFoundError instead of naming the reference.
+    """
+    path = Path(str(entry["path"]))
+    restore(path, str(entry["sha256"]), table)
+    return path
+
+
 def refreshed_closure(reference: Path, output: Path) -> Path:
     """The reference closure's files plus the line-limit entry point, with current digests."""
     files = [*map(running_copy, record(read_json(reference).get("inputs"))), *entry_modules()]
@@ -602,7 +614,10 @@ def paging(pipeline: Pipeline, run: Runner) -> dict[str, object]:
             else PORTRAIT_FRAME,
         )
         closure = refreshed_closure(
-            Path(str(record(reference["codeClosure"])["path"])), root / "CODE-CLOSURE.json"
+            restored_reference(
+                record(reference["codeClosure"]), Path(str(captions.data["relocations"]))
+            ),
+            root / "CODE-CLOSURE.json",
         )
         value = paging_config(
             pipeline, captions, closure, cuts / "supported-cuts.json", cuts / "native-config.json"
@@ -1178,7 +1193,8 @@ def speaker_plan(pipeline: Pipeline, run: Runner, plan: dict[str, object]) -> di
     a diarization that hears one voice keeps the single-speaker plan.
     """
     root = pipeline.path_of("editRoot")
-    count = record(video_config.value(root, "speakers", {"count": 1})).get("count", 1)
+    speakers = record(video_config.value(root, "speakers", {"count": 1}))
+    count = speakers.get("count", 1)
     if type(count) is not int or count < caption_plan.SPEAKERS_VERSION:
         return plan
     diarization = pipeline.work / DIARIZATION
@@ -1188,13 +1204,28 @@ def speaker_plan(pipeline: Pipeline, run: Runner, plan: dict[str, object]) -> di
             pipeline.logs / "diarization.log",
         )
     cuts = record(read_json(pipeline.work / "cut-plan-v1" / "supported-cuts.json"))
-    removed = tuple(
-        (int(str(row["source_start_frame"])), int(str(row["source_end_frame"])) - 1)
+    # The diarization is on the source clock: a delivery frame is its source frame plus the
+    # frames the plan removed, which is every span the retained cuts leave out.
+    kept = [
+        (int(str(row["source_start_frame"])), int(str(row["source_end_frame"])))
         for row in map(record, caption_plan.rows_of(cuts["cuts"]))
+    ]
+    total = int(str(cuts.get("sourceFrames", 0)))
+    removed = tuple(
+        (start, end - 1)
+        for start, end in zip(
+            [0, *(last for _, last in kept)],
+            [*(first for first, _ in kept), total],
+            strict=True,
+        )
+        if end > start
     )
-    recoloured = speaker_caption_plan.recoloured(
-        plan, speaker_reconcile.load_diarization(diarization), removed
-    )
+    segments = speaker_reconcile.load_diarization(diarization)
+    roster = speakers.get("roster")
+    if isinstance(roster, list) and roster:
+        # A roster names each speaker and its colour, so a voice is its person and not a lane.
+        return speaker_caption_plan.rostered(plan, segments, removed, roster) or plan
+    recoloured = speaker_caption_plan.recoloured(plan, segments, removed)
     return plan if recoloured is None else recoloured
 
 
@@ -1235,7 +1266,12 @@ def caption_plan_step(pipeline: Pipeline, run: Runner) -> dict[str, object]:
 
 
 def kept_spans(plan: Mapping[str, object]) -> list[tuple[int, int]]:
-    """The source frames a delivery keeps: everything its cut plan does not cut."""
+    """The source frames a delivery keeps: its cut plan's supported spans, in order.
+
+    ``supported-cuts.json``'s rows are what survives the quiet analysis (the removed frames are
+    listed under ``audioSupport.removedFrames``), so the rows are the kept spans, not the gaps
+    between them. Reading them as cuts made every bed hold only the audio the delivery dropped.
+    """
     total = int(str(plan["sourceFrames"]))
     spans: list[tuple[int, int]] = []
     at = 0
@@ -1243,11 +1279,8 @@ def kept_spans(plan: Mapping[str, object]) -> list[tuple[int, int]]:
         start, end = int(str(row["source_start_frame"])), int(str(row["source_end_frame"]))
         if not at <= start <= end <= total:
             raise ReplayError(f"The cut plan's {start}-{end} is outside the {total} source frames")
-        if start > at:
-            spans.append((at, start))
+        spans.append((start, end))
         at = end
-    if at < total:
-        spans.append((at, total))
     return spans
 
 
