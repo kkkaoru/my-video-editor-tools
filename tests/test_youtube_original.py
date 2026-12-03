@@ -6,7 +6,14 @@ from pathlib import Path
 import pytest
 
 from replay.core import ReplayError
-from replay.youtube_original import audio_formats, download_verified, expected_duration, main
+from replay.youtube_original import (
+    audio_formats,
+    check_durations,
+    download_verified,
+    expected_duration,
+    main,
+    processed,
+)
 
 URL = "https://www.youtube.com/watch?v=abcdefghijk"
 STEM = "2024-01-01_09-00-00_JST_youtube-abcdefghijk"
@@ -520,3 +527,46 @@ def test_a_verified_provisional_staging_keeps_its_recorded_audio_format(
         "streams": {"video": 5525.1, "audio": 5525.0},
         "audio_format": "139",
     }
+
+
+def test_a_full_ladder_is_processed_while_the_label_still_says_post_live() -> None:
+    """Measured on tigqkdnOnIY: post_live, yet 963 fragments at 1080p in three codecs."""
+    metadata = {
+        "live_status": "post_live",
+        "duration": 4920.0,
+        "formats": [
+            {"vcodec": "avc1.6400", "height": 1080, "fragments": [{}]},
+            {"vcodec": "vp9", "height": 1080, "fragments": [{}]},
+            {"vcodec": "avc1.4D40", "height": 720, "fragments": [{}]},
+            {"vcodec": "vp9", "height": 480, "fragments": [{}]},
+            {"vcodec": "none", "acodec": "mp4a.40.2", "fragments": [{}]},
+        ],
+    }
+    assert processed(metadata) is True
+
+
+def test_a_single_provisional_stream_is_not_processed() -> None:
+    """One stream without fragments is what a processing archive looks like; keep waiting."""
+    single = {
+        "live_status": "post_live",
+        "duration": 4920.0,
+        "formats": [{"vcodec": "avc1.4D40", "height": 720, "fragments": None}],
+    }
+    assert processed(single) is False
+    assert processed({"live_status": "post_live"}) is False
+
+
+def test_streams_ending_together_are_complete_though_the_metadata_is_longer() -> None:
+    """Measured on tigqkdnOnIY: 4920 s reported, every stream ends at 4791.267 s."""
+    check_durations({"video": 4791.266667, "audio": 4791.275102}, 4920.0, provisional=False)
+
+
+def test_a_processed_archive_whose_streams_disagree_still_fails() -> None:
+    """A truncated fetch cuts video and audio at different points, so they stop agreeing."""
+    with pytest.raises(ReplayError, match="the archive is incomplete"):
+        check_durations({"video": 4700.0, "audio": 4791.0}, 4920.0, provisional=False)
+
+
+def test_a_processed_archive_longer_than_the_metadata_still_fails() -> None:
+    with pytest.raises(ReplayError, match="the archive is incomplete"):
+        check_durations({"video": 4930.0, "audio": 4930.0}, 4920.0, provisional=False)

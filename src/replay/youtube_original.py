@@ -123,10 +123,23 @@ def audio_holes(ffprobe: Path, media: Path) -> list[float]:
 
 
 def check_durations(durations: dict[str, float], duration: float, *, provisional: bool) -> None:
-    """A processed archive matches the metadata; a provisional one may only fall short."""
+    """A processed archive matches the metadata; a provisional one may only fall short.
+
+    YouTube's ``duration`` can be the broadcast window rather than the length of the archive it
+    serves (measured on tigqkdnOnIY: every stream ends at 4791.267 s while the field says 4920 s,
+    and the live join and the processed ladder both stop at the same millisecond). Independent
+    video and audio streams cannot both be truncated at the same millisecond, so their agreement
+    is the completeness measurement; the metadata only bounds the upper side. A truncated fetch is
+    caught where it happens rather than here: ``_yt_dlp`` passes --no-skip-unavailable-fragments,
+    so an incomplete fragment set fails the download instead of shortening it uniformly.
+    """
+    ends = tuple(durations.values())
+    together = len(ends) > 1 and max(ends) - min(ends) <= TOLERANCE_SECONDS
     for kind, seconds in durations.items():
         too_short = seconds < duration - TOLERANCE_SECONDS
-        if not 0 < seconds <= duration + TOLERANCE_SECONDS or (too_short and not provisional):
+        if not 0 < seconds <= duration + TOLERANCE_SECONDS or (
+            too_short and not provisional and not together
+        ):
             raise ReplayError(
                 f"Downloaded {kind} lasts {seconds:.3f}s, YouTube reports {duration:.0f}s;"
                 " the archive is incomplete"
@@ -139,6 +152,29 @@ def is_provisional(directory: Path) -> bool:
     except (OSError, ValueError):
         return False
     return isinstance(evidence, dict) and evidence.get("provisional") is True
+
+
+def processed(metadata: object) -> bool:
+    """Whether YouTube already serves the finished ladder, whatever its status label says.
+
+    A processing archive exposes one provisional stream; the finished one exposes several heights
+    in more than one codec, each carrying its fragments. The label lags behind that (measured on
+    ``tigqkdnOnIY``: ``post_live`` with 963 fragments at 1080p), and waiting on the label alone
+    keeps a short provisional original in place indefinitely.
+    """
+    raw = record(metadata).get("formats")
+    if not isinstance(raw, list):
+        return False
+    video = [
+        item
+        for item in raw
+        if isinstance(item, dict)
+        and item.get("vcodec") not in (None, "none")
+        and item.get("height")
+    ]
+    heights = {item.get("height") for item in video}
+    codecs = {item.get("vcodec") for item in video}
+    return len(heights) >= 3 and len(codecs) >= 2 and all(item.get("fragments") for item in video)
 
 
 def fetch(
@@ -281,7 +317,7 @@ def download_verified(
         stem = source_stem(video_id, metadata)
         channel = channel_record(metadata)
         status, duration = expected_duration(metadata)
-        provisional = status == PROCESSING
+        provisional = status == PROCESSING and not processed(metadata)
         directory = root / stem
         if existing and (provisional or existing != (directory,)):
             raise ReplayError("A provisional original waits for YouTube's processed archive")

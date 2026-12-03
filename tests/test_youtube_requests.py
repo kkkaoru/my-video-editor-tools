@@ -67,6 +67,8 @@ def test_a_stopped_runner_restarts_over_its_previous_job_files(project: Path) ->
         "-m replay.volume_resume --volume /Volumes/m.2-ssd -- .venv/bin/python"
         " -m replay.youtube_intake"
         " --queue edits/work/recording-pipeline/requested-youtube-queue.json"
+        " --defaults edits/work/recording-pipeline/DEFAULTS-v1.json"
+        " --jobs edits/work/youtube-intake"
         " --root /Volumes/m.2-ssd/movie/youtube --ffmpeg-directory /ffmpeg-full/bin"
         " https://www.youtube.com/watch?v=abcdefghijk",
     ]
@@ -81,6 +83,8 @@ def test_a_ticking_runner_and_relief_are_left_alone(project: Path) -> None:
         "-m replay.volume_resume --volume /Volumes/m.2-ssd -- .venv/bin/python"
         " -m replay.youtube_intake"
         " --queue edits/work/recording-pipeline/requested-youtube-queue.json"
+        " --defaults edits/work/recording-pipeline/DEFAULTS-v1.json"
+        " --jobs edits/work/youtube-intake"
         " --root /Volumes/m.2-ssd/movie/youtube --ffmpeg-directory /ffmpeg-full/bin"
         " https://www.youtube.com/watch?v=abcdefghijk",
     ]

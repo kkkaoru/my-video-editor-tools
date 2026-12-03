@@ -11,7 +11,7 @@ queue=edits/work/recording-pipeline/requested-youtube-queue.json
 defaults=edits/work/recording-pipeline/DEFAULTS-v1.json
 export PATH="$repo/.venv/bin:$PATH" PYTHONPATH=src
 mkdir -p "$jobs"
-watching=(.venv/bin/python -m replay.recording_watch --queue "$queue" --defaults "$defaults" --jobs "$jobs")
+watching=(.venv/bin/python -m replay.recording_watch --queue "$queue" --defaults "$defaults" --jobs "$jobs" --captures "$jobs/captures")
 case "${1:-}" in
   status) exec "${watching[@]}" --status ;;
   watch) exec "${watching[@]}" --until-event ;;
@@ -33,8 +33,26 @@ if ! pgrep -f "^.venv/bin/python -m replay.disk_relief --apply --watch" >/dev/nu
   bash scripts/tmux-job.sh edits/work/disk-relief "watch-$(date +%Y%m%d%H%M%S)" \
     .venv/bin/python -m replay.disk_relief --apply --watch
 fi
+# One intake per video: a second one waits on the acquisition lock and then stops with the
+# original already present, so it is refused here (another URL still gets its own job).
+launch=()
+for arg in "$@"; do
+  case "$arg" in
+    -*) launch+=("$arg") ;;
+    *)
+      id="${arg##*v=}"
+      if [[ "$id" != "$arg" ]] && pgrep -f "replay.youtube_intake .*v=$id( |\$)" >/dev/null; then
+        echo "youtube-$id: an intake is already running"
+      else
+        launch+=("$arg")
+      fi
+      ;;
+  esac
+done
+[[ ${#launch[@]} -gt 0 ]] || exit 0
 bash scripts/tmux-job.sh "$jobs" "intake-$(date +%Y%m%d%H%M%S)" \
   .venv/bin/python -m replay.volume_resume --volume /Volumes/m.2-ssd -- \
-  .venv/bin/python -m replay.youtube_intake --queue "$queue" \
-  --root /Volumes/m.2-ssd/movie/youtube --ffmpeg-directory "$(brew --prefix ffmpeg-full)/bin" "$@"
+  .venv/bin/python -m replay.youtube_intake --queue "$queue" --defaults "$defaults" \
+  --jobs "$jobs" --root /Volumes/m.2-ssd/movie/youtube --ffmpeg-directory "$(brew --prefix ffmpeg-full)/bin" \
+  "${launch[@]}"
 echo "watch with: scripts/youtube-requests.sh watch"

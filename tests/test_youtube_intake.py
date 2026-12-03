@@ -7,7 +7,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from replay import edit_completion, video_config, youtube_intake, youtube_original
+from replay import (
+    character_bust,
+    edit_completion,
+    video_config,
+    youtube_intake,
+    youtube_original,
+)
 from replay.core import ReplayError
 
 URL = "https://www.youtube.com/watch?v=abcdefghijk"
@@ -236,6 +242,140 @@ def test_settings_follow_the_measured_frame(
     video_config.validated(settings)  # raises when the settings are not valid
 
 
+def test_the_bust_window_is_measured_with_the_pipelines_own_detector(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The intake measures with the pinned checkpoint the pipeline runs, not its own guess."""
+    defaults = tmp_path / "DEFAULTS-v1.json"
+    defaults.write_text(
+        json.dumps({
+            "yolo": {
+                "weights": "edits/models/yolo/avatar-face-caption-v2.pt",
+                "sha256": "a" * 64,
+                "configDirectory": "edits/models/yolo/config",
+            }
+        }),
+        encoding="utf-8",
+    )  # fmt: skip
+    movie = original(tmp_path, provisional=False)
+    calls: list[dict[str, object]] = []
+
+    def measured(source: Path, **options: object) -> object:
+        calls.append({"source": source, **options})
+        return SimpleNamespace(window=(1400, 540, 520, 520))
+
+    monkeypatch.setattr(character_bust, "measured", measured)
+    window = youtube_intake.bust_window(
+        movie,
+        defaults=defaults,
+        ffmpeg_directory=tmp_path / "bin",
+        checkout=tmp_path,
+    )()
+    assert window == (1400, 540, 520, 520)
+    assert calls[0]["source"] == movie
+    assert calls[0]["ffmpeg"] == str(tmp_path / "bin/ffmpeg")
+    assert calls[0]["ffprobe"] == str(tmp_path / "bin/ffprobe")
+    assert calls[0]["weights"] == Path("edits/models/yolo/avatar-face-caption-v2.pt")
+    assert calls[0]["weights_sha256"] == "a" * 64
+    assert calls[0]["config_directory"] == Path("edits/models/yolo/config")
+    assert calls[0]["work"] == tmp_path / "edits"
+
+
+def test_a_bust_intake_writes_the_measured_window_into_the_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The window the detector measured is what the queued recording's settings carry."""
+    movie = original(tmp_path / "root", provisional=False)
+    (movie.parent / "channel.json").write_text(json.dumps({"channel": "label"}), encoding="utf-8")
+    queue = tmp_path / "queue.json"
+    queue.write_text(
+        json.dumps({"version": 1, "slots": 2, "paused": False, "recordings": []}),
+        encoding="utf-8",
+    )
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    wide = json.dumps({"streams": [{"width": 1920, "height": 1080}]})
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: SimpleNamespace(stdout=wide))
+    monkeypatch.setattr(edit_completion, "create_youtube_config", lambda root, **_k: root)
+    defaults = tmp_path / "DEFAULTS.json"
+    defaults.write_text(
+        json.dumps({"yolo": {"weights": "w.pt", "sha256": "0", "configDirectory": "c"}}),
+        encoding="utf-8",
+    )  # noqa: E501
+
+    def measure() -> tuple[int, int, int, int]:
+        return (1400, 540, 520, 520)
+
+    youtube_intake.intake(
+        URL,
+        root=tmp_path / "root",
+        ffmpeg_directory=tmp_path,
+        queue=queue,
+        checkout=checkout,
+        display="bust",
+        defaults=defaults,
+        inset=measure,
+    )
+    settings = json.loads(
+        (checkout / "edits" / "youtube-abcdefghijk" / "video-config.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert settings["orientation"] == {
+        "aspect": [9, 16],
+        "follow": "bust",
+        "inset": [1400, 540, 520, 520],
+    }
+    video_config.validated(settings)
+
+
+def test_a_bust_intake_without_the_detector_defaults_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nothing is measured or queued when the defaults the detector needs are missing."""
+    monkeypatch.setattr(
+        youtube_intake, "wait_for_original", lambda _url, **_options: tmp_path / "original.mp4"
+    )
+    monkeypatch.setattr(
+        youtube_intake, "character_bust", SimpleNamespace(measured=lambda *_a, **_k: None)
+    )
+    with pytest.raises(ReplayError, match="detector defaults"):
+        youtube_intake.intake(
+            URL,
+            root=tmp_path,
+            ffmpeg_directory=tmp_path / "bin",
+            queue=tmp_path / "queue.json",
+            checkout=tmp_path,
+            display="bust",
+        )
+
+
+def test_a_bust_display_measures_the_window_only_for_a_wide_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The detector runs once, and only when the framing actually needs its measurement."""
+    movie = original(tmp_path, provisional=False)
+    (movie.parent / "channel.json").write_text(json.dumps({"channel": "label"}), encoding="utf-8")
+    output = json.dumps({"streams": [{"width": 1920, "height": 1080}]})
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: SimpleNamespace(stdout=output))
+    measured: list[bool] = []
+
+    def inset() -> tuple[int, int, int, int]:
+        measured.append(True)
+        return (1400, 540, 520, 520)
+
+    settings = youtube_intake.measured_config(movie, display="bust", inset=inset)
+    assert settings["orientation"] == {
+        "aspect": [9, 16],
+        "follow": "bust",
+        "inset": [1400, 540, 520, 520],
+    }
+    assert measured == [True]
+    video_config.validated(settings)
+    with pytest.raises(ReplayError, match="needs the measured character window"):
+        youtube_intake.measured_config(movie, display="bust")
+
+
 def test_the_intake_choices_reach_the_settings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -258,18 +398,20 @@ def test_the_intake_choices_reach_the_settings(
     video_config.validated(settings)
 
 
-def test_keeping_the_music_records_why(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The BGM choice is the delivered-audio intent: original mix, with its reason."""
+def test_keeping_the_music_leaves_the_movie_voice_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The BGM choice no longer bakes the mix in: the movie stays voice-only (youtube-nq7rRvTu82Q).
+
+    The separated bed beside the movie carries the music, so a session-wide toggle can never
+    turn into a permanent delivered-audio intent.
+    """
     movie = original(tmp_path, provisional=False)
     (movie.parent / "channel.json").write_text(json.dumps({"channel": "label"}), encoding="utf-8")
     output = json.dumps({"streams": [{"width": 1080, "height": 1920}]})
     monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: SimpleNamespace(stdout=output))
     settings = youtube_intake.measured_config(movie, bgm=True)
-    assert settings["audio"] == {
-        "repair": True,
-        "delivery": "original-mix",
-        "intent": video_config.SESSION_BGM_INTENT,
-    }
+    assert settings["audio"] == {"repair": True}
     video_config.validated(settings)
 
 
@@ -285,3 +427,41 @@ def test_a_wide_source_needs_a_display_choice_and_a_portrait_one_refuses_it(
     monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: SimpleNamespace(stdout=tall))
     with pytest.raises(ReplayError, match="display choice does not apply"):
         youtube_intake.measured_config(movie, aspect="portrait", display="fixed")
+
+
+def test_a_download_in_progress_is_listed_as_downloading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "root"
+    queue = tmp_path / "queue.json"
+    queue.write_text(
+        json.dumps({"version": 1, "slots": 2, "paused": False, "recordings": []}),
+        encoding="utf-8",
+    )
+    captures = tmp_path / "jobs" / "captures"
+    seen: list[list[str]] = []
+
+    def download(**_kwargs: object) -> Path:
+        seen.append(sorted(path.name for path in captures.glob("*.json")))
+        return original(root, provisional=False)
+
+    def bind(edit_root: Path, *, source: Path, **_kwargs: object) -> Path:
+        (edit_root / "edit-config.json").write_text("{}", encoding="utf-8")
+        return edit_root / "edit-config.json"
+
+    monkeypatch.setattr(youtube_original, "download_verified", download)
+    monkeypatch.setattr(
+        youtube_intake, "measured_config", lambda _original, **_options: {"version": 1}
+    )
+    monkeypatch.setattr(edit_completion, "create_youtube_config", bind)
+    youtube_intake.intake(
+        URL,
+        root=root,
+        ffmpeg_directory=tmp_path,
+        queue=queue,
+        checkout=tmp_path / "checkout",
+        display="fixed",
+        captures=captures,
+    )
+    assert seen == [["youtube-abcdefghijk.json"]]
+    assert list(captures.glob("*.json")) == []

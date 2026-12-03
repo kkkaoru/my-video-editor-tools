@@ -60,7 +60,16 @@ def _yt_dlp(cookies_from_browser: str | None) -> list[str]:
         browser, separator, profile = cookies_from_browser.partition(":")
         if browser not in BROWSERS or (separator and not BROWSER_PROFILE.fullmatch(profile)):
             raise ReplayError("Unsupported browser for signed-in YouTube access")
-    common = ["yt-dlp", "--ignore-config", "--js-runtimes", "node", "--no-playlist"]
+    # yt-dlp skips unavailable DASH fragments by default and still exits zero, which shortens a
+    # finished archive silently; a missing fragment must fail the fetch instead of the delivery.
+    common = [
+        "yt-dlp",
+        "--ignore-config",
+        "--js-runtimes",
+        "node",
+        "--no-playlist",
+        "--no-skip-unavailable-fragments",
+    ]
     if cookies_from_browser is not None:
         common += ["--cookies-from-browser", cookies_from_browser]
     return common

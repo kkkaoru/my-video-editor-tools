@@ -15,9 +15,10 @@ download, ``docs/operations.md``):
   members-only video; the cookies never pass through this process or its arguments.
 
 A video without a ``video-config.json`` gets one from its measured frame: a portrait source keeps
-its frame, a landscape one is cropped to 9:16 around the character. Write the file first to choose
-otherwise: prepare copies it once. Every step is safe to repeat, so ``replay.volume_resume`` can
-rerun the whole command.
+its frame, a landscape one is cropped to 9:16 around the character, or --display bust keeps the
+source's centre and places the character's measured bust over the bottom of it. Write the file
+first to choose otherwise: prepare copies it once. Every step is safe to repeat, so
+``replay.volume_resume`` can rerun the whole command.
 """
 
 import argparse
@@ -31,7 +32,7 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from replay import edit_completion, recording_queue, video_config, youtube_original
+from replay import character_bust, edit_completion, recording_queue, youtube_original
 from replay.core import ReplayError
 from replay.recordings import record
 
@@ -57,7 +58,7 @@ LAYOUT = {
 # What the intake asks before a video is queued: the source's own aspect (auto detects it), how a
 # wide source is shown on the portrait canvas, and the three edits every recording must decide.
 ASPECTS = ("auto", "landscape", "portrait")
-DISPLAYS = ("fixed", "character")
+DISPLAYS = ("fixed", "character", "bust")
 SWITCHES = ("on", "off")
 
 
@@ -122,6 +123,8 @@ def measured_config(
     ffprobe: str = "ffprobe",
     aspect: str = "auto",
     display: str | None = None,
+    inset: Callable[[], tuple[int, int, int, int]] | None = None,
+    defaults: Path | None = None,
     speakers: int = 1,
     caption_removal: bool = True,
     silence_cut: bool = True,
@@ -133,7 +136,10 @@ def measured_config(
 
     A portrait source keeps its own frame and the display choice does not apply; a wide one is
     cropped to 9:16 either at a fixed framing or around the tracked character, and the tracked
-    crop is upscaled to the canvas. The output canvas is portrait in every case.
+    crop is upscaled to the canvas. ``display`` bust keeps the source's centre and places the
+    character's bust over its bottom: its window comes from ``inset``, which is called only for a
+    wide source (measuring it is a detection pass over the video). The output canvas is portrait
+    in every case.
     """
     if aspect not in ASPECTS:
         raise ReplayError(f"aspect is one of {', '.join(ASPECTS)}")
@@ -160,10 +166,14 @@ def measured_config(
         orientation = {"aspect": [9, 16], "follow": display}
         if display == "character":
             orientation = {**orientation, "upscale": True}
+        elif display == "bust":
+            if inset is None:
+                raise ReplayError("a bust display needs the measured character window")
+            orientation = {**orientation, "inset": list(inset())}
     channel = json.loads((original.parent / "channel.json").read_text(encoding="utf-8"))
+    # ``bgm`` stays accepted (the Viewer's command line) but no longer bakes the mix in: the
+    # movie is always voice-only and the separated bed beside it restores the music.
     audio: dict[str, object] = {"repair": speech_correction}
-    if bgm:
-        audio = {**audio, "delivery": "original-mix", "intent": video_config.SESSION_BGM_INTENT}
     return {
         "version": 1,
         "orientation": orientation,
@@ -174,6 +184,33 @@ def measured_config(
         "audio": audio,
         "channelLabel": str(record(channel)["channel"]),
     }
+
+
+def bust_window(
+    original: Path, *, defaults: Path, ffmpeg_directory: Path, checkout: Path
+) -> Callable[[], tuple[int, int, int, int]]:
+    """A measurement of the character's bust window, taken only when the source is wide.
+
+    The detector and its checkpoint come from the pipeline's own defaults (``yolo``), so the
+    intake measures with exactly the model the pipeline pins; nothing about the video is assumed.
+    """
+    settings = record(json.loads(defaults.read_text(encoding="utf-8")))
+    yolo = record(settings["yolo"])
+
+    def measure() -> tuple[int, int, int, int]:
+        found = character_bust.measured(
+            original,
+            ffmpeg=str(ffmpeg_directory / "ffmpeg"),
+            ffprobe=str(ffmpeg_directory / "ffprobe"),
+            weights=Path(str(yolo["weights"])),
+            weights_sha256=str(yolo["sha256"]),
+            config_directory=Path(str(yolo["configDirectory"])),
+            work=checkout / "edits",
+        )
+        print(f"{original.name}: bust window {list(found.window)}", flush=True)
+        return found.window
+
+    return measure
 
 
 def intake(
@@ -187,6 +224,8 @@ def intake(
     cookies_from_browser: str | None = None,
     aspect: str = "auto",
     display: str | None = None,
+    inset: Callable[[], tuple[int, int, int, int]] | None = None,
+    defaults: Path | None = None,
     speakers: int = 1,
     caption_removal: bool = True,
     silence_cut: bool = True,
@@ -194,17 +233,34 @@ def intake(
     subtitles: bool = False,
     bgm: bool = False,
     sleep: Callable[[float], None] = time.sleep,
+    captures: Path | None = None,
 ) -> str:
     """One video: its original, its settings and edit configuration, its place in the queue."""
-    original = wait_for_original(
-        url,
-        root=root,
-        ffmpeg_directory=ffmpeg_directory,
-        accept_provisional=accept_provisional,
-        cookies_from_browser=cookies_from_browser,
-        sleep=sleep,
-    )
     recording = f"youtube-{video_id_of(url)}"
+    # The queue holds a recording only once its file is whole, so a long download needs its own
+    # record to be listed as ``downloading`` instead of being invisible.
+    progress = captures / f"{recording}.json" if captures is not None else None
+    if progress is not None:
+        progress.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        progress.write_text('{"status": "running"}\n', encoding="utf-8")
+    try:
+        original = wait_for_original(
+            url,
+            root=root,
+            ffmpeg_directory=ffmpeg_directory,
+            accept_provisional=accept_provisional,
+            cookies_from_browser=cookies_from_browser,
+            sleep=sleep,
+        )
+    finally:
+        if progress is not None:
+            progress.unlink(missing_ok=True)
+    if display == "bust" and inset is None:
+        if defaults is None:
+            raise ReplayError("a bust display needs the pipeline's detector defaults")
+        inset = bust_window(
+            original, defaults=defaults, ffmpeg_directory=ffmpeg_directory, checkout=checkout
+        )
     edit_root = checkout / "edits" / recording
     edit_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     settings = edit_root / "video-config.json"
@@ -218,7 +274,7 @@ def intake(
             silence_cut=silence_cut,
             speech_correction=speech_correction,
             subtitles=subtitles,
-            bgm=bgm,
+            inset=inset,
         )
         text = json.dumps(config, ensure_ascii=False, indent=1)
         settings.write_text(text + "\n", encoding="utf-8")
@@ -244,13 +300,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--cookies-from-browser")
     parser.add_argument("--aspect", choices=ASPECTS, default="auto")
     parser.add_argument("--display", choices=DISPLAYS)
+    # The pipeline's own defaults (the pinned detector), read only for a measured bust window.
+    parser.add_argument("--defaults", type=Path)
     parser.add_argument("--speakers", type=int, default=1)
     parser.add_argument("--caption-removal", choices=SWITCHES, default="on")
     parser.add_argument("--silence-cut", choices=SWITCHES, default="on")
     parser.add_argument("--speech-correction", choices=SWITCHES, default="on")
     # The session's two output choices, the same flags both intakes take (TranscriptViewer).
     parser.add_argument("--subtitles", choices=SWITCHES, default="off")
+    # Accepted for compatibility: the movie is always voice-only, and the music the session
+    # keeps is the separated bed written beside it (``.bgm.m4a``).
     parser.add_argument("--bgm", choices=SWITCHES, default="off")
+    # Where a download in progress is recorded, so the Viewer lists it while it is fetched.
+    parser.add_argument("--jobs", type=Path)
     parser.add_argument("urls", nargs="+")
     args = parser.parse_args(argv)
     try:
@@ -258,6 +320,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ReplayError as refused:
         parser.error(str(refused))
     checkout = Path.cwd().resolve()
+    if args.display == "bust" and args.defaults is None:
+        parser.error("--display bust needs --defaults (the pipeline's detector settings)")
+    captures = args.jobs / "captures" if args.jobs is not None else None
     with ThreadPoolExecutor(max_workers=len(urls)) as pool:
         jobs = {
             url: pool.submit(
@@ -271,11 +336,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cookies_from_browser=args.cookies_from_browser,
                 aspect=args.aspect,
                 display=args.display,
+                defaults=args.defaults,
                 speakers=args.speakers,
                 silence_cut=args.silence_cut == "on",
                 speech_correction=args.speech_correction == "on",
                 subtitles=args.subtitles == "on",
-                bgm=args.bgm == "on",
+                captures=captures,
             )
             for url in urls
         }

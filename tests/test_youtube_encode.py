@@ -3,7 +3,7 @@
 import json
 import subprocess
 import sys
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -77,7 +77,7 @@ def test_pending_movies_are_encoded_in_order_and_checked(
             return real_run(command, capture_output=True, text=True, check=True)
         calls.append(list(command))
         movie(youtube.output_of(second), "1920x1080")
-        return None
+        return subprocess.CompletedProcess(command, 0)
 
     monkeypatch.setattr(subprocess, "run", run)
     state = tmp_path / "state"
@@ -129,3 +129,23 @@ def test_a_lease_is_held_for_each_movie(
 def test_a_delivery_replaced_by_its_master_is_skipped(tmp_path: Path) -> None:
     gone = tmp_path / "r/delivery/A_JST_a-review.mp4"
     assert youtube.encode([gone], tmp_path / "s", python="py", ffprobe=FFPROBE) == []
+
+
+def test_a_sandbox_refusal_encodes_with_ffmpeg_instead(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = movie(tmp_path / "r/delivery/A_JST_a-review.mp4", "1080x1920")
+    state = tmp_path / "s"
+    real_run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run
+
+    def run(command: Sequence[str], **options: object) -> object:
+        if "replay.compressor_batch" not in command:
+            return real_run(command, **options)
+        return subprocess.CompletedProcess(
+            command, 1, "", f"COMPRESSOR_BATCH_ERROR {youtube.SANDBOX_REFUSAL} {state}\n"
+        )
+
+    monkeypatch.setattr(subprocess, "run", run)
+    outputs = youtube.encode([source], state, python="py", ffprobe=FFPROBE)
+    assert outputs == [youtube.output_of(source)]
+    assert youtube.frame(outputs[0], FFPROBE) == (1080, 1920)

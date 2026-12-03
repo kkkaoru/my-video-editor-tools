@@ -39,6 +39,25 @@ SIZES = {
 DIRECTORY = "youtube"
 SUFFIX = "-youtube.mov"
 NAME_LIMIT = 120
+FFMPEG_ARGS = (
+    "-c:v",
+    "libx264",
+    "-profile:v",
+    "high",
+    "-crf",
+    "20",
+    "-preset",
+    "veryfast",
+    "-pix_fmt",
+    "yuv420p",
+    "-c:a",
+    "aac",
+    "-b:a",
+    "192k",
+    "-movflags",
+    "+faststart",
+)  # the setting's own shape: H.264 High + AAC at the delivery's size
+SANDBOX_REFUSAL = "Compressor cannot write into"  # compressor_batch's refusal, verbatim
 
 
 def frame(movie: Path, ffprobe: str) -> tuple[int, int]:
@@ -76,7 +95,18 @@ def job_name(movie: Path) -> str:
     return name[-NAME_LIMIT:].lstrip("-_.")
 
 
-def encode(movies: Sequence[Path], state: Path, *, python: str, ffprobe: str) -> list[Path]:
+def ffmpeg_encode(movie: Path, output: Path, ffmpeg: str) -> None:
+    """Encode where Compressor cannot write: its sandbox grants no destination folder."""
+    subprocess.run(
+        [ffmpeg, "-nostdin", "-y", "-loglevel", "error", "-i", str(movie),
+         "-map", "0:v:0", "-map", "0:a:0?", *FFMPEG_ARGS, str(output)],
+        check=True,
+    )  # fmt: skip
+
+
+def encode(
+    movies: Sequence[Path], state: Path, *, python: str, ffprobe: str, ffmpeg: str = "ffmpeg"
+) -> list[Path]:
     """Encode every movie not encoded yet, in order; the outputs, each checked for its size."""
     movies = [movie for movie in movies if movie.exists()]  # the rest became their masters
     for movie in movies:
@@ -95,12 +125,19 @@ def encode(movies: Sequence[Path], state: Path, *, python: str, ffprobe: str) ->
         jobs.write_text(json.dumps({"jobs": rows}, indent=1) + "\n", encoding="utf-8")
         for movie in pending:
             output_of(movie).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        subprocess.run(
+        batch = subprocess.run(
             [python, "-B", "-m", "replay.compressor_batch", str(jobs), "--state",
              str(state / "state"), "--batch-name", "YouTube", "--in-flight", "1",
              "--executable", str(COMPRESSOR)],
-            check=True,
+            check=False, capture_output=True, text=True,
         )  # fmt: skip
+        sys.stderr.write(batch.stderr or "")
+        missing = [movie for movie in pending if not output_of(movie).exists()]
+        if missing and SANDBOX_REFUSAL in (batch.stderr or ""):
+            for movie in missing:
+                ffmpeg_encode(movie, output_of(movie), ffmpeg)
+        elif batch.returncode != 0:
+            raise ReplayError(f"Compressor batch failed ({batch.returncode}); inspect {state}")
     for movie, size in expected.items():
         if frame(output_of(movie), ffprobe) != size:
             raise ReplayError(f"{output_of(movie)} is not {size[0]}x{size[1]}")
@@ -112,6 +149,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("movies", type=Path, nargs="+")
     parser.add_argument("--state", type=Path, required=True)
     parser.add_argument("--ffprobe", default="ffprobe")
+    parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--lease", type=Path, help="the Compressor lease directory, per movie")
     args = parser.parse_args(argv)
     for movie in args.movies:
@@ -121,7 +159,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             else gpu_lease.lease(args.lease, job_name(movie), step="youtube-encode")
         )
         with held:
-            for path in encode([movie], args.state, python=sys.executable, ffprobe=args.ffprobe):
+            for path in encode(
+                [movie], args.state, python=sys.executable, ffprobe=args.ffprobe, ffmpeg=args.ffmpeg
+            ):
                 print(path, flush=True)
     return 0
 

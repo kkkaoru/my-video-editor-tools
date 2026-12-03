@@ -84,6 +84,7 @@ def test_download_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
         "--js-runtimes",
         "node",
         "--no-playlist",
+        "--no-skip-unavailable-fragments",
         "--skip-download",
         "--dump-single-json",
         "https://www.youtube.com/watch?v=abcdefghijk",
@@ -184,8 +185,9 @@ def test_signed_in_browser_session_reaches_both_calls(
         ffmpeg_directory=Path("/ffmpeg"),
         cookies_from_browser="chrome",
     )
-    assert calls[0][5:7] == ["--cookies-from-browser", "chrome"]
-    assert calls[1][5:7] == ["--cookies-from-browser", "chrome"]
+    for call in calls:
+        index = call.index("--cookies-from-browser")
+        assert call[index + 1] == "chrome"
     with pytest.raises(ReplayError, match="browser"):
         download_original(
             url="https://www.youtube.com/watch?v=abcdefghijk",
@@ -269,6 +271,7 @@ def test_backfill_fetches_metadata_only_and_is_idempotent(
         "--js-runtimes",
         "node",
         "--no-playlist",
+        "--no-skip-unavailable-fragments",
         "--cookies-from-browser",
         "chrome",
         "--skip-download",
@@ -313,3 +316,8 @@ def test_main_backfills_a_channel(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(sys, "argv", ["youtube_delivery", "channel", str(tmp_path / "missing")])
     with pytest.raises(SystemExit, match="Invalid YouTube video ID"):
         main()
+
+
+def test_yt_dlp_refuses_to_skip_unavailable_fragments() -> None:
+    """A skipped fragment shortens an archive while yt-dlp still exits zero."""
+    assert "--no-skip-unavailable-fragments" in _yt_dlp(None)
