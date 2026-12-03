@@ -10,10 +10,22 @@ import Foundation
 public struct CaptionExportRange: Codable, Equatable, Sendable {
   public let start: Double
   public let end: Double
+  /// This range is written without the movie's own sound (user, 2026-12-03).
+  public let speakerMuted: Bool
 
-  public init(start: Double, end: Double) {
+  public init(start: Double, end: Double, speakerMuted: Bool = false) {
     self.start = start
     self.end = end
+    self.speakerMuted = speakerMuted
+  }
+
+  /// A sidecar written before speaker mutes existed has no such key, and every saved group
+  /// would stop loading if decoding demanded one (user, 2026-12-03).
+  public init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    start = try values.decode(Double.self, forKey: .start)
+    end = try values.decode(Double.self, forKey: .end)
+    speakerMuted = try values.decodeIfPresent(Bool.self, forKey: .speakerMuted) ?? false
   }
 }
 
@@ -25,6 +37,32 @@ public struct CaptionExportSegment: Codable, Equatable, Sendable {
   public let startFrame: Int
   public let endFrame: Int
   public let outputFrame: Int
+  /// This range is written without the movie's own sound: its voices and room alike, while the
+  /// bed and the placed effects still play (user, 2026-12-03).
+  public var speakerMuted: Bool = false
+
+  public init(
+    start: Double, end: Double, startFrame: Int, endFrame: Int, outputFrame: Int,
+    speakerMuted: Bool = false
+  ) {
+    self.start = start
+    self.end = end
+    self.startFrame = startFrame
+    self.endFrame = endFrame
+    self.outputFrame = outputFrame
+    self.speakerMuted = speakerMuted
+  }
+
+  /// Reports written before speaker mutes existed carry no such key.
+  public init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    start = try values.decode(Double.self, forKey: .start)
+    end = try values.decode(Double.self, forKey: .end)
+    startFrame = try values.decode(Int.self, forKey: .startFrame)
+    endFrame = try values.decode(Int.self, forKey: .endFrame)
+    outputFrame = try values.decode(Int.self, forKey: .outputFrame)
+    speakerMuted = try values.decodeIfPresent(Bool.self, forKey: .speakerMuted) ?? false
+  }
 }
 
 /// What `CaptionExport.export` wrote.
@@ -380,7 +418,8 @@ public enum CaptionExport {
       }
       result.append(
         CaptionExportSegment(
-          start: range.start, end: range.end, startFrame: start, endFrame: end, outputFrame: output)
+          start: range.start, end: range.end, startFrame: start, endFrame: end,
+          outputFrame: output, speakerMuted: range.speakerMuted)
       )
       output += end - start
     }
@@ -602,6 +641,10 @@ public enum CaptionExport {
         mix = try await MusicLoopFit.mix(
           loop: asset, total: time(total, plan.rate), voice: audio, segments: segments,
           rate: plan.rate, into: composition, bed: chosen.segments)
+      } else if segments.contains(where: \.speakerMuted) {
+        // With no bed the mix is the movie's own sound alone, silenced on the ranges marked off
+        // (user, 2026-12-03).
+        mix = ([], MusicLoopFit.speechMix(voice: audio, segments: segments, rate: plan.rate))
       }
       let output = AVAssetReaderAudioMixOutput(
         audioTracks: [audio] + (mix?.tracks ?? []), audioSettings: pcmSettings)

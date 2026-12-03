@@ -217,9 +217,13 @@ public enum LoopBoundary {
       starts[index + 1] = try await moved(
         starts[index + 1], joinReach, lower: 0, upper: ends[index + 1] - 1)
     }
-    return zip(starts, ends).map {
+    // The moved boundary carries the range's own rule: a section written with its speaker off
+    // stayed audible because the snap built a fresh range without it (user, 2026-12-03).
+    return segments.enumerated().map { index, segment in
       CaptionExportRange(
-        start: Double($0) / Double(canvas.rate), end: Double($1) / Double(canvas.rate))
+        start: Double(starts[index]) / Double(canvas.rate),
+        end: Double(ends[index]) / Double(canvas.rate),
+        speakerMuted: segment.speakerMuted)
     }
   }
 }

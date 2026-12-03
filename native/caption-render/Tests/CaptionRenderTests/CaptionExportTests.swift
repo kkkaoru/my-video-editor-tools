@@ -47,7 +47,8 @@ enum Synthetic {
 
   /// A one-second 320x240 30 fps mid-grey H.264 movie, with a silent AAC track when `audio`.
   static func movie(
-    in directory: URL, audio: Bool = true, frameDuration: CMTime = CMTime(value: 1, timescale: 30)
+    in directory: URL, audio: Bool = true, tone: Bool = false,
+    frameDuration: CMTime = CMTime(value: 1, timescale: 30)
   ) async throws -> URL {
     let video = directory.appendingPathComponent(audio ? "video-only.mp4" : "movie.mp4")
     let writer = try AVAssetWriter(outputURL: video, fileType: .mp4)
@@ -81,7 +82,7 @@ enum Synthetic {
     #expect(writer.status == .completed)
     guard audio else { return video }
     let sound = directory.appendingPathComponent("silence.m4a")
-    try silence(sound)
+    if tone { try sine(sound) } else { try silence(sound) }
     // Remux both streams untouched (an export session refuses this pair with -12780).
     let movie = directory.appendingPathComponent("movie.mp4")
     let muxer = try AVAssetWriter(outputURL: movie, fileType: .mp4)
@@ -132,6 +133,58 @@ enum Synthetic {
     let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 48_000))
     buffer.frameLength = 48_000
     try file.write(from: buffer)
+  }
+
+  /// A second of 440 Hz at half scale, so a mute in the written movie can be heard in the samples.
+  static func sine(_ url: URL) throws {
+    let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2))
+    let file = try AVAudioFile(
+      forWriting: url,
+      settings: [
+        AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 48_000, AVNumberOfChannelsKey: 2,
+      ])
+    let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 48_000))
+    buffer.frameLength = 48_000
+    let rows = try #require(buffer.floatChannelData)
+    for index in 0..<48_000 {
+      let value = Float(0.5 * sin(2 * Double.pi * 440 * Double(index) / 48_000))
+      for channel in 0..<2 { rows[channel][index] = value }
+    }
+    try file.write(from: buffer)
+  }
+
+  /// The movie's sound in `seconds`, as an RMS in dBFS, so a mute is measured, not assumed.
+  static func loudness(_ url: URL, _ start: Double, _ end: Double) async throws -> Double {
+    let asset = AVURLAsset(url: url)
+    let track = try #require(try await asset.loadTracks(withMediaType: .audio).first)
+    let reader = try AVAssetReader(asset: asset)
+    reader.timeRange = CMTimeRange(
+      start: CMTime(seconds: start, preferredTimescale: 48_000),
+      duration: CMTime(seconds: end - start, preferredTimescale: 48_000))
+    let output = AVAssetReaderTrackOutput(
+      track: track,
+      outputSettings: [
+        AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 48_000,
+        AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true,
+      ])
+    reader.add(output)
+    #expect(reader.startReading())
+    var total = 0.0
+    var count = 0
+    while let sample = output.copyNextSampleBuffer() {
+      guard let block = CMSampleBufferGetDataBuffer(sample) else { continue }
+      let bytes = CMBlockBufferGetDataLength(block)
+      var chunk = [Float](repeating: 0, count: bytes / MemoryLayout<Float>.size)
+      #expect(
+        chunk.withUnsafeMutableBytes {
+          CMBlockBufferCopyDataBytes(
+            block, atOffset: 0, dataLength: bytes, destination: $0.baseAddress!)
+        } == kCMBlockBufferNoErr)
+      for value in chunk { total += Double(value) * Double(value) }
+      count += chunk.count
+    }
+    guard count > 0 else { return -.infinity }
+    return 10 * log10(total / Double(count))
   }
 
   /// Sets every pixel of a 32BGRA buffer to an opaque grey.
@@ -789,6 +842,88 @@ struct CaptionExportTests {
     #expect(throws: CaptionRenderError.invalid("A caption canvas must match its 32BGRA frame")) {
       try CaptionFrame.burn([0, 0, 0, 0], into: buffer)
     }
+  }
+}
+
+/// A range saved before speaker mutes existed decodes with the mark off, so sidecars keep
+/// loading (user, 2026-12-03).
+struct CaptionExportRangeDecodingTests {
+  @Test func anOlderRangeDecodesWithoutTheMute() throws {
+    let old = Data("{\"start\": 1.5, \"end\": 2.5}".utf8)
+    let range = try JSONDecoder().decode(CaptionExportRange.self, from: old)
+    #expect(range.start == 1.5)
+    #expect(range.end == 2.5)
+    #expect(!range.speakerMuted)
+    let marked = Data("{\"start\": 1.5, \"end\": 2.5, \"speakerMuted\": true}".utf8)
+    #expect(try JSONDecoder().decode(CaptionExportRange.self, from: marked).speakerMuted)
+    // And it is still written with the key, so the mute survives a round trip.
+    let encoded = try JSONEncoder().encode(CaptionExportRange(start: 0, end: 1, speakerMuted: true))
+    #expect(try JSONDecoder().decode(CaptionExportRange.self, from: encoded).speakerMuted)
+  }
+
+  /// The mix really silences a range marked off, bed or no bed: the parameter that plays the
+  /// movie's own sound sets it to zero at the muted piece's first frame (user, 2026-12-03).
+  @Test func aMutedPiecePlaysSilentInTheMix() throws {
+    let composition = AVMutableComposition()
+    let track = try #require(
+      composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid))
+    func level(_ muted: Bool) -> (start: Float, end: Float)? {
+      let segment = CaptionExportSegment(
+        start: 0, end: 1, startFrame: 0, endFrame: 30, outputFrame: 0, speakerMuted: muted)
+      let parameters = MusicLoopFit.speechParameters(voice: track, segments: [segment], rate: 30)
+      var start: Float = 0
+      var end: Float = 0
+      var range = CMTimeRange.zero
+      guard parameters.getVolumeRamp(for: .zero, startVolume: &start, endVolume: &end, timeRange: &range)
+      else { return nil }
+      return (start, end)
+    }
+    #expect(level(false)?.start == 1)
+    #expect(level(true)?.start == 0)
+    #expect(level(true)?.end == 0)
+  }
+
+  /// And the written movie really carries it: a tone is heard in the range that sounds and is
+  /// gone in the one marked off, so the mute is proved in the samples rather than the parameters
+  /// (user, 2026-12-03).
+  @Test func aMutedRangePlaysSilentInTheWrittenMovie() async throws {
+    let directory = try Synthetic.directory()
+    defer { Synthetic.remove(directory) }
+    let movie = try await Synthetic.movie(in: directory, audio: true, tone: true)
+    let written = directory.appendingPathComponent("muted.mp4")
+    _ = try await CaptionExport.export(
+      movie: movie, plan: nil,
+      ranges: [
+        CaptionExportRange(start: 0, end: 0.5, speakerMuted: true),
+        CaptionExportRange(start: 0.5, end: 1),
+      ], output: written)
+    let silent = try await Synthetic.loudness(written, 0.1, 0.4)
+    let heard = try await Synthetic.loudness(written, 0.6, 0.9)
+    #expect(silent < -60)
+    #expect(heard > -20)
+  }
+
+  /// The same with a bed under it, the way a delivered piece is written: the speaker is gone from
+  /// the marked range and the BGM still plays there (user, 2026-12-03).
+  @Test func aMutedRangeKeepsTheBedButNotTheSpeaker() async throws {
+    let directory = try Synthetic.directory()
+    defer { Synthetic.remove(directory) }
+    let movie = try await Synthetic.movie(in: directory, audio: true, tone: true)
+    let bed = directory.appendingPathComponent("bed.m4a")
+    try Synthetic.sine(bed)
+    let written = directory.appendingPathComponent("muted-bed.mp4")
+    _ = try await CaptionExport.export(
+      movie: movie, plan: nil,
+      ranges: [
+        CaptionExportRange(start: 0, end: 0.5, speakerMuted: true),
+        CaptionExportRange(start: 0.5, end: 1),
+      ], output: written,
+      music: CaptionExportMusic(file: bed, gain: 0.05, compressorEnabled: false))
+    let silent = try await Synthetic.loudness(written, 0.1, 0.4)
+    let heard = try await Synthetic.loudness(written, 0.6, 0.9)
+    // The bed alone is about 26 dB below the tone that plays beside it.
+    #expect(silent > -60)
+    #expect(heard - silent > 20)
   }
 }
 

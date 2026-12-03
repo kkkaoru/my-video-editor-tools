@@ -103,6 +103,15 @@ import Testing
     #expect(abs(report.lengthDifference) < 0.1)
   }
 
+  @Test func aSnappedRangeKeepsItsSpeakerOff() async throws {
+    let directory = try Synthetic.directory()
+    defer { Synthetic.remove(directory) }
+    let movie = try await Synthetic.movie(in: directory)
+    let ranges = [CaptionExportRange(start: 0, end: 0.5, speakerMuted: true)]
+    let snapped = try await LoopBoundary.snapped(movie: movie, ranges: ranges)
+    #expect(snapped.map(\.speakerMuted) == [true])
+  }
+
   @Test func aMovieWithoutAudioKeepsItsRanges() async throws {
     let directory = try Synthetic.directory()
     defer { Synthetic.remove(directory) }

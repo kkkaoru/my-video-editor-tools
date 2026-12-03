@@ -644,26 +644,64 @@ enum MusicLoopFit {
     let duration = try await source.load(.timeRange).duration
     try track.insertTimeRange(
       CMTimeRange(start: .zero, duration: min(duration, total)), of: source, at: .zero)
-    let speech = AVMutableAudioMixInputParameters(track: voice)
-    let scale = Int32(CaptionExport.audioRate)
-    func time(_ value: Double) -> CMTime { CMTime(seconds: value, preferredTimescale: scale) }
-    for (before, after) in zip(segments, segments.dropFirst())
-    where before.endFrame != after.startFrame {
-      let join = Double(after.outputFrame) / Double(rate)
-      // Under half a frame, so the fades of two one-frame ranges never overlap.
-      let fade = min(joinFade, 0.45 / Double(rate))
-      speech.setVolumeRamp(
-        fromStartVolume: 1, toEndVolume: 0,
-        timeRange: CMTimeRange(start: time(join - fade), duration: time(fade)))
-      speech.setVolumeRamp(
-        fromStartVolume: 0, toEndVolume: 1,
-        timeRange: CMTimeRange(start: time(join), duration: time(fade)))
-    }
     let audioMix = AVMutableAudioMix()
     let music = AVMutableAudioMixInputParameters(track: track)
     bedGains(bed, segments: segments, rate: rate, into: music)
-    audioMix.inputParameters = [speech, music]
+    // The speech params carry both the cut fades and the ranges written silent, so the bed keeps
+    // playing where the movie's own sound does not (user, 2026-12-03).
+    audioMix.inputParameters = [
+      speechParameters(voice: voice, segments: segments, rate: rate), music,
+    ]
     return ([track], audioMix)
+  }
+
+  /// The movie's own sound as the mix plays it: silent through the ranges marked off, back on at
+  /// the next one, and dipped under each cut so room noise cannot click (user, 2026-12-03).
+  static func speechParameters(
+    voice: AVMutableCompositionTrack, segments: [CaptionExportSegment], rate: Int
+  ) -> AVMutableAudioMixInputParameters {
+    let scale = Int32(CaptionExport.audioRate)
+    func time(_ value: Double) -> CMTime { CMTime(seconds: value, preferredTimescale: scale) }
+    // Under half a frame, so the fades of two one-frame ranges never overlap.
+    let fade = min(joinFade, 0.45 / Double(rate))
+    func level(_ segment: CaptionExportSegment) -> Float { segment.speakerMuted ? 0 : 1 }
+    let speech = AVMutableAudioMixInputParameters(track: voice)
+    if let first = segments.first { speech.setVolume(level(first), at: .zero) }
+    for index in segments.indices.dropFirst() {
+      let before = segments[index - 1]
+      let after = segments[index]
+      let join = Double(after.outputFrame) / Double(rate)
+      if level(before) == level(after) {
+        // A cut between two ranges that both sound: dip under the join, nothing to hide between
+        // two silent ones.
+        guard level(after) > 0, before.endFrame != after.startFrame else { continue }
+        speech.setVolumeRamp(
+          fromStartVolume: 1, toEndVolume: 0,
+          timeRange: CMTimeRange(start: time(join - fade), duration: time(fade)))
+        speech.setVolumeRamp(
+          fromStartVolume: 0, toEndVolume: 1,
+          timeRange: CMTimeRange(start: time(join), duration: time(fade)))
+      } else if level(after) > 0 {
+        speech.setVolumeRamp(
+          fromStartVolume: 0, toEndVolume: 1,
+          timeRange: CMTimeRange(start: time(join), duration: time(fade)))
+      } else {
+        // Silent from the range's first frame: the fade ends where it begins.
+        speech.setVolumeRamp(
+          fromStartVolume: 1, toEndVolume: 0,
+          timeRange: CMTimeRange(start: time(join - fade), duration: time(fade)))
+      }
+    }
+    return speech
+  }
+
+  /// `speechParameters` as a mix of its own, for an export with no bed.
+  static func speechMix(
+    voice: AVMutableCompositionTrack, segments: [CaptionExportSegment], rate: Int
+  ) -> AVAudioMix {
+    let mix = AVMutableAudioMix()
+    mix.inputParameters = [speechParameters(voice: voice, segments: segments, rate: rate)]
+    return mix
   }
 
   /// Writes the bed's per-segment gains onto `params`: silent through the segments marked off,
