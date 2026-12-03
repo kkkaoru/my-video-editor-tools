@@ -25,8 +25,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from replay.core import ReplayError
 from replay import caption_edits
+from replay.core import ReplayError
 
 PLAN_SUFFIX = ".captions.json"
 EDITS_SUFFIX = ".caption-edits.json"

@@ -506,7 +506,8 @@ def label_rect(
 
 def stacked(
     titles: list[dict[str, object]], placed: list[float], boxes: list[float],
-    spans: list[tuple[float, float]], canvas: float, reach: list[tuple[float, float]],    margins: tuple[float, float], ceilings: list[float],
+    spans: list[tuple[float, float]], canvas: float, reach: list[tuple[float, float]],
+    margins: tuple[float, float], ceilings: list[float],
 ) -> tuple[list[float], list[float]]:  # fmt: skip
     """``CaptionPlacement.packStacks``: each title's top with the titles alive together whose
     blocks meet (``shares``) packed as one stack, ``STACK_GAP`` apart, from the blocks' own heights

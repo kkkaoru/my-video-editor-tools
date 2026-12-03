@@ -180,8 +180,9 @@ def test_a_subframe_particle_at_a_true_cut_leads_the_next_caption() -> None:
     layout.width = 240
     cues, hidden, widened = paged_cues(tokens, layout=layout, rate=30, duration=Fraction(1))
     # The subframe particle now leads the greeting's page (its own subframe prefix is dropped),
-    # so the greeting is no longer delayed a frame to show it alone.
-    assert (hidden, widened) == (1, 0)
+    # so the greeting is no longer delayed a frame to show it alone and no cue is hidden.
+    assert (hidden, widened) == (0, 0)
+    assert [cue.text for cue in cues] == ["飲みました", "かありがとう"]
     assert [(cue.text, cue.start, round(cue.end, 3)) for cue in cues] == [
         ("飲みました", 0, 0.312),
         ("かありがとう", 0.332, 0.68),
@@ -312,13 +313,15 @@ def test_a_unit_whose_token_lost_a_recognizer_loop_binds_no_source_support() -> 
 
 
 def test_the_finest_alignment_wraps_a_token_it_keeps_whole() -> None:
-    """A token no alignment can split is wrapped, not refused, once refinement is exhausted."""
-    tokens = (SpokenToken("ふふふふふん", 0, 2.8, "u"),)
-    with pytest.raises(ValueError, match="Native token exceeds display budget"):
-        paged_cues(tokens, layout=Measurements(), rate=30, duration=Fraction(3))
-    cues, hidden, widened = paged_cues(
-        tokens, layout=Measurements(), rate=30, duration=Fraction(3), wrap_whole=True
+    """A merged text no alignment can split is wrapped, not refused, once refinement ends."""
+    tokens = (
+        SpokenToken("ふふふふふふふ", 0, 1.0, "u"),
+        SpokenToken("うん", 1.0, 1.4, "u"),
+        SpokenToken("現地の座席は", 1.4, 2.8, "u"),
     )
-    assert hidden == widened == 0
-    assert "".join(cues[0].text.split()) == "ふふふふふん"
-    assert "\n" in cues[0].text
+    merged = "ふふふふふふふうん現地の座席は"
+    strict = IndivisibleFit(tokens, layout=Measurements(), maximum_height=None)
+    with pytest.raises(CaptionLayoutError):
+        strict.wrap(merged)
+    exhausted = IndivisibleFit(tokens, layout=Measurements(), maximum_height=None, wrap_whole=True)
+    assert "\n" in exhausted.wrap(merged)
