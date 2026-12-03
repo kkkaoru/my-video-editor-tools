@@ -44,7 +44,10 @@ KEYS = frozenset(
     {"version", "input", "output", "shortEdge", "parts", "backends", "ranges", "parentPid"}
 )
 OPTIONAL = frozenset({"backends", "ranges", "parentPid"})
-TARGETS = (1080, 720)
+TARGETS = (2160, 1080, 720)
+# The edge the pass renders at: above every delivered source, so a 1080 movie is really upscaled
+# (a target at or below the source was written as it was, adding no detail).
+RENDER_EDGE = 2160
 # A movie already larger than the target is written as it is: upscaling it would only grow it.
 ALREADY_AT_TARGET = "the movie is already at the target size"
 SCALE = 4  # Real-ESRGAN realesr-animevideov3's factor
@@ -383,8 +386,7 @@ def run_parts(parts: Sequence[Part], movie: Movie, *, model: Path, size: tuple[i
                 made[part.index] = make_local(movie, part, model=model, size=size,
                                               checkout=checkout)  # fmt: skip
                 if not fresh(part, movie):
-                    raise ReplayError(
-                        f"{part.movie.name} is not its {part.frames} frames")
+                    raise ReplayError(f"{part.movie.name} is not its {part.frames} frames")
     if thread is not None:
         thread.join()
     return made
@@ -395,8 +397,7 @@ def joined(parts: Sequence[Part], movie: Movie, output: Path, *, folder: Path,
     """The parts in order with the movie's own audio, so picture and sound keep its clock."""
     frames = sum(probe(part.movie).frames for part in parts)
     if frames != movie.frames:
-        raise ReplayError(
-            f"The parts hold {frames} frames, not the movie's {movie.frames}")
+        raise ReplayError(f"The parts hold {frames} frames, not the movie's {movie.frames}")
     listing = folder / "parts.txt"
     listing.write_text(
         "".join(f"file '{part.movie.resolve().as_posix()}'\n" for part in parts),

@@ -36,6 +36,7 @@ POOL = (
 )
 CHUNKS_PER_HOST = 12  # a host earns its place at this much remaining work
 MAX_COLAB_HOSTS = 2  # this account's working limit (a further assignment is refused)
+MINIMUM_HOST_CU = 1.0  # a runtime bills per hour, so below one unit none is worth starting
 ALLOWED_GPUS = ("T4", "L4", "G4", "A100", "H100")
 SESSION_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 STTN_MODEL_DIR = Path("edits/models/sttn-det/e109b9ddc1d0e8f153199dfa05c1d767546906d8")
@@ -233,12 +234,37 @@ def active_sessions(colab: Path) -> set[str]:
     return {name for name, hardware in sessions(colab).items() if hardware != "CPU"}
 
 
+def compute_units(colab: Path) -> float:
+    """The account's compute-unit balance, read from `colab usage` (never a token)."""
+    result = subprocess.run(
+        [str(colab), "usage"],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=60,
+        stdin=subprocess.DEVNULL,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise ReplayError(f"colab usage failed: {result.stderr.strip() or result.stdout.strip()}")
+    found = re.search(r"Current balance:\s*([0-9]+(?:\.[0-9]+)?)", result.stdout)
+    if found is None:
+        raise ReplayError("colab usage reported no compute-unit balance")
+    return float(found.group(1))
+
+
+def affordable_hosts(balance: float, *, most: int = MAX_COLAB_HOSTS) -> int:
+    """How many runtimes this balance pays for: one per unit, none once it is spent."""
+    return max(0, min(most, int(balance // MINIMUM_HOST_CU)))
+
+
 def scale(
     wanted: int,
     *,
     checkout: Path,
     gpu: str = DEFAULT_GPU,
     colab_path: Path | None = None,
+    balance: float | None = None,
 ) -> list[str]:
     """Start or stop the pool's runtimes to ``wanted`` hosts; answers what changed.
 
@@ -248,6 +274,11 @@ def scale(
     if not 0 <= wanted <= MAX_COLAB_HOSTS:
         raise ReplayError(f"wanted must be 0..{MAX_COLAB_HOSTS} Colab hosts")
     colab = colab_binary(colab_path)
+    if balance is None:
+        balance = compute_units(colab)
+    # The work left says how many runtimes would help; the compute-unit balance says how many
+    # the account can pay for. With no units the pool is empty and nothing new is started.
+    wanted = min(wanted, affordable_hosts(balance))
     running = active_sessions(colab)
     changes: list[str] = []
     for index, (session, alias) in enumerate(POOL):
@@ -298,9 +329,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "scale":
             left = remaining_chunks(checkout / "edits" / "work")
             wanted = wanted_hosts(left) if args.auto or args.wanted is None else args.wanted
-            changes = scale(wanted, checkout=checkout, gpu=args.gpu)
+            balance = compute_units(colab_binary())
+            wanted = min(wanted, affordable_hosts(balance))
+            changes = scale(wanted, checkout=checkout, gpu=args.gpu, balance=balance)
             print(
-                f"colab hosts: {wanted} (chunks left {left}); "
+                f"colab hosts: {wanted} (chunks left {left}, balance {balance:.2f} CU); "
                 + (", ".join(changes) if changes else "unchanged")
             )
             return 0

@@ -81,11 +81,19 @@ def test_the_target_keeps_the_frame_and_an_even_size() -> None:
     portrait = up.Movie(Path("m.mp4"), 64, 112, 30, Fraction(30))
     assert up.target_size(portrait, 1080) == (1080, 1890)
     assert up.target_size(portrait, 720) == (720, 1260)
+    assert up.target_size(portrait, 2160) == (2160, 3780)
     landscape = up.Movie(Path("m.mp4"), 112, 64, 30, Fraction(30))
     assert up.target_size(landscape, 1080) == (1890, 1080)
 
 
-def test_a_target_outside_1080_and_720_is_refused() -> None:
+def test_the_render_edge_is_a_target_above_a_delivered_source() -> None:
+    """The pass renders above the source: a target at or below it was written as it was, which made
+    the 720p switch's high-quality export a plain downscale."""
+    assert up.RENDER_EDGE in up.TARGETS
+    assert up.RENDER_EDGE > 1080
+
+
+def test_a_target_outside_the_delivered_edges_is_refused() -> None:
     movie = up.Movie(Path("m.mp4"), 64, 112, 30, Fraction(30))
     with pytest.raises(ReplayError):
         up.target_size(movie, 480)

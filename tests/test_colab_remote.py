@@ -54,11 +54,45 @@ def test_scale_starts_and_stops_only_what_changed(
     monkeypatch.setattr(colab_remote, "ensure_session", lambda *_a, **_kw: None)
     monkeypatch.setattr(colab_remote, "stop", stop)
 
-    assert colab_remote.scale(2, checkout=tmp_path) == ["started replay-gpu2"]
+    assert colab_remote.scale(2, checkout=tmp_path, balance=30.0) == ["started replay-gpu2"]
     assert started == [("replay-gpu2", "colab-replay2")]
-    assert colab_remote.scale(0, checkout=tmp_path) == ["stopped replay-gpu"]
+    assert colab_remote.scale(0, checkout=tmp_path, balance=30.0) == ["stopped replay-gpu"]
     assert stopped == ["replay-gpu"]
-    assert colab_remote.scale(1, checkout=tmp_path) == []  # nothing to change
+    assert colab_remote.scale(1, checkout=tmp_path, balance=30.0) == []  # nothing to change
+    # No compute units: the running runtime is stopped and nothing is started.
+    assert colab_remote.scale(2, checkout=tmp_path, balance=0.0) == ["stopped replay-gpu"]
+    assert started == [("replay-gpu2", "colab-replay2")]
+
+
+def test_the_compute_unit_balance_caps_the_pool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    colab = tmp_path / "colab"
+    colab.write_text("", encoding="utf-8")
+    reported = {"stdout": "Current balance: 5.50 compute units\nUsage rate: 0.00/hr\n"}
+
+    def usage(*_a: object, **_kw: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess([], 0, reported["stdout"], "")
+
+    monkeypatch.setattr("replay.colab_remote.subprocess.run", usage)
+    assert colab_remote.compute_units(colab) == 5.5
+    # One runtime per unit, never more than the account's limit, none once spent.
+    assert colab_remote.affordable_hosts(0.0) == 0
+    assert colab_remote.affordable_hosts(0.99) == 0
+    assert colab_remote.affordable_hosts(1.0) == 1
+    assert colab_remote.affordable_hosts(5.5) == colab_remote.MAX_COLAB_HOSTS
+    assert colab_remote.affordable_hosts(500.0) == colab_remote.MAX_COLAB_HOSTS
+
+    reported["stdout"] = "Usage rate: 0.00/hr\n"
+    with pytest.raises(ReplayError):
+        colab_remote.compute_units(colab)
+
+    def failed(*_a: object, **_kw: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess([], 1, "", "not signed in")
+
+    monkeypatch.setattr("replay.colab_remote.subprocess.run", failed)
+    with pytest.raises(ReplayError, match="not signed in"):
+        colab_remote.compute_units(colab)
 
 
 def test_a_cpu_only_runtime_is_replaced_instead_of_reused(
@@ -294,6 +328,7 @@ def test_the_command_line_prepares_reports_and_scales(
     monkeypatch.setattr(colab_remote, "status", lambda **kw: 0)
     monkeypatch.setattr(colab_remote, "stop", lambda **kw: 0)
     monkeypatch.setattr(colab_remote, "remaining_chunks", lambda work: 30)
+    monkeypatch.setattr(colab_remote, "compute_units", lambda _colab: 0.0)
     monkeypatch.setattr(colab_remote, "scale", lambda wanted, **kw: [f"started {wanted}"])
 
     assert colab_remote.main(["prepare", "--high-mem"]) == 0
@@ -302,9 +337,19 @@ def test_the_command_line_prepares_reports_and_scales(
     assert colab_remote.main(["status"]) == 0
     assert colab_remote.main(["stop"]) == 0
     assert colab_remote.main(["scale", "--wanted", "1"]) == 0
-    assert capsys.readouterr().out == "colab hosts: 1 (chunks left 30); started 1\n"
+    assert (
+        capsys.readouterr().out == "colab hosts: 0 (chunks left 30, balance 0.00 CU); started 0\n"
+    )
     assert colab_remote.main(["scale"]) == 0  # no --wanted: sized from the work left
-    assert capsys.readouterr().out == "colab hosts: 2 (chunks left 30); started 2\n"
+    assert (
+        capsys.readouterr().out == "colab hosts: 0 (chunks left 30, balance 0.00 CU); started 0\n"
+    )
+    # The balance caps the pool: the work left asks for two, one unit pays for one.
+    monkeypatch.setattr(colab_remote, "compute_units", lambda _colab: 1.0)
+    assert colab_remote.main(["scale"]) == 0
+    assert (
+        capsys.readouterr().out == "colab hosts: 1 (chunks left 30, balance 1.00 CU); started 1\n"
+    )
 
 
 def test_a_failing_command_is_reported(
