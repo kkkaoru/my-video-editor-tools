@@ -25,7 +25,7 @@ import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from replay import failure_notify, jobs, recording_queue, video_config
+from replay import failure_notify, jobs, recording_queue
 from replay.core import ReplayError
 from replay.recordings import record
 
@@ -39,16 +39,15 @@ DEFAULT_LIMIT = 1
 MAX_LIMIT = 20
 
 
-def session_config(
-    *, subtitles: bool, bgm: bool, silence_cut: bool = True
-) -> dict[str, object]:
+def session_config(*, subtitles: bool, bgm: bool, silence_cut: bool = True) -> dict[str, object]:
     """The choices a session start makes, as the recording's own settings.
 
     Keeping the source's own captions is ``cleanup.sourceCaptions: false`` (true removes them),
-    keeping the music is ``audio.delivery: original-mix``, which must record why it is kept, and
-    skipping the silent cut is ``cut.nonSpeech: false``, which the cut step reads to keep every
-    source frame (``replay.recording_caption_steps``). On is the pipeline's own default, so only
-    the skip is written.
+    and skipping the silent cut is ``cut.nonSpeech: false``, which the cut step reads to keep
+    every source frame (``replay.recording_caption_steps``). On is the pipeline's own default,
+    so only the skip is written. ``bgm`` is accepted (the Viewer's command line) but writes
+    nothing: the movie is always voice-only, and the music the session keeps is the separated
+    bed written beside it (``.bgm.m4a``).
     """
     config: dict[str, object] = {
         "version": 1,
@@ -56,8 +55,6 @@ def session_config(
     }
     if not silence_cut:
         config["cut"] = {"nonSpeech": False}
-    if bgm:
-        config["audio"] = {"delivery": "original-mix", "intent": video_config.SESSION_BGM_INTENT}
     return config
 
 

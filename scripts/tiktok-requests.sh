@@ -45,7 +45,7 @@ ensure_runner() {
 }
 
 case "${1:-}" in
-  status) exec "${watching[@]}" --status ;;
+  status) exec "${watching[@]}" --captures private/jobs --status ;;
   watch) exec "${watching[@]}" --until-event ;;
   pause) exec .venv/bin/python -m replay.recording_queue pause-all --queue "$queue" ;;
   resume)

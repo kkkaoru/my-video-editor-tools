@@ -187,7 +187,6 @@ def test_the_session_choices_become_the_recordings_settings(tmp_path: Path) -> N
     assert config == {
         "version": 1,
         "cleanup": {"sourceCaptions": False},
-        "audio": {"delivery": "original-mix", "intent": video_config.SESSION_BGM_INTENT},
     }
     video_config.validated(config)
     # A recording that already decided keeps its settings.
@@ -213,9 +212,7 @@ def test_skipping_the_silent_cut_is_written_for_the_cut_step(tmp_path: Path) -> 
     written = json.loads((root / "video-config.json").read_text(encoding="utf-8"))
     assert written["cut"] == {"nonSpeech": False}
     # On stays the pipeline's default: no key, so an existing file is unchanged.
-    assert "cut" not in tiktok_intake.session_config(
-        subtitles=False, bgm=False, silence_cut=True
-    )
+    assert "cut" not in tiktok_intake.session_config(subtitles=False, bgm=False, silence_cut=True)
 
 
 def test_the_command_passes_the_silent_cut_choice_to_the_recording(
