@@ -70,7 +70,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         # The live name under each icon is the edits' setting, not the plan's (the Viewer hands it
         # to the plan it draws), so a name drawn over a caption is measured here too.
         edits = movie.with_name(movie.stem + ".caption-edits.json")
-        label = json.loads(edits.read_text(encoding="utf-8")).get("label") if edits.exists() else None
+        label = (
+            json.loads(edits.read_text(encoding="utf-8")).get("label") if edits.exists() else None
+        )
         found = caption_layout_file.escapes(plan, layout, faces)
         over = caption_layout_file.collisions(plan, layout, faces, label)
         print(json.dumps({"escapes": len(found), "titles": found,

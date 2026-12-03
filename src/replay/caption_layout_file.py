@@ -578,6 +578,7 @@ def stacked(
             return (held, ends[other] - starts[other])
 
         anchor = max(order, key=carries)
+
         # The anchor keeps the top it would have alone, and every other row keeps its own top too
         # unless it would be drawn over a row it is alive with, and then moves just clear of it. A
         # caption that spans a speaker change therefore stays put while the captions that come and
@@ -598,9 +599,10 @@ def stacked(
                 for taken in placed_rows:
                     if not (starts[other] < ends[taken] and starts[taken] < ends[other]):
                         continue
-                    meets = top < out[taken] + span(taken) + STACK_GAP and out[taken] < top + span(
-                        other
-                    ) + STACK_GAP
+                    meets = (
+                        top < out[taken] + span(taken) + STACK_GAP
+                        and out[taken] < top + span(other) + STACK_GAP
+                    )
                     if not meets:
                         continue
                     above = out[taken] - span(other) - STACK_GAP
@@ -705,7 +707,11 @@ def placed_titles(
         side_left, side_right = side_margins(plan)
         left_edge = width / 2 + block_x - half
         room = width - side_right - left_edge
-        if "safeLeft" in plan and "safeRight" in plan and room < 2 * half <= width - side_left - side_right:
+        if (
+            "safeLeft" in plan
+            and "safeRight" in plan
+            and room < 2 * half <= width - side_left - side_right
+        ):
             style = record(title.get("style", common))
             rim = 2 * (real(style["rim"], "rim") + 2)
             em = (2 * half - rim) / size
@@ -789,9 +795,7 @@ def placed_titles(
         if lanes
         else (placed, [1.0] * len(titles))
     )  # fmt: skip
-    sizes = [
-        float(str(item["size"])) * scale for item, scale in zip(resolved, scales, strict=True)
-    ]
+    sizes = [float(str(item["size"])) * scale for item, scale in zip(resolved, scales, strict=True)]
     return [
         {"x": item["x"], "basis": item["basis"],
          "y": height / 2
@@ -853,9 +857,7 @@ def drawn(
     safe_right = real(plan["safeRight"], "safeRight") if "safeRight" in plan else 0.0
     found: list[dict[str, object]] = []
     positions, sizes = placed_titles(plan, layout or {}, faces, label)
-    for title, placed, size in zip(
-        rows(plan["titles"], "titles"), positions, sizes, strict=True
-    ):
+    for title, placed, size in zip(rows(plan["titles"], "titles"), positions, sizes, strict=True):
         style = record(title.get("style", common))
         # The block is drawn at the size ``placed_titles`` kept after shrinking it to fit its
         # room: measuring it at the plan's size reported blocks that are never drawn.
@@ -882,9 +884,7 @@ def drawn(
     return found
 
 
-def meets(
-    one: tuple[float, float, float, float], other: tuple[float, float, float, float]
-) -> bool:
+def meets(one: tuple[float, float, float, float], other: tuple[float, float, float, float]) -> bool:
     """Whether two drawn rectangles share pixels (left, top, right, bottom)."""
     return (
         one[0] < other[2] - SLACK
@@ -913,11 +913,14 @@ def collisions(
                 break
             frame = max(int(str(first["startFrame"])), int(str(second["startFrame"])))
             for kind, rect in (
-                ("block", first["block"]), ("icon", first["icon"]), ("label", first["label"])
+                ("block", first["block"]),
+                ("icon", first["icon"]),
+                ("label", first["label"]),
             ):
                 for other_kind, other_rect in (
-                    ("block", second["block"]), ("icon", second["icon"]),
-                    ("label", second["label"])
+                    ("block", second["block"]),
+                    ("icon", second["icon"]),
+                    ("label", second["label"]),
                 ):
                     if rect is None or other_rect is None or not meets(rect, other_rect):
                         continue
@@ -943,9 +946,7 @@ def escapes(
     common = record(plan["style"])
     found: list[dict[str, object]] = []
     positions, sizes = placed_titles(plan, layout or {}, faces)
-    for title, placed, size in zip(
-        rows(plan["titles"], "titles"), positions, sizes, strict=True
-    ):
+    for title, placed, size in zip(rows(plan["titles"], "titles"), positions, sizes, strict=True):
         style = record(title.get("style", common))
         # The block is drawn at the size ``placed_titles`` kept after shrinking it to fit its
         # room: measuring it at the plan's size reported blocks that are never drawn.

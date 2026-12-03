@@ -392,9 +392,7 @@ def test_dense_retained_cues_are_replanned_away_instead_of_delayed() -> None:
     # than the last, and the full text survives to the end.
     assert 1 <= len(shown) < len(captions)
     assert shown[-1].cue.text == text
-    assert [item.cue.text for item in shown] == sorted(
-        (item.cue.text for item in shown), key=len
-    )
+    assert [item.cue.text for item in shown] == sorted((item.cue.text for item in shown), key=len)
 
 
 def test_a_short_run_of_subframe_cues_moves_the_next_one_within_the_budget() -> None:
