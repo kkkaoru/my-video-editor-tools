@@ -212,6 +212,16 @@ final class CaptionEditDraft: Identifiable {
 
     func icon(_ speaker: String) -> CaptionEdits.Icon { edits.icons[speaker] ?? .init() }
 
+    /// The caption block's width as a share of the frame: what the side margins leave.
+    var blockWidth: Double {
+        get { 100 - (edits.safeLeftPercent ?? 0) - (edits.safeRightPercent ?? 0) }
+        set {
+            let margin = max(0, (100 - newValue) / 2)
+            edits.safeLeftPercent = margin
+            edits.safeRightPercent = margin
+        }
+    }
+
     /// The names' look, starting from the plan style when the edits have none yet.
     var label: CaptionEdits.Label {
         get { edits.label ?? .init() }
@@ -495,6 +505,16 @@ struct CaptionEditSheet: View {
                     stepperRow("話者の間隔", $draft.edits.spacing, step: 4)
                 }
             }
+            // The caption block's width is its side margins' other side (user, 2026-12-01).
+            GridRow {
+                Text("字幕の幅")
+                Slider(
+                    value: Binding(
+                        get: { draft.blockWidth }, set: { draft.blockWidth = $0 }),
+                    in: 40...100)
+                Text(String(format: "%.0f%%", draft.blockWidth)).monospacedDigit()
+            }
+            .accessibilityLabel("字幕の幅")
             ForEach(draft.speakers.filter { $0.iconBox != nil }, id: \.id) { speaker in
                 GroupBox(speaker.name + " のアイコン") {
                     Grid(alignment: .leading) {

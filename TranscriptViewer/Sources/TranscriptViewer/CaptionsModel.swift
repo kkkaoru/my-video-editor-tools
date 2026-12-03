@@ -223,6 +223,25 @@ final class CaptionsModel {
     @ObservationIgnored private var watching: Task<Void, Never>?
     /// True while the checkout's `replay.caption_rows` rewrites the open movie's plan.
     private(set) var aligningPlan = false
+    /// 話者: the three lanes' names typed for this video, in lane order; the plan holds them once
+    /// applied (`replay.caption_speakers`), so an empty lane is not a speaker.
+    var speakerNames = ["", "", ""]
+    /// Which of them the video's captions start on.
+    var defaultSpeakerName = ""
+    /// True while `replay.caption_speakers` rewrites the open movie's plan.
+    private(set) var applyingSpeakers = false
+    /// Runs that writer; injectable so tests never start a process.
+    @ObservationIgnored var writeSpeakers: @Sendable (URL, [String], String) async -> (
+        status: Int32, output: String
+    ) = { movie, names, speaker in
+        guard let checkout = BGMLibraryModel.checkout else { return (-1, "checkout not found") }
+        var arguments = ["-B", "-m", "replay.caption_speakers", movie.path]
+        for name in names { arguments += ["--speaker", name] }
+        arguments += ["--default", speaker]
+        return await BGMLibraryModel.run(
+            checkout.appending(path: ".venv/bin/python"), arguments, in: checkout,
+            environment: ["PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"])
+    }
     /// Runs that fixer; injectable so tests never start a process.
     @ObservationIgnored var alignRows: @Sendable (URL) async -> (status: Int32, output: String) = {
         movie in
@@ -397,6 +416,8 @@ final class CaptionsModel {
         loadPreset(movie)
         loadStandIn()
         loadLiveEdits()
+        speakerNames = ["", "", ""]
+        defaultSpeakerName = ""
         reload()
         if let movie { watch(movie) }
     }
@@ -425,6 +446,7 @@ final class CaptionsModel {
                 pendingBannerStyle = nil
                 issue = nil
                 layout = captions?.layout ?? .plan
+                seedSpeakers()
                 refresh()
             case .failure(let error): issue = error.localizedDescription
             }
@@ -449,6 +471,52 @@ final class CaptionsModel {
                 return
             }
             guard self.movie == movie else { return }
+            reload()
+        }
+    }
+
+    /// The names the plan holds, until this video's own are typed over them.
+    private func seedSpeakers() {
+        guard speakerNames.allSatisfy({ $0.trimmingCharacters(in: .whitespaces).isEmpty })
+        else { return }
+        let names = speakers.map(\.name)
+        speakerNames = (0..<3).map { $0 < names.count ? names[$0] : "" }
+        if !names.contains(defaultSpeakerName) { defaultSpeakerName = names.last ?? "" }
+    }
+
+    /// The names that would be written: the non-empty lanes, in lane order.
+    var typedSpeakerNames: [String] {
+        speakerNames.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    var canApplySpeakers: Bool {
+        let names = typedSpeakerNames
+        return !applyingSpeakers && names.count >= 2 && Set(names).count == names.count
+            && names.contains(defaultSpeakerName)
+    }
+
+    /// Makes this video multi-speaker: the typed names become the plan's speaker table and every
+    /// caption not yet separated goes to the default speaker, the rest of the look from the plan
+    /// (`replay.caption_speakers`). A human separates the lines afterwards, one caption at a time.
+    func applySpeakers() {
+        guard let movie, canApplySpeakers else { return }
+        let names = typedSpeakerNames
+        let speaker = defaultSpeakerName
+        applyingSpeakers = true
+        let writeSpeakers = writeSpeakers
+        Task { [weak self] in
+            let result = await writeSpeakers(movie, names, speaker)
+            guard let self else { return }
+            applyingSpeakers = false
+            guard result.status == 0 else {
+                issue =
+                    result.output.isEmpty
+                    ? "話者を設定できませんでした"
+                    : result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                return
+            }
+            guard self.movie == movie else { return }
+            speakerNames = ["", "", ""]
             reload()
         }
     }

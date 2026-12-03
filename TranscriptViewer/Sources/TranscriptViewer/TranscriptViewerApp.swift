@@ -146,7 +146,9 @@ struct TranscriptViewerApp: App {
             Task { @MainActor in
                 let status = await SelfCheck.groupExportCheck(
                     movie: check.movie, group: check.group, folder: check.folder,
-                    sourceResolution: check.sourceResolution, inLibrary: check.inLibrary)
+                    sourceResolution: check.sourceResolution, inLibrary: check.inLibrary,
+                    noReplace: check.noReplace, upscale: check.upscale,
+                    noHighQuality: check.noHighQuality, skipFaceGate: check.skipFaceGate)
                 exit(status)
             }
         }
@@ -201,6 +203,13 @@ struct TranscriptViewerApp: App {
         if let check = SelfCheck.captionEditsRequest(arguments) {
             Task { @MainActor in
                 exit(await SelfCheck.captionEditsCheck(movie: check.movie, srt: check.srt))
+            }
+        }
+        // `--self-check-speakers MOVIE`: the Viewer's own path reads the delivery's speaker table,
+        // the labels beside it and puts every caption on one of them (user, 2026-11-29).
+        if let movie = SelfCheck.speakersRequest(arguments) {
+            Task { @MainActor in
+                exit(await SelfCheck.speakersCheck(movie: movie))
             }
         }
         // `--write-caption-srt MOVIE`: the .srt beside the movie is its transcript with only the

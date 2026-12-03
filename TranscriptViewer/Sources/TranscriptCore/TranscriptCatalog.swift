@@ -117,6 +117,10 @@ public enum TranscriptCatalog {
     public static func checkoutLibrary(near bundle: URL, fileManager: FileManager = .default)
         -> URL?
     {
+        // The app is often installed as a symlink into dist/ (user, 2026-12-01): the path it was
+        // launched by names ~/Applications, and the checkout was never found, so the list fell
+        // back to an empty folder.
+        let bundle = bundle.resolvingSymlinksInPath()
         guard bundle.pathExtension == "app",
             bundle.deletingLastPathComponent().lastPathComponent == "dist"
         else { return nil }

@@ -318,7 +318,11 @@ struct TranscriptRootView: View {
 
     /// The queues' recordings this list holds no movie for yet, so a fetch in progress is visible.
     var pendingJobs: [VideoIntakeModel.Job] {
-        intake?.pendingJobs(held: session.videos.compactMap(\.recordingID)) ?? []
+        // A source download has no `-review` identity, so its own row claims the job by filename.
+        let covered =
+            session.videos.compactMap(\.recordingID)
+            + session.videos.compactMap { intake?.job(forMovie: $0.movieURL)?.id }
+        return intake?.pendingJobs(held: covered) ?? []
     }
 
     var body: some View {
@@ -383,7 +387,7 @@ struct TranscriptRootView: View {
                                 // A narrow list cuts a title with no break in it short.
                                 .help(video.title)
                             // The runner's own numbers, only for a video the queues still hold.
-                            if let job = intake?.job(for: video.recordingID) {
+                            if let job = intake?.job(forMovie: video.movieURL) {
                                 PipelineProgressRow(job: job)
                             }
                         }
@@ -979,8 +983,36 @@ struct TranscriptRootView: View {
                 .help("動画ファイルをFinderで表示します")
             Button("Copy Path", systemImage: "doc.on.doc") { copyPath(video.movieURL.path) }
                 .help("動画ファイルのパスをコピーします")
+            if hasLayers(video.movieURL) {
+                Button("レイヤーを重ねて書き出す", systemImage: "square.3.layers.3d") {
+                    exportLayers(video)
+                }
+                .help("背景とキャラクターを重ねた動画を、元の動画の隣に書き出します")
+            }
             Button("Delete", systemImage: "trash", role: .destructive) { deleteMovie(video) }
                 .help("動画ファイルをゴミ箱に移動します（あとで戻せます）")
+        }
+    }
+
+    /// Whether the movie carries separated layers (`layers.json`) to stack.
+    func hasLayers(_ movie: URL) -> Bool {
+        FileManager.default.fileExists(
+            atPath: movie.deletingLastPathComponent().appending(path: LayerManifest.fileName)
+                .path(percentEncoded: false))
+    }
+
+    /// Write the stack beside the movie, once: the copy itself is never replaced.
+    func exportLayers(_ video: VideoTranscript) {
+        Task {
+            do {
+                guard let written = try await LayeredMovie.export(movie: video.movieURL) else {
+                    return
+                }
+                revealInFinder(written)
+            } catch {
+                session.errorText = "レイヤーを書き出せません: \(error.localizedDescription)"
+                session.showsError = true
+            }
         }
     }
 

@@ -234,12 +234,32 @@ struct CaptionStyleOptions: View {
                 Button("既定値で設定") { model.setSafeZone(CaptionsModel.defaultSafeZone) }
             }
         }
+        Section("話者（この動画の話し手）") {
+            ForEach(Array(model.speakerNames.indices), id: \.self) { index in
+                TextField(Self.lanes[index], text: $model.speakerNames[index])
+                    .accessibilityLabel("話者\(index + 1)（\(Self.lanes[index])）の名前")
+            }
+            Picker("既定の話者", selection: $model.defaultSpeakerName) {
+                ForEach(model.typedSpeakerNames, id: \.self) { name in Text(name).tag(name) }
+            }
+            .pickerStyle(.segmented)
+            .accessibilityLabel("既定の話者")
+            Button("この動画の話者を設定") { model.applySpeakers() }
+                .disabled(!model.canApplySpeakers)
+                .accessibilityHint("名前を保存し、まだ分けていない字幕をすべて既定の話者に置きます")
+            Text("設定すると、字幕はすべて既定の話者に付きます。話し分けは字幕ごとに選べます")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
         if !model.speakers.isEmpty {
             Section("話者ごとの位置") {
                 ForEach(model.speakers, id: \.id) { speaker in speakerPosition(speaker) }
             }
         }
     }
+
+    /// The lanes' names, in the plan's order.
+    static let lanes = ["左", "中央", "右"]
 
     static let width = 460.0
     static let height = 640.0

@@ -716,6 +716,7 @@ struct TranscriptCatalogTests {
         try FileManager.default.createDirectory(at: edits, withIntermediateDirectories: true)
         let app = root.appending(
             path: "TranscriptViewer/dist/TranscriptViewer.app", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
         #expect(TranscriptCatalog.checkoutLibrary(near: app) == edits)
         #expect(
             TranscriptCatalog.checkoutLibrary(
@@ -724,6 +725,13 @@ struct TranscriptCatalogTests {
         #expect(
             TranscriptCatalog.checkoutLibrary(near: root.appending(path: "dist/Other.app")) == nil)
         #expect(TranscriptCatalog.checkoutLibrary(near: root.appending(path: "other.app")) == nil)
+        // Installed as a symlink into dist/: the launch path names another folder, and the
+        // checkout is still the one the app was built from (user, 2026-12-01).
+        let link = root.appending(path: "Applications/TranscriptViewer.app")
+        try FileManager.default.createDirectory(
+            at: link.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: app)
+        #expect(TranscriptCatalog.checkoutLibrary(near: link) == edits.resolvingSymlinksInPath())
         try FileManager.default.removeItem(at: edits)
         #expect(TranscriptCatalog.checkoutLibrary(near: app) == nil)
         try FileManager.default.removeItem(at: root)
