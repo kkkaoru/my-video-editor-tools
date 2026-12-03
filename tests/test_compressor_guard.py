@@ -151,6 +151,16 @@ def test_a_hanging_compressor_is_force_quit(tmp_path: Path) -> None:
     assert "pkill -KILL" in machine.calls
 
 
+def test_a_controller_that_starts_after_two_minutes_still_counts_as_ready(tmp_path: Path) -> None:
+    # Compressor Creator Studio took about two minutes to spawn JobControllerService after a cold
+    # launch (2026-12-02); the old 120 s deadline failed the step on a healthy restart.
+    machine = Machine(hangs=False, boot=15)
+    ticks = iter(range(0, 100_000, 10))
+    guard.restart(tmp_path / "Compressor.app", call=machine, sleep=lambda _s: None,
+                  clock=lambda: float(next(ticks)))  # fmt: skip
+    assert machine.controller_checks == 16
+
+
 def test_a_controller_that_never_starts_fails_the_restart(tmp_path: Path) -> None:
     machine = Machine(hangs=False, boot=10_000)
     ticks = iter(range(0, 100_000, 10))

@@ -27,7 +27,10 @@ from replay.recordings import record
 
 CONTROLLER_DOWN = re.compile(r"ジョブコントローラがダウンしています|job controller is down")
 QUIT_SECONDS = 30.0
-READY_SECONDS = 120.0
+# A cold launch of Compressor Creator Studio spawns JobControllerService only after about two
+# minutes (measured 2026-12-02), and a loaded machine takes longer; 120 s failed the step and the
+# whole encode with it.
+READY_SECONDS = 300.0
 POLL_SECONDS = 2.0
 CONTROLLER = "JobControllerService"
 TAIL_BYTES = 64 * 1024

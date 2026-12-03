@@ -42,6 +42,7 @@ LOST_POLLS = 30  # about 5 minutes absent from the history
 SHARED_MONITOR = checkout_root() / "edits/work/compressor-monitor"
 SUBMITTED_AT = "%Y/%m/%d %H:%M:%S"
 MAX_STDERR_CHARS = 2000
+REJECTION_RECEIPTS = 5
 MAX_JOBS = 20_000
 MAX_IN_FLIGHT = 64
 MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024
@@ -150,6 +151,9 @@ def parse_submission(text: str) -> str:
 def parse_status(text: str) -> str:
     start = text.find("[")
     if start < 0:
+        if not text.strip():
+            # The CLI exits zero and prints nothing when it lists no job at all.
+            return PENDING
         raise ReplayError("Compressor returned no job status")
     rows = json.loads(text[start:])
     if rows == []:
@@ -203,6 +207,8 @@ def parse_snapshot(text: str) -> dict[str, str]:
         raise ReplayError("Compressor snapshot exceeds its byte budget")
     start = text.find("[")
     if start < 0:
+        if not text.strip():
+            return {}  # an empty listing is no jobs, not a failed observation
         raise ReplayError("Compressor returned no job status")
     rows = json.loads(text[start:])
     if not isinstance(rows, list):
@@ -225,7 +231,7 @@ def submitted_since(text: str, name: str, since: float) -> bool:
     Compressor reports submission times in whole local seconds; a time it does not report in
     that form counts as a match, so an unreadable row never authorizes a resubmission.
     """
-    rows = json.loads(text[text.find("[") :])
+    rows = json.loads(text[text.find("[") :]) if "[" in text else []
     for row in _snapshot_jobs(rows):
         if row.get("name") != name:
             continue
@@ -402,6 +408,33 @@ def verify_submission(job: Job, saved: dict[str, object], *, rehash: bool) -> bo
     return True
 
 
+def _denied(stderr: str) -> bool:
+    """Compressor's own refusal when its sandbox has no access to the output folder."""
+    return any(marker in stderr for marker in ("アクセス権", "access rights", "権限がありません"))
+
+
+def _rejected(saved: dict[str, object]) -> bool:
+    """A rejection receipt means the submit CLI failed and queued nothing: resubmit it."""
+    rejection = saved.get("rejectedSubmission")
+    return isinstance(rejection, dict) and isinstance(rejection.get("exitCode"), int)
+
+
+def _unrecorded_rejection(state: Path, job: Job) -> bool:
+    """A rejection receipt newer than the job's receipt: the retried submission never recorded.
+
+    ``_resubmit_rejected`` writes the evidence before submitting again, so a process that stops
+    between the two leaves a rejection that the job's own receipt does not name.
+    """
+    main = state / f"{job.name}.json"
+    if not main.is_file():
+        return False
+    written = main.stat().st_mtime
+    return any(
+        receipt.stat().st_mtime > written
+        for receipt in state.glob(f"{job.name}.rejected-*.receipt.json")
+    )
+
+
 def _state(directory: Path, job: Job) -> dict[str, object]:
     path = directory / f"{job.name}.json"
     return record(json.loads(path.read_text(encoding="utf-8"))) if path.is_file() else {}
@@ -506,9 +539,17 @@ class Batch:
         self._snapshot()
         return not submitted_since(str(self.monitor_response), job.source.name, started)
 
+    def _rejection_receipt(self, job: Job) -> Path:
+        """A free receipt path, so every rejection keeps its own receipt."""
+        for index in range(REJECTION_RECEIPTS):
+            path = self.state / f"{job.name}.rejected-{index}.receipt.json"
+            if not path.exists():
+                return path
+        raise ReplayError(f"Compressor rejected {job.name} too often; inspect {self.state}")
+
     def _resubmit_rejected(self, job: Job, error: subprocess.CalledProcessError) -> str:
         """Submit a part again once after Compressor rejected it without queueing it."""
-        evidence = self.state / f"{job.name}.rejected-0.receipt.json"
+        evidence = self._rejection_receipt(job)
         with evidence.open("xb") as stream:
             os.fchmod(stream.fileno(), 0o600)
             stream.write((self.state / f"{job.name}.json").read_bytes())
@@ -517,6 +558,12 @@ class Batch:
             file=sys.stderr,
             flush=True,
         )
+        if _denied(str(error.stderr or "")):
+            # A sandboxed Compressor only writes where the user granted it: retrying is futile.
+            raise ReplayError(
+                f"Compressor cannot write into {job.output.parent}; add that folder as a "
+                f"custom location in Compressor (rejection kept in {evidence})"
+            )
         attempt: dict[str, object] = {
             "rejectedSubmission": {
                 "exitCode": error.returncode,
@@ -675,6 +722,25 @@ def actual_output(requested: Path) -> Path:
     return matches[0]
 
 
+def _presubmit_queued_nothing(saved: dict[str, object], batch: Batch, job: Job) -> bool:
+    """A receipt written before submitting, and no job of this part in Compressor's own list.
+
+    A process that stops between writing the marker and submitting leaves a receipt no
+    rejection explains. Compressor's list of every job is the observation that settles it,
+    once the marker is older than a submission of ours could still be running.
+    """
+    if saved.get("fingerprintMoment") != "before-submit":
+        return False
+    path = batch.state / f"{job.name}.json"
+    if not path.is_file():
+        return False
+    written = path.stat().st_mtime
+    if time.time() - written < SUBMIT_TIMEOUT_SECONDS:
+        return False
+    batch.snapshot()
+    return not submitted_since(str(batch.monitor_response), job.name, written)
+
+
 def run(
     jobs: Sequence[Job],
     batch: Batch,
@@ -734,6 +800,16 @@ def run(
         if status == "submitting":
             if on_ambiguous is not None and job_id is None:
                 on_ambiguous(job.name)
+                continue
+            rejected = _rejected(saved) or _unrecorded_rejection(batch.state, job)
+            if (
+                job_id is None
+                and not monitor_only
+                and (rejected or _presubmit_queued_nothing(saved, batch, job))
+            ):
+                # A recorded rejection queued nothing; its receipt keeps the evidence.
+                (batch.state / f"{job.name}.json").unlink()
+                queue.append(job)
                 continue
             raise ReplayError(f"Submission outcome of {job.name} is unknown; inspect it first")
         if isinstance(job_id, str):

@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import time
 from collections.abc import Sequence
@@ -142,6 +143,35 @@ def test_unknown_submission_outcome_stops(tmp_path: Path) -> None:
         batch.run(
             batch.read_jobs(jobs), make_batch(tmp_path, FakeCompressor(output, [])), in_flight=1
         )
+
+
+def test_stale_pre_submit_receipt_is_resubmitted_when_compressor_lists_no_job(
+    tmp_path: Path,
+) -> None:
+    jobs, output = job_file(tmp_path)
+    state = tmp_path / "state"
+    state.mkdir()
+    receipt = state / "alpha-0000.json"
+    receipt.write_text('{"status": "submitting", "fingerprintMoment": "before-submit"}')
+    old = time.time() - batch.SUBMIT_TIMEOUT_SECONDS - 1
+    os.utime(receipt, (old, old))
+    fake = FakeCompressor(output, ["[]", "Successful"])
+    assert batch.run(batch.read_jobs(jobs), make_batch(tmp_path, fake), in_flight=1) == 1
+    assert any("-jobpath" in call for call in fake.calls)
+
+
+def test_recent_pre_submit_receipt_stays_unknown(tmp_path: Path) -> None:
+    jobs, output = job_file(tmp_path)
+    state = tmp_path / "state"
+    state.mkdir()
+    receipt = state / "alpha-0000.json"
+    marker = '{"status": "submitting", "fingerprintMoment": "before-submit"}'
+    receipt.write_text(marker)
+    fake = FakeCompressor(output, [])
+    with pytest.raises(ReplayError, match="unknown"):
+        batch.run(batch.read_jobs(jobs), make_batch(tmp_path, fake), in_flight=1)
+    assert fake.calls == []
+    assert receipt.read_text() == marker
 
 
 @pytest.mark.parametrize("status", ["Failed", "Failed: job controller is down"])
@@ -1624,6 +1654,34 @@ def test_a_rejected_submission_that_queued_nothing_is_submitted_once_more(tmp_pa
     assert len(calls) == 4
 
 
+def test_a_rejection_whose_retry_never_recorded_itself_is_submitted_again(
+    tmp_path: Path,
+) -> None:
+    """The process can stop between the rejection evidence and the retried submission."""
+    jobs_path, output = job_file(tmp_path)
+    state = tmp_path / "state"
+    state.mkdir()
+    main = state / "alpha-0000.json"
+    main.write_text(json.dumps({"status": "submitting", "jobID": None}), encoding="utf-8")
+    evidence = state / "alpha-0000.rejected-0.receipt.json"
+    evidence.write_text(main.read_text(encoding="utf-8"), encoding="utf-8")
+    later = main.stat().st_mtime + 60
+    os.utime(evidence, (later, later))
+    calls: list[list[str]] = []
+
+    def runner(arguments: Sequence[str]) -> str:
+        calls.append(list(arguments))
+        if "-jobpath" in arguments:
+            return SUBMITTED
+        output.write_bytes(b"movie")
+        return SUCCESS
+
+    worker = batch.Batch(state, Path("/Compressor"), "test", runner, lambda _s: None)
+    assert batch.run(batch.read_jobs(jobs_path), worker, in_flight=1) == 1
+    assert json.loads(main.read_text(encoding="utf-8"))["status"] == "Successful"
+    assert any("-jobpath" in call for call in calls)
+
+
 def test_a_rejected_submission_that_compressor_lists_stays_unknown(tmp_path: Path) -> None:
     jobs_path, _output = job_file(tmp_path)
     calls: list[list[str]] = []
@@ -1694,3 +1752,46 @@ def test_submitted_since_matches_only_newer_rows_of_the_part() -> None:
     assert batch.submitted_since(rows, "c.moti", since) is False
     unreadable = '[{"jobStatus":{"jobid":"J1","status":"Successful","name":"a.moti"}}]'
     assert batch.submitted_since(unreadable, "a.moti", since) is True
+
+
+def test_a_recorded_rejection_is_submitted_again_on_resume(tmp_path: Path) -> None:
+    jobs_path, output = job_file(tmp_path)
+    state = tmp_path / "state"
+    state.mkdir()
+    rejected = {
+        "status": "submitting",
+        "rejectedSubmission": {"exitCode": 3, "stderr": "no access"},
+    }
+    (state / "alpha-0000.json").write_text(json.dumps(rejected), encoding="utf-8")
+    calls: list[list[str]] = []
+
+    def runner(arguments: Sequence[str]) -> str:
+        calls.append(list(arguments))
+        if "-jobpath" in arguments:
+            return SUBMITTED
+        if len(calls) == 2:
+            return "[]"
+        output.write_bytes(b"movie")
+        return SUCCESS
+
+    worker = batch.Batch(state, Path("/Compressor"), "test", runner, lambda _s: None)
+    assert batch.run(batch.read_jobs(jobs_path), worker, in_flight=1) == 1
+    saved = json.loads((state / "alpha-0000.json").read_text(encoding="utf-8"))
+    assert saved["status"] == "Successful"
+    assert any("-jobpath" in call for call in calls)
+
+
+def test_a_denied_output_folder_is_named_instead_of_retried(tmp_path: Path) -> None:
+    jobs_path, _output = job_file(tmp_path)
+    calls: list[list[str]] = []
+
+    def runner(arguments: Sequence[str]) -> str:
+        calls.append(list(arguments))
+        if "-jobpath" in arguments:
+            raise subprocess.CalledProcessError(3, "submit", stderr="アクセス権がありません。")
+        return "[]"
+
+    worker = batch.Batch(tmp_path / "state", Path("/Compressor"), "test", runner, lambda _s: None)
+    with pytest.raises(ReplayError, match="custom location"):
+        batch.run(batch.read_jobs(jobs_path), worker, in_flight=1)
+    assert sum(1 for call in calls if "-jobpath" in call) == 1
