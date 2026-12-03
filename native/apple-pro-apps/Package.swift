@@ -28,6 +28,10 @@ let package = Package(
       path: "Sources/CaptionAlphaRender"),
     .executableTarget(name: "audio-clock-probe", path: "Sources/AudioClockProbe"),
     .testTarget(name: "AudioClockProbeTests", dependencies: ["audio-clock-probe"]),
+    .executableTarget(name: "foreground-matte", path: "Sources/ForegroundMatte"),
+    .testTarget(name: "ForegroundMatteTests", dependencies: ["foreground-matte"]),
+    .executableTarget(name: "source-picture", path: "Sources/PictureArea"),
+    .testTarget(name: "PictureAreaTests", dependencies: ["source-picture"]),
     .executableTarget(
       name: "audio-encoding-capabilities", path: "Sources/AudioEncodingCapabilities"),
     .testTarget(

@@ -12,6 +12,7 @@ The pinned `Package.resolved` and existing SwiftPM targets are retained.
 | --- | --- |
 | Native decoding, audio measurement, SoundAnalysis, OCR | `Sources/ProAppsCore/` |
 | Sequential face detection and tracking | `FaceTrackProbe.swift`, `FaceTracking.swift` |
+| Sampled foreground-instance mask PNG export | `Sources/ForegroundMatte/` |
 | Native edit recipes, encoding, overlays, Motion/FCP interchange | `Sources/ProAppsCore/` |
 | Validated CLI/MCP dispatch | `Sources/AppleProApps/` |
 | Source-bound collection, ASR, separation, cuts, captions, rendering and completion | repository `src/replay/` |
@@ -357,6 +358,58 @@ Retained mask providers, including padding/backing storage, have a cumulative
 also uses bounded visited and queue storage. Vision's own allocation is separate.
 Tests use synthetic masks, decoded fixtures and injected operations; real-source
 observations require separate, bounded execution and provenance evidence.
+
+## Sampled foreground matte export
+
+`foreground-matte REQUEST.json` writes Apple Vision foreground-instance masks for
+sampled frames of one local video, so a caller can cut a character out of a fixed
+region. It reads the source only and never modifies it; Vision runs locally and no
+network client is used. The request is:
+
+```json
+{"path": "/absolute/source.mp4",
+ "crop": {"x": 1400, "y": 540, "width": 520, "height": 520},
+ "rate": 15,
+ "directory": "/absolute/out",
+ "prefix": "mask",
+ "seconds": 3.0}
+```
+
+`crop` is a top-left pixel rectangle in the display-oriented frame; every edge must
+be even and inside the frame (at most 16384 per edge and 16 megapixels). `rate` is
+an integer 1–1000 masks per second. `directory` is created, with parents, when
+missing. `prefix` is 1–80 ASCII letters, digits, `-`, `_` or `.` without a leading
+dot. The optional `seconds` stops sampling after that many seconds of source.
+
+One `AVAssetReader` pass decodes the video sequentially and never seeks per sample.
+Slot `i` is scheduled at exactly `i / rate` seconds; the first decoded frame whose
+presentation time is at or after that slot is taken for it, and one frame serves at
+most one slot. A variable-frame-rate or sparse source is therefore sampled by its
+actual presentation times without interpolation: masks can be fewer than
+`duration × rate`, and a slot whose frame was consumed by an earlier slot waits for
+the next later frame. The nominal frame rate only bounds the runaway decode budget;
+it never invents a frame.
+
+Each selected frame is cropped with one shared `CIContext` and measured by
+`VNGenerateForegroundInstanceMaskRequest` revision 1. The union of `allInstances` is
+scaled back to the crop and written as an 8-bit greyscale PNG (255 = character,
+0 = background) at `<prefix>-00000.png`, `<prefix>-00001.png`, ... in increasing
+slot order. An absent or empty instance set produces a fully black mask rather than
+a guessed shape. Core Image converts the decoded 32BGRA frame to RGBA8 for the
+crop; there is no handwritten channel swizzle or row copy, and no pixel buffer is
+locked or retained by this tool.
+
+stdout is one JSON object:
+`{"masks":[{"seconds":0,"path":"/abs/out/mask-00000.png"}],"width":520,
+"height":520,"frames":2,"duration":12}`. `seconds` is the scheduled slot, `frames`
+is the number of masks written, and `duration` is the full source duration even
+when `seconds` shortens sampling. Any failure exits non-zero with a message on
+stderr and no report. Existing mask files are refused, so a shorter rerun cannot
+mix stale masks into a report; choose a new directory or prefix to rerun.
+
+The PNGs are Vision's local instance support, not identity, subject absence or
+alpha-quality approval. Bind the source, executable and request hashes
+independently, and inspect the actual mask content before compositing.
 
 ## Sampled head-observation provenance
 
