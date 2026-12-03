@@ -144,15 +144,39 @@ def test_refuse_invalid_bounds(candidate: Path, tmp_path: Path, frames: int) -> 
     assert not (tmp_path / "parts").exists()
 
 
-@pytest.mark.parametrize("times", [(0.101, 0.102), (0.1, 0.9)])
-def test_no_hidden_or_overlapping_caption_loss(
+def test_a_caption_too_short_for_a_frame_joins_the_next_one(
     candidate: Path,
     tmp_path: Path,
-    times: tuple[float, float],
 ) -> None:
+    # 0.101 s to 0.102 s falls inside one frame; its text is shown with the next caption rather
+    # than dropped, so the plan still carries every word.
     raw = record(json.loads(candidate.read_text(encoding="utf-8")))
     raw["candidates"] = [
-        {"cue": {"text": "あ", "start": times[0], "end": times[1]}, "x": 540, "y": 500},
+        {"cue": {"text": "あ", "start": 0.101, "end": 0.102}, "x": 540, "y": 500},
+        {"cue": {"text": "い", "start": 0.2, "end": 0.8}, "x": 540, "y": 500},
+    ]
+    candidate.write_text(json.dumps(raw), encoding="utf-8")
+    motion_measured.export_plans(
+        candidate,
+        tmp_path / "parts",
+        sha256=file_digest(candidate),
+        width=1080,
+        height=1920,
+        rate=30,
+        frames=30,
+        expected_text="Title",
+    )
+    shown = "".join(
+        path.read_text(encoding="utf-8")
+        for path in sorted((tmp_path / "parts").glob("part-*.json"))
+    )
+    assert "あ" in shown and "い" in shown
+
+
+def test_overlapping_captions_are_refused(candidate: Path, tmp_path: Path) -> None:
+    raw = record(json.loads(candidate.read_text(encoding="utf-8")))
+    raw["candidates"] = [
+        {"cue": {"text": "あ", "start": 0.1, "end": 0.9}, "x": 540, "y": 500},
         {"cue": {"text": "い", "start": 0.2, "end": 0.8}, "x": 540, "y": 500},
     ]
     candidate.write_text(json.dumps(raw), encoding="utf-8")

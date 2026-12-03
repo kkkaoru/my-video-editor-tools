@@ -2,11 +2,14 @@
 
 import argparse
 import json
+from collections.abc import Sequence
+from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
 from typing import TypedDict
 
 from replay.caption_measured_job import _pairs
+from replay.caption_measured_plan import PositionedCue
 from replay.caption_native_layout import NativeCaptionLayout
 from replay.caption_timing import display_time
 from replay.fcp_measured import MAX_CANDIDATE_BYTES, MAX_PART_BINDINGS, read_measured_captions
@@ -42,6 +45,33 @@ def _verify_bindings(raw: dict[str, object]) -> None:
         path = Path(name)
         if not path.is_absolute() or file_digest(_checked_output(path)) != digest:
             raise ValueError("Measured-caption input fingerprint changed")
+
+
+def coalesce_frameless(captions: Sequence[PositionedCue], rate: int) -> list[PositionedCue]:
+    """Captions that no frame would show join the next one, so no text is lost.
+
+    Recognition can place two captions inside a single frame; showing one and dropping the
+    other loses text, and showing both on the same frame overlaps. The earlier text joins the
+    later caption, which starts on the frame both were read from (user, 2026-12-01).
+    """
+    result: list[PositionedCue] = []
+    carried = ""
+    for item in captions:
+        text = carried + item.cue.text
+        carried = ""
+        if frame_span(display_time(item.cue.start), display_time(item.cue.end), rate) is None:
+            carried = text
+            continue
+        if text == item.cue.text:
+            result.append(item)
+        else:
+            result.append(replace(item, cue=replace(item.cue, text=text)))
+    if carried:
+        if not result:
+            raise ValueError("Measured caption has no display frame; refusing text loss")
+        last = result[-1]
+        result[-1] = replace(last, cue=replace(last.cue, text=last.cue.text + carried))
+    return result
 
 
 def export_plans(
@@ -88,7 +118,7 @@ def export_plans(
     )
     placements: list[Placement] = []
     previous_end = 0
-    for item in captions:
+    for item in coalesce_frameless(captions, rate):
         span = frame_span(display_time(item.cue.start), display_time(item.cue.end), rate)
         if span is None:
             raise ValueError("Measured caption has no display frame; refusing text loss")
