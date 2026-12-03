@@ -2,6 +2,7 @@ import hashlib
 import json
 import subprocess
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -352,3 +353,109 @@ def test_a_fourth_diarized_voice_stays_unassigned() -> None:
     titles = result["titles"]
     assert isinstance(titles, list)
     assert [title.get("speaker") for title in titles] == ["left", "middle", "right"]
+
+
+def plan_with_titles() -> dict[str, object]:
+    """A version-1 plan of three titles, one in each of three voices' stretches."""
+    return {
+        "version": 1,
+        "clock": "delivery",
+        "movie": "d-review.mp4",
+        "burned": False,
+        "rate": 30,
+        "width": 1080,
+        "height": 1920,
+        "frames": 600,
+        "style": {
+            "fontName": "NotoSansJP-Thin_Bold",
+            "fontSize": 40.0,
+            "faceGrow": 0.3,
+            "keyline": 1.36,
+            "whiteBorder": 9.5,
+            "rim": 12.3,
+            "shadowOpacity": 0.7,
+            "shadowOffsetY": 15.0,
+            "shadowSigma": 5.3,
+            "gradientTop": "#97D8F7",
+            "gradientBottom": "#2FB0EE",
+            "topLocation": 0.2688,
+            "bottomLocation": 0.3944,
+            "outputGamma": 1.961,
+        },
+        "nameplate": None,
+        "titles": [
+            {
+                "text": "こんばんは",
+                "startFrame": 60,
+                "endFrame": 120,
+                "x": 0,
+                "y": 700.5,
+                "graphemeFrames": [60, 66, 72, 78, 84],
+            },
+            {
+                "text": "やあ",
+                "startFrame": 300,
+                "endFrame": 360,
+                "x": 0,
+                "y": 700.5,
+                "graphemeFrames": [300, 330],
+            },
+            {
+                "text": "おはよう",
+                "startFrame": 540,
+                "endFrame": 600,
+                "x": 0,
+                "y": 700.5,
+                "graphemeFrames": [540, 555, 570, 585],
+            },
+        ],
+    }
+
+
+def test_a_roster_names_each_voice_and_its_colour() -> None:
+    """The roster's names and colours, not the lanes', so a voice is its person."""
+    segments = (
+        DiarizedSegment(1.0, 5.0, 7),
+        DiarizedSegment(9.0, 13.0, 3),
+        DiarizedSegment(17.0, 21.0, 9),
+    )
+    roster = [
+        {"id": "kasumi", "name": "Kumadoji Kasumi", "color": "#3FBF5F",
+         "enroll": [[2.0, 4.0]]},
+        {"id": "mirai", "name": "Mirai-cha", "color": "#A855F7",
+         "enroll": [[10.0, 12.0]]},
+        {"id": "cassis", "name": "Kashisumiruku", "color": "#4FC3F7",
+         "enroll": [[18.0, 20.0]]},
+    ]  # fmt: skip
+    found = speakers.rostered(plan_with_titles(), segments, (), roster)
+    assert found is not None
+    assert [title["speaker"] for title in cast("list[dict[str, Any]]", found["titles"])] == [
+        "kasumi",
+        "mirai",
+        "cassis",
+    ]
+    table = {item["id"]: item for item in cast("list[dict[str, Any]]", found["speakers"])}
+    assert table["kasumi"]["name"] == "Kumadoji Kasumi"
+    assert table["kasumi"]["colorBottom"] == "#3FBF5F"
+    assert table["mirai"]["colorBottom"] == "#A855F7"
+    assert table["cassis"]["colorBottom"] == "#4FC3F7"
+
+
+def test_two_speakers_enrolled_in_one_voice_are_refused() -> None:
+    segments = (DiarizedSegment(1.0, 5.0, 7), DiarizedSegment(9.0, 13.0, 3))
+    roster = [
+        {"id": "a", "name": "A", "color": "#3FBF5F", "enroll": [[2.0, 4.0]]},
+        {"id": "b", "name": "B", "color": "#A855F7", "enroll": [[3.0, 4.5]]},
+    ]
+    with pytest.raises(ReplayError, match="Two speakers enrolled in one voice"):
+        speakers.rostered(plan_with_titles(), segments, (), roster)
+
+
+def test_an_enrolled_stretch_no_voice_covers_is_refused() -> None:
+    segments = (DiarizedSegment(1.0, 5.0, 7), DiarizedSegment(9.0, 13.0, 3))
+    roster = [
+        {"id": "a", "name": "A", "color": "#3FBF5F", "enroll": [[2.0, 4.0]]},
+        {"id": "b", "name": "B", "color": "#A855F7", "enroll": [[30.0, 31.0]]},
+    ]
+    with pytest.raises(ReplayError, match="No single voice speaks"):
+        speakers.rostered(plan_with_titles(), segments, (), roster)

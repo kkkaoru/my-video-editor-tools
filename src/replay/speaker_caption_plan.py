@@ -64,6 +64,8 @@ STYLE20_FONT_SIZE, STYLE20_STROKE, STYLE20_SHADOW = (
     82.95580110497238, 0.4713397790055249, 0.9426795580110497,
 )  # fmt: skip
 UNASSIGNED_COLOURS = {"gradientTop": "#E4E4E4", "gradientBottom": "#C8C8C8"}
+BUSIEST_SHARE = 0.6  # of an enrolled stretch, the most-heard voice must speak this much
+TITLE_SHARE = 0.5  # of a title's window's speech, its voice must hold this much
 TABLE_KEYS = frozenset({"id", "name"})
 TABLE_OPTIONAL = frozenset({"color", "icon", "iconSha256", caption_plan.ICON_BOX})
 SPEAKERS_SUFFIX = ".srt.speakers.json"
@@ -306,6 +308,118 @@ def recoloured(
          "laneX": (STYLES[lane][0] - REFERENCE_WIDTH / 2) * width / REFERENCE_WIDTH}
         for lane in LANES if lane in lanes.values()
     ]  # fmt: skip
+    return caption_plan.validate({
+        **{key: value for key, value in plan.items() if key != "titles"},
+        "version": caption_plan.SPEAKERS_VERSION, "titles": titles, "speakers": table,
+    })  # fmt: skip
+
+
+def busiest_voice(start: float, end: float, segments: tuple[DiarizedSegment, ...]) -> int | None:
+    """The voice with the most time inside ``start``-``end`` when no single voice covers it all."""
+    covered: dict[int, float] = {}
+    for segment in segments:
+        overlap = min(end, segment.end) - max(start, segment.start)
+        if overlap > 0:
+            covered[segment.speaker] = covered.get(segment.speaker, 0.0) + overlap
+    if not covered:
+        return None
+    voice, most = max(covered.items(), key=lambda item: item[1])
+    total = end - start
+    return voice if most >= BUSIEST_SHARE * total else None
+
+
+def title_voice(start: float, end: float, segments: tuple[DiarizedSegment, ...]) -> int | None:
+    """The voice most heard in a title's window, when it is most of the speech there.
+
+    A title's window may hold a breath or a second voice; the voice that covers most of the
+    window's *speech* names it, so a short gap does not leave a caption grey.
+    """
+    covered: dict[int, float] = {}
+    for segment in segments:
+        overlap = min(end, segment.end) - max(start, segment.start)
+        if overlap > 0:
+            covered[segment.speaker] = covered.get(segment.speaker, 0.0) + overlap
+    if not covered:
+        return None
+    voice, most = max(covered.items(), key=lambda item: item[1])
+    return voice if most >= TITLE_SHARE * sum(covered.values()) else None
+
+
+def numbers_of(enroll: object, segments: tuple[DiarizedSegment, ...]) -> set[int]:
+    """The diarized numbers an enrolled span names: the one covering most of each span."""
+    if not isinstance(enroll, list) or not enroll:
+        raise ReplayError("A rostered speaker enrolls at least one stretch")
+    numbers: set[int] = set()
+    for span in enroll:
+        if not isinstance(span, list) or len(span) != 2:
+            raise ReplayError("An enrolled stretch is [start, end] seconds")
+        start, end = float(str(span[0])), float(str(span[1]))
+        number = speaker_reconcile.dominant_speaker(start, end, segments)
+        if number is None:
+            # An anchor may fall where two voices overlap: take the busiest single voice inside it.
+            number = busiest_voice(start, end, segments)
+        if number is None:
+            raise ReplayError(
+                f"No single voice speaks {start:.3f}-{end:.3f}s; enroll a stretch one voice"
+                " talks in"
+            )
+        numbers.add(number)
+    return numbers
+
+
+def rostered(
+    plan: dict[str, object],
+    segments: tuple[DiarizedSegment, ...],
+    cuts: tuple[tuple[int, int], ...],
+    roster: Sequence[Mapping[str, object]],
+) -> dict[str, object] | None:
+    """``plan`` named by the recording's roster: each speaker's own id, name and colour.
+
+    A roster entry is bound to the diarized numbers its ``enroll`` spans name, so a voice the
+    diarizer renumbers part-way through a long stream keeps its name. A title takes the one voice
+    covering most of it; a title no single voice covers stays unassigned (grey). A version-2 plan
+    keeps its titles and is re-assigned, so a delivery whose lanes held one voice is repaired.
+    """
+    if plan.get("version") not in (caption_plan.VERSION, caption_plan.SPEAKERS_VERSION):
+        return None
+    rate = caption_plan.integer(plan["rate"], "rate")
+    width = caption_plan.integer(plan["width"], "width")
+    owned: dict[int, str] = {}
+    for item in roster:
+        numbers = numbers_of(item["enroll"], segments)
+        for number in numbers:
+            if number in owned:
+                raise ReplayError(
+                    f"Two speakers enrolled in one voice ({number}); enroll a stretch apart"
+                )
+            owned[number] = str(item["id"])
+    lanes = {str(item["id"]): LANES[index % len(LANES)] for index, item in enumerate(roster)}
+    titles: list[dict[str, object]] = []
+    for item in caption_plan.rows(plan["titles"], "titles"):
+        start = caption_plan.integer(item["startFrame"], "startFrame") / rate
+        end = caption_plan.integer(item["endFrame"], "endFrame") / rate
+        first = speaker_reconcile.source_seconds(start, cuts)
+        last = speaker_reconcile.source_seconds(end, cuts)
+        covered = speaker_reconcile.dominant_speaker(first, last, segments)
+        if covered is None:
+            covered = title_voice(first, last, segments)
+        named = owned.get(covered) if covered is not None else None
+        kept = {key: value for key, value in item.items() if key != "speaker"}
+        titles.append({**kept, **({"speaker": named} if named else {})})
+    if len({title.get("speaker") for title in titles} - {None}) < 2:
+        return None
+    table = [
+        {
+            "id": str(item["id"]),
+            "name": str(item["name"]),
+            "colorTop": lighter(str(item["color"])),
+            "colorBottom": str(item["color"]),
+            "laneX": (STYLES[lanes[str(item["id"])]][0] - REFERENCE_WIDTH / 2)
+            * width
+            / REFERENCE_WIDTH,
+        }
+        for item in roster
+    ]
     return caption_plan.validate({
         **{key: value for key, value in plan.items() if key != "titles"},
         "version": caption_plan.SPEAKERS_VERSION, "titles": titles, "speakers": table,
