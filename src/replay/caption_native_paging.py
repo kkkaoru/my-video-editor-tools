@@ -132,18 +132,14 @@ def _monotonic_cues(cues: tuple[CaptionCue, ...], *, rate: int) -> tuple[Caption
     its own frame keeps the earlier onset, and a cue stops when its successor appears.
     """
     ordered: list[CaptionCue] = []
-    carried = ""  # text that cannot get its own frame leads the next page
-    carried_end = Fraction(0)
     for cue in cues:
         if ordered and display_time(cue.start) - display_time(ordered[-1].start) < 1 / rate:
-            carried += cue.text
-            carried_end = cue.end
+            # Text order is fixed, so a cue that cannot get its own frame joins the one it
+            # follows: the earlier onset stays, and the text stays in the order it was spoken.
+            last = ordered[-1]
+            ordered[-1] = replace(last, text=last.text + cue.text, end=max(last.end, cue.end))
             continue
-        ordered.append(replace(cue, text=carried + cue.text) if carried else cue)
-        carried = ""
-    if carried and ordered:
-        last = ordered[-1]
-        ordered[-1] = replace(last, text=last.text + carried, end=max(last.end, carried_end))
+        ordered.append(cue)
     for index in range(len(ordered) - 1):
         cue, following = ordered[index], ordered[index + 1]
         if display_time(following.start) < display_time(cue.end):
