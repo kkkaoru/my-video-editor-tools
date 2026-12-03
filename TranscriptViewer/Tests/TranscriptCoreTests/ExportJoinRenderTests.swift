@@ -180,14 +180,51 @@ struct ExportJoinRenderTests {
         #expect(status == 0)
     }
 
+    /// A crossfade keeps the sound of the section it leaves: the outgoing piece's tone stays at
+    /// full level to its last sample, and the incoming piece's sound starts where its picture is
+    /// fully in (user, 2026-12-03). Fading the outgoing sound out took the last word of a section
+    /// with it.
+    @Test(.timeLimit(.minutes(2)))
+    func aCrossfadeKeepsTheSoundOfTheSectionItLeaves() async throws {
+        let folder = try transcriptTestWorkRoot().appending(path: "join-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { #expect(throws: Never.self) { try FileManager.default.removeItem(at: folder) } }
+        let first = folder.appending(path: "first.mp4")
+        let second = folder.appending(path: "second.mp4")
+        try await writeMovie(first, seconds: 2, hertz: 440)
+        try await writeMovie(second, seconds: 2, hertz: 1200)
+        let output = folder.appending(path: "joined.mp4")
+        let job = ExportJob(
+            movie: first, plan: nil, ranges: [], fill: nil, shadow: nil, speakerFills: [:],
+            nameplate: nil, allowBurned: false, output: output)
+        let pieces = [
+            ExportJoin.Piece(
+                movie: first, ranges: [ExportRange(start: 0, end: 2)], transition: nil,
+                fadeSeconds: 0.5),
+            ExportJoin.Piece(
+                movie: second, ranges: [ExportRange(start: 0, end: 2)], transition: .fade,
+                fadeSeconds: 0.5),
+        ]
+        try await ExportModel.join(
+            pieces, job: job, output: output, jingle: nil, progress: { _, _ in }, finish: {})
+        // 2 s + 2 s with a 0.5 s crossfade: the sound is still the shorter joined length.
+        #expect(abs(try await AVURLAsset(url: output).load(.duration).seconds - 3.5) < 0.2)
+        let steady = try await Self.band(output, hertz: 440, from: 1.0, seconds: 0.25)
+        let tail = try await Self.band(output, hertz: 440, from: 1.7, seconds: 0.25)
+        #expect(tail > steady - 1.5, "tail \(tail) dB vs steady \(steady) dB")
+        // The next section's sound has not started while its picture is still fading in.
+        let incoming = try await Self.band(output, hertz: 1200, from: 1.6, seconds: 0.35)
+        #expect(incoming < tail - 15, "incoming \(incoming) dB vs tail \(tail) dB")
+    }
+
     /// A 320×240 movie with a steady tone, so the join has both a picture and a sound to cut.
-    private func writeMovie(_ url: URL, seconds: Int) async throws {
+    private func writeMovie(_ url: URL, seconds: Int, hertz: Int = 440) async throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         process.arguments = [
             "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
             "-f", "lavfi", "-i", "color=c=gray:s=320x240:r=30:d=\(seconds)",
-            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=\(seconds)",
+            "-f", "lavfi", "-i", "sine=frequency=\(hertz):sample_rate=48000:duration=\(seconds)",
             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
             url.path(percentEncoded: false),
         ]

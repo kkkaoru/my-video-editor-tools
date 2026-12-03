@@ -143,6 +143,8 @@ final class PlaybackSession {
     private var scanningRoot: URL?
     private var scanGeneration = 0
     private var openedVideoID: URL?
+    /// The stack being built for the opened movie; a newer open cancels it.
+    private var layerSwap: Task<Void, Never>?
     /// The movie whose BGM is open, so a join piece of another movie does not reopen it.
     private var bgmMovie: URL?
     /// The movie the player has loaded; a join piece of another movie opens it here while the
@@ -927,6 +929,9 @@ final class PlaybackSession {
         }
         player.automaticallyWaitsToMinimizeStalling = true
         player.replaceCurrentItem(with: item)
+        // A separated delivery plays its layers stacked once they are composed; until then the
+        // flat copy plays, and it is the same picture.
+        stackLayers(of: video.movieURL, identity: video.id)
         let interval = CMTime(value: 1, timescale: 10)
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) {
             [weak self] time in
@@ -948,6 +953,21 @@ final class PlaybackSession {
             player.pause()
             player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
             updateCue(at: 0)
+        }
+    }
+
+    /// Replace the playing copy with its separated layers, at the same position, once composed.
+    private func stackLayers(of movie: URL, identity: URL) {
+        layerSwap?.cancel()
+        guard (try? LayerManifest.load(beside: movie)) != nil else { return }
+        layerSwap = Task { @MainActor [weak self] in
+            guard let stacked = try? await LayeredMovie.playerItem(for: movie) else { return }
+            guard !Task.isCancelled, let self, self.openedVideoID == identity else { return }
+            let now = self.player.currentTime()
+            let playing = self.player.timeControlStatus == .playing
+            await stacked.seek(to: now, toleranceBefore: .zero, toleranceAfter: .zero)
+            self.player.replaceCurrentItem(with: stacked)
+            if playing { self.player.play() }
         }
     }
 
@@ -1319,6 +1339,19 @@ final class PlaybackSession {
         return export.groups[export.selectedGroupIndex].bgmFactor(at: seconds)
     }
 
+    /// Whether the speaker's audio is off under the playhead: the section's own rule, read the
+    /// same way the bed's is, so a muted section plays with its bed and effects alone
+    /// (user, 2026-12-03).
+    private func speakerMuted(at seconds: Double) -> Bool {
+        if joinPlaying != nil {
+            return ExportGroup.speakerMuted(
+                ranges: joinPieces.indices.contains(joinIndex) ? joinPieces[joinIndex].ranges : [],
+                at: seconds)
+        }
+        guard export.groups.indices.contains(export.selectedGroupIndex) else { return false }
+        return export.groups[export.selectedGroupIndex].speakerMuted(at: seconds)
+    }
+
     func updateCue(at seconds: Double) {
         if staleAfterJump > 0 {
             if let from = jumpFrom, abs(seconds - from) <= 1 {
@@ -1332,6 +1365,8 @@ final class PlaybackSession {
         displaySeconds = seconds
         videoBGM.segmentGain = bgmFactor(at: seconds)
         videoBGM.update(at: seconds)
+        let speakerOff = speakerMuted(at: seconds)
+        if player.isMuted != speakerOff { player.isMuted = speakerOff }
         if joinCursor != nil {
             advanceJoin(at: seconds)
         } else {

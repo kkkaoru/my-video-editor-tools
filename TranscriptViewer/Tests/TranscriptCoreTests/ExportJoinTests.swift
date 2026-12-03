@@ -95,6 +95,14 @@ struct ExportJoinTests {
         #expect(
             !ExportJoin.joins(
                 ExportJoin.pieces(groups: cut, movie: open).prefix(1).map { $0 }, movie: open))
+        // Unless that piece is another movie: the single pass writes the open movie's seconds.
+        #expect(
+            ExportJoin.joins(
+                [
+                    ExportJoin.Piece(
+                        movie: other, ranges: [ExportRange(start: 0, end: 4)], transition: nil,
+                        fadeSeconds: 0.5)
+                ], movie: open))
     }
 
     @Test func aCutConcatenatesAndTheOthersCrossfadeWithTheirOwnLength() {
@@ -114,6 +122,11 @@ struct ExportJoinTests {
         #expect(filters.contains("concat=n=2:v=1:a=1[vxt1][ax1];[vxt1]settb=1/30[vx1]"))
         // 4 + 3 = 7 s in, a 0.8 s fade starts at 6.2 s.
         #expect(filters.contains("xfade=transition=fade:duration=0.800:offset=6.200"))
+        // The sound of the section being left keeps its level: the next piece's head is dropped
+        // instead of fading the outgoing tail out (user, 2026-12-03).
+        #expect(!filters.contains("acrossfade"))
+        #expect(filters.contains("[a2]atrim=start=0.800,asetpts=PTS-STARTPTS[at2]"))
+        #expect(filters.contains("concat=n=2:v=0:a=1[ax2]"))
         // 6.2 + 2 = 8.2 s in, a one-second fade through black starts at 7.2 s.
         #expect(filters.contains("xfade=transition=fadeblack:duration=1.000:offset=7.200"))
         #expect(filters.contains("scale=1920:1080:force_original_aspect_ratio=decrease"))

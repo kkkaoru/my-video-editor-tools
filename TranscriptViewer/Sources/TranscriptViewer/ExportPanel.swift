@@ -1128,6 +1128,23 @@ struct ExportPanel: View {
                 .font(.caption2)
                 .foregroundStyle(range.wrappedValue.bgmMuted ? .orange : .secondary)
                 .accessibilityLabel("範囲\(number)のBGM: \(range.wrappedValue.bgmMuted ? "停止" : "再生")")
+            // The movie's own sound, on the same rule as the bed: a section plays without the
+            // speaker, keeping the bed and the placed effects (user, 2026-12-03).
+            Toggle(
+                "話者",
+                isOn: Binding(
+                    get: { !range.wrappedValue.speakerMuted },
+                    set: { model.setSpeakerMuted(!$0, for: range.wrappedValue) })
+            )
+            .toggleStyle(.checkbox)
+            .font(.caption)
+            .accessibilityLabel("範囲\(number)で話者の音声を鳴らす")
+            .help("この区間で話者の音声を鳴らします（オフで消音、BGMと効果音は鳴ります）")
+            Text(range.wrappedValue.speakerMuted ? "消音" : "再生")
+                .font(.caption2)
+                .foregroundStyle(range.wrappedValue.speakerMuted ? .orange : .secondary)
+                .accessibilityLabel(
+                    "範囲\(number)の話者音声: \(range.wrappedValue.speakerMuted ? "消音" : "再生")")
             // Every segment shows its level and its edges, silent ones included: a paused
             // segment's fades are exactly the pause and the resume (user, 2026-11-26).
             HStack(spacing: 2) {

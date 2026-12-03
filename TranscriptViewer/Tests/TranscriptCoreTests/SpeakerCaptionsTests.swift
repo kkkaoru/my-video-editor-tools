@@ -207,7 +207,7 @@ struct MenuFreeControlsTests {
         let views = Self.all(Self.hosted(CaptionStyleOptions(model: model).padding()))
         #expect(!views.contains { $0 is NSPopUpButton })
         let segments = views.compactMap { $0 as? NSSegmentedControl }
-        #expect(segments.count == 4)
+        #expect(segments.count == 5)  // the position picker, the default speaker, three speakers
         let whole = try #require(segments.first)
         #expect(
             (0..<whole.segmentCount).map { whole.label(forSegment: $0) }

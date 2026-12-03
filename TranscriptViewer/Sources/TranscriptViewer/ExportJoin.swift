@@ -112,10 +112,13 @@ enum ExportJoin {
     }
 
     /// Whether the pieces need the joining pass: another movie, or any effect but a cut.
+    ///
+    /// A single piece of another movie needs it too: the single pass writes the open movie's own
+    /// seconds, so a group that is nothing but a link exported the wrong footage (2026-12-04).
     static func joins(_ pieces: [Piece], movie: URL) -> Bool {
-        pieces.count > 1
-            && (pieces.contains { $0.movie != movie }
-                || pieces.dropFirst().contains { ($0.transition ?? .cut) != .cut })
+        if pieces.contains(where: { $0.movie != movie }) { return true }
+        return pieces.count > 1
+            && pieces.dropFirst().contains { ($0.transition ?? .cut) != .cut }
     }
 
     /// ffmpeg's name for an effect's crossfade; nil for a cut, which is a plain concatenation.
@@ -164,7 +167,14 @@ enum ExportJoin {
                     "[\(video)][v\(index)]xfade=transition=\(name)"
                         + ":duration=\(number(fade)):offset=\(number(offset))"
                         + ",settb=1/\(rate)[vx\(index)]")
-                filters.append("[\(audio)][a\(index)]acrossfade=d=\(number(fade))[ax\(index)]")
+                // The picture crossfades; the sound does not fade the section being left, because
+                // that took the last word of it with it (user, 2026-12-03). The outgoing section
+                // keeps its level to its last sample and the next one's sound starts where its
+                // picture is fully in, so the joined sound is still `fade` shorter.
+                let trimmed = min(fade, max(0, durations[index] - 0.001))
+                filters.append(
+                    "[a\(index)]atrim=start=\(number(trimmed)),asetpts=PTS-STARTPTS[at\(index)]")
+                filters.append("[\(audio)][at\(index)]concat=n=2:v=0:a=1[ax\(index)]")
                 video = "vx\(index)"
                 audio = "ax\(index)"
                 if piece.transition == .jingle, jingle != nil {

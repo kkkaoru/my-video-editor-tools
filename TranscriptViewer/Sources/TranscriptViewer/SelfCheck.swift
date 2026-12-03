@@ -186,6 +186,19 @@ enum SelfCheck {
             fail(String(format: "a later cycle costs %.2fx the first", last / max(first, 0.001)))
         }
         if lag > 0.25 { fail(String(format: "the main queue fell %.0fms behind", lag * 1_000)) }
+        // The section marked off plays with its bed alone: the player is muted under the mark and
+        // back on at the next section (user, 2026-12-03).
+        if let muted = LoopClipFiles.savedGroups(of: movie)
+            .flatMap(\.items).compactMap(\.range).first(where: \.speakerMuted)
+        {
+            session.updateCue(at: (muted.start + muted.end) / 2)
+            print(
+                "self-check-play-stop mute=\(session.player.isMuted)"
+                    + " at \(String(format: "%.3f", muted.start))")
+            if !session.player.isMuted {
+                fail("the section marked off plays its speaker at \(muted.start)")
+            }
+        }
         print("self-check-play-stop \(failures == 0 ? "PASS" : "FAIL") failures=\(failures)")
         return failures == 0 ? 0 : 1
     }
@@ -866,7 +879,9 @@ enum SelfCheck {
         try? FileManager.default.removeItem(at: output)
         let job = ExportJob(
             movie: movie, plan: captions.plan,
-            ranges: own.map { CaptionExportRange(start: $0.start, end: $0.end) },
+            ranges: own.map {
+                CaptionExportRange(start: $0.start, end: $0.end, speakerMuted: $0.speakerMuted)
+            },
             fill: look?.fill(plan: captions.plan), shadow: look?.shadow,
             speakerFills: look?.speakerFills(plan: captions.plan) ?? [:], nameplate: nil,
             // The clip images travel in the job, so the checked movie holds them; counting
@@ -894,7 +909,8 @@ enum SelfCheck {
 
     /// The movie, group and folder `arguments` ask to group-export-check, if they ask for it.
     static func groupExportMovie(_ arguments: [String])
-        -> (movie: URL, group: String, folder: URL, sourceResolution: Bool, inLibrary: Bool)?
+        -> (movie: URL, group: String, folder: URL, sourceResolution: Bool, inLibrary: Bool,
+            noReplace: Bool, upscale: Bool, noHighQuality: Bool, skipFaceGate: Bool)?
     {
         guard let flag = arguments.firstIndex(of: "--self-check-group-export") else { return nil }
         let path = arguments.indices.contains(flag + 1) ? arguments[flag + 1] : ""
@@ -909,7 +925,19 @@ enum SelfCheck {
             // `-` as the folder means the 書き出し button's own place: the loop library's folder
             // and name, so the file judged here is the delivery the app itself would write
             // (user, 2026-12-02).
-            folder == "-"
+            folder == "-",
+            // A second write only proves Replace: a delivery that needs the high-quality pass
+            // once says so instead of paying for that pass twice (user, 2026-11-30).
+            arguments.contains("--no-replace"),
+            // The pass's own larger picture as the deliverable, without the 720p switch's
+            // downscale, which the check used to make unreachable (user, 2026-11-30).
+            arguments.contains("--upscale"),
+            // A delivery judged before its quality pass: 720p with 高画質化 off, which the
+            // check used to make unreachable (user, 2026-12-03).
+            arguments.contains("--no-high-quality"),
+            // The plan's own placement can be known wrong already: the run then measures the
+            // written file instead of stopping on that report (agent, 2026-12-03).
+            arguments.contains("--skip-face-gate")
         )
     }
 
@@ -919,7 +947,8 @@ enum SelfCheck {
     /// chosen group's captions, and an enabled high-quality pass skipped itself (user, 2026-11-23).
     static func groupExportCheck(
         movie: URL, group: String, folder: URL, sourceResolution: Bool = false,
-        inLibrary: Bool = false
+        inLibrary: Bool = false, noReplace: Bool = false, upscale: Bool = false,
+        noHighQuality: Bool = false, skipFaceGate: Bool = false
     ) async -> Int32 {
         setvbuf(stdout, nil, _IOLBF, 0)
         let saved = LoopClipFiles.savedGroups(of: movie).filter { $0.name == group }
@@ -935,11 +964,11 @@ enum SelfCheck {
             return 3
         }
         model.selectGroup(at: index)
-        model.highQuality = !sourceResolution
-        model.outputs720p = !sourceResolution
+        model.highQuality = !sourceResolution && !noHighQuality
+        model.outputs720p = !sourceResolution && !upscale
         let chosen = model.pieces()
         print(
-            "self-check-group-export group=\(group) pieces=\(chosen.count) seconds=\(Self.seconds(chosen)) saved=\(Self.seconds(expected))"
+            "self-check-group-export group=\(group) pieces=\(chosen.count) seconds=\(Self.seconds(chosen)) saved=\(Self.seconds(expected)) muted=\(chosen.flatMap(\.ranges).filter(\.speakerMuted).count)"
         )
         let chosenStarts = chosen.map { $0.ranges.map(\.start) }
         let expectedStarts = expected.map { $0.ranges.map(\.start) }
@@ -976,6 +1005,94 @@ enum SelfCheck {
             print("self-check-group-export FAIL includesBGM is on but no bed resolved")
             return 5
         }
+        // Two defects the viewer reported are arithmetic on the plan, so the check names the
+        // offending frames instead of a person finding them in a frame (user, 2026-12-01): an
+        // icon drawn where its speaker has no caption, and a caption drawn over a face.
+        // The gate must judge the placement the export draws: `placed` is only filled by the
+        // viewer's refresh, so a path that never refreshed skipped every check below and passed
+        // silently (measured 2026-12-01). It is resolved here instead, and a plan that cannot be
+        // placed fails rather than skipping the gate.
+        let placed =
+            captions.placed
+            ?? captions.captions.flatMap { source in
+                try? CaptionPlacement.resolve(
+                    plan: source.plan, layout: captions.layout, faces: source.faces)
+            }
+        guard let placed else {
+            print(
+                "self-check-group-export FAIL the captions could not be placed: "
+                    + (captions.placementIssue ?? "no plan"))
+            return 14
+        }
+        do {
+            // The check judges the movie this export writes: a title outside the group's ranges is
+            // not on screen, so it cannot fail the delivery (みらいちゃ's 17:27 block is not in
+            // group 1).
+            let written = own.map {
+                Int(($0.start * Double(placed.rate)).rounded())
+                    ..< Int(($0.end * Double(placed.rate)).rounded())
+            }
+            let orphanIcons = CaptionChecks.iconsWithoutCaptions(
+                captions.spanIcons, plan: placed, within: written)
+            print(
+                "self-check-group-export icons-without-caption="
+                    + (orphanIcons.isEmpty
+                        ? "none" : orphanIcons.map(String.init).joined(separator: ",")))
+            guard orphanIcons.isEmpty else {
+                print(
+                    "self-check-group-export FAIL an icon shows where its speaker has no caption")
+                return 11
+            }
+            let overFaces = CaptionChecks.captionsOverFaces(
+                plan: placed, faces: captions.captions?.faces, within: written)
+            print(
+                "self-check-group-export captions-over-face="
+                    + (overFaces.isEmpty
+                        ? "none" : overFaces.map(String.init).joined(separator: ",")))
+            func oneDecimal(_ value: Double) -> String { String(format: "%.1f", value) }
+            for miss in CaptionChecks.faceMisses(
+                plan: placed, faces: captions.captions?.faces, within: written)
+            {
+                let block =
+                    "\(oneDecimal(miss.top))..\(oneDecimal(miss.bottom))"
+                    + "x\(oneDecimal(miss.left))..\(oneDecimal(miss.right))"
+                let face =
+                    "\(oneDecimal(miss.faceX)),\(oneDecimal(miss.faceY))"
+                    + "+\(oneDecimal(miss.faceWidth))x\(oneDecimal(miss.faceHeight))"
+                print(
+                    "self-check-group-export face-miss frame=\(miss.frame)"
+                        + " faceFrame=\(miss.faceFrame) block=\(block) face=\(face)")
+            }
+            guard overFaces.isEmpty || skipFaceGate else {
+                print("self-check-group-export FAIL a caption is drawn over a face")
+                return 12
+            }
+            if skipFaceGate, !overFaces.isEmpty {
+                print("self-check-group-export face-gate=skipped \(overFaces.count) frames")
+            }
+            // A caption escaping the plan's safe zone on any side is arithmetic too, so the export
+            // fails here naming the frames instead of shipping a clipped row (user, 2026-12-01).
+            let misses = CaptionChecks.safeZoneMisses(plan: placed, within: written)
+            print(
+                "self-check-group-export captions-outside-safe-zone="
+                    + (misses.isEmpty
+                        ? "none" : misses.map { String($0.frame) }.joined(separator: ",")))
+            for miss in misses {
+                print(
+                    "self-check-group-export safe-zone-miss frame=\(miss.frame)"
+                        + " top=\(String(format: "%.1f", miss.top))"
+                        + " bottom=\(String(format: "%.1f", miss.bottom))"
+                        + " left=\(String(format: "%.1f", miss.left))"
+                        + " right=\(String(format: "%.1f", miss.right))"
+                        + " speaker=\(miss.speaker ?? "-")"
+                        + " size=\(String(format: "%.1f", miss.size))"
+                        + " text=\(miss.text)")
+            }
+            guard misses.isEmpty else {
+                print("self-check-group-export FAIL a caption leaves the safe zone")
+                return 13
+            }
+        }
         // `-` writes where the 書き出し button puts a loop clip, so the file measured here is the
         // delivery the app itself would have written, name and library record included.
         let first = chosen.first?.ranges.first?.start ?? 0
@@ -1007,20 +1124,22 @@ enum SelfCheck {
         // The save panel's Replace answer writes over the file it found: macOS no longer deletes
         // that file itself, so the same group is written again onto the file just made (user,
         // 2026-11-29).
-        model.export(
-            to: output, captions: captions, music: musicWithBGM, cues: [], replacing: true)
-        guard model.isExporting else {
-            print(
-                "self-check-group-export FAIL Replace refused the file it found: \(model.status ?? "no status")"
-            )
-            return 8
+        if !noReplace {
+            model.export(
+                to: output, captions: captions, music: musicWithBGM, cues: [], replacing: true)
+            guard model.isExporting else {
+                print(
+                    "self-check-group-export FAIL Replace refused the file it found: \(model.status ?? "no status")"
+                )
+                return 8
+            }
+            while model.isExporting { try? await Task.sleep(for: .seconds(1)) }
+            guard model.finished == output else {
+                print("self-check-group-export FAIL Replace wrote nothing: \(model.status ?? "none")")
+                return 9
+            }
+            print("self-check-group-export replace PASS \(output.lastPathComponent)")
         }
-        while model.isExporting { try? await Task.sleep(for: .seconds(1)) }
-        guard model.finished == output else {
-            print("self-check-group-export FAIL Replace wrote nothing: \(model.status ?? "none")")
-            return 9
-        }
-        print("self-check-group-export replace PASS \(output.lastPathComponent)")
         let asset = AVURLAsset(url: written)
         guard let track = try? await asset.loadTracks(withMediaType: .video).first,
             let size = try? await track.load(.naturalSize),
@@ -1033,7 +1152,10 @@ enum SelfCheck {
         // The 720p switch decides the delivered picture: it is made from the high-quality pass's larger one
         // (user, 2026-11-30). The high-quality pass is a quality pass, so it must run before that write —
         // a 720p export that skipped it is the bug this check names.
-        let asked = model.outputs720p ? 720 : ExportHighQuality.shortEdge
+        // The delivered picture is the 720p switch's, else the high-quality pass's own edge when it
+        // ran, else the movie's own: judging against 1080 named a real 2160 delivery a failure
+        // (user, 2026-11-30).
+        let asked = model.outputs720p ? 720 : (model.qualityEdge ?? ExportHighQuality.shortEdge)
         print(
             "self-check-group-export high-quality pass edge=\(model.qualityEdge.map(String.init) ?? "none") applied=\(model.highQualityApplied) asked=\(asked)p")
         // The export may snap a boundary to a pause, and a crossfade shortens the join by its own
@@ -1091,7 +1213,7 @@ enum SelfCheck {
         }
         let dips = SelfCheck.bedDips(
             await SelfCheck.rmsWindows(written, window: 0.25), starts: begins,
-            lengths: pieces.map(\.seconds))
+            lengths: pieces.map(\.seconds), pieces: pieces)
         guard dips.isEmpty else {
             print(
                 "self-check-group-export FAIL the bed breaks inside segment "
@@ -1191,7 +1313,7 @@ enum SelfCheck {
         }
         let dips = SelfCheck.bedDips(
             await SelfCheck.rmsWindows(written, window: 0.25),
-            starts: ExportJoin.bedStarts(pieces), lengths: pieces.map(\.seconds))
+            starts: ExportJoin.bedStarts(pieces), lengths: pieces.map(\.seconds), pieces: pieces)
         guard dips.isEmpty else {
             print(
                 "self-check-group-bgm-audio FAIL the bed breaks inside segment "
@@ -1251,7 +1373,7 @@ enum SelfCheck {
         let starts = ExportJoin.bedStarts(pieces)
         let dips = SelfCheck.bedDips(
             await SelfCheck.rmsWindows(written, window: 0.25), starts: starts,
-            lengths: pieces.map(\.seconds))
+            lengths: pieces.map(\.seconds), pieces: pieces)
         for dip in dips {
             print(
                 "self-check-group-audio segment=\(dip.segment) at=\(String(format: "%.2f", dip.at))s"
@@ -1599,6 +1721,70 @@ enum SelfCheck {
         let srt = arguments.indices.contains(flag + 2) ? arguments[flag + 2] : ""
         guard !path.isEmpty else { return nil }
         return (URL(fileURLWithPath: path), srt.isEmpty ? nil : URL(fileURLWithPath: srt))
+    }
+
+    static func speakersRequest(_ arguments: [String]) -> URL? {
+        guard let flag = arguments.firstIndex(of: "--self-check-speakers"),
+            arguments.indices.contains(flag + 1), !arguments[flag + 1].isEmpty
+        else { return nil }
+        return URL(fileURLWithPath: arguments[flag + 1])
+    }
+
+    /// `--self-check-speakers MOVIE`: the Viewer's own path reads the delivery's speaker table and
+    /// the labels beside the movie, and every caption the player is given names one of them — what
+    /// a human's separation of the speakers is judged by (user, 2026-11-29).
+    static func speakersCheck(movie: URL) async -> Int32 {
+        setvbuf(stdout, nil, _IOLBF, 0)
+        let model = CaptionsModel()
+        model.open(movie)
+        for _ in 0..<120 where model.captions == nil {
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+        guard let captions = model.captions else {
+            print(
+                "self-check-speakers FAIL the Viewer reads no plan beside "
+                    + movie.lastPathComponent)
+            return 2
+        }
+        let plan = captions.plan
+        let speakers = plan.speakers ?? []
+        var failures = 0
+        if plan.version < 2 || speakers.count < 2 {
+            print("self-check-speakers FAIL version=\(plan.version) speakers=\(speakers.count)")
+            failures += 1
+        }
+        let ids = Set(speakers.map(\.id))
+        let stray = plan.titles.filter { title in title.speaker.map { !ids.contains($0) } ?? false }
+        if !stray.isEmpty {
+            print(
+                "self-check-speakers FAIL \(stray.count) captions name a speaker the plan has not")
+            failures += 1
+        }
+        if model.speakers.map(\.id) != speakers.map(\.id) {
+            print("self-check-speakers FAIL the Viewer draws \(model.speakers.count) of them")
+            failures += 1
+        }
+        for speaker in speakers {
+            let titles = plan.titles.filter { $0.speaker == speaker.id }.count
+            print(
+                "self-check-speakers speaker id=\(speaker.id) name=\(speaker.name)"
+                    + " fill=\(speaker.colorBottom) titles=\(titles)")
+        }
+        let labels = DeliveryCaptions.sibling(of: movie, ".srt.speakers.json")
+        let read =
+            (try? JSONSerialization.jsonObject(with: Data(contentsOf: labels)))
+            as? [String: Any]
+        let table = read?["speakers"] as? [String: [String: Any]] ?? [:]
+        for speaker in speakers where table[speaker.id]?["label"] as? String != speaker.name
+            || table[speaker.id]?["color"] as? String != speaker.colorBottom
+        {
+            print("self-check-speakers FAIL \(labels.lastPathComponent) disagrees about \(speaker.id)")
+            failures += 1
+        }
+        print(
+            "self-check-speakers \(failures == 0 ? "PASS" : "FAIL")"
+                + " speakers=\(speakers.count) captions=\(plan.titles.count)")
+        return failures == 0 ? 0 : 1
     }
 
     /// `--write-caption-srt MOVIE`: rewrite the `.srt` beside the movie as its transcript with

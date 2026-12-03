@@ -334,8 +334,7 @@ final class VideoBGMModel {
             start: startOffset(track))
     }
 
-    /// `exportMusic(over:)` for a movie the panel never opened: its saved setting, the library's
-    /// track and its cached levels, so a joined group's other movie exports with its own BGM.
+    /// `exportMusic(over:)` for a movie the panel never opened: its saved setting, the library's    /// track and its cached levels, so a joined group's other movie exports with its own BGM.
     /// The library root and settings are injectable for a process whose `Bundle.main` is not the
     /// app (a driver test reading the app's own saved state).
     nonisolated static func music(
@@ -365,6 +364,35 @@ final class VideoBGMModel {
             track: track, setting: setting, ranges: ranges,
             videoLevels: storedLevels(movie, cache: levelCache), measuredDuration: nil,
             start: await startOffset(of: track, setting: setting))
+    }
+
+    /// The gain a group's own bed plays at, the same in playback and in the export: a level the
+    /// group names, else the movie's own automatic offset or manual volume (user, 2026-12-03).
+    nonisolated static func bedGain(
+        for movie: URL, ranges: [ExportRange], track: BGMTrack, volume: Double?
+    ) -> Float {
+        if let volume { return Float(volume) }
+        return music(
+            track: track,
+            setting: saved()[VideoBGMSetting.key(forMovie: movie)] ?? VideoBGMSetting(),
+            ranges: ranges, videoLevels: storedLevels(movie, cache: levelCache),
+            measuredDuration: nil
+        ).gain
+    }
+
+    /// The group's own track at the level playback plays it: the movie's saved setting and stored
+    /// levels, so a group's bed is the same mix the viewer plays instead of a fixed gain that
+    /// matched neither the automatic offset nor the ducking (user, 2026-12-03).
+    nonisolated static func music(
+        for movie: URL, ranges: [ExportRange], track: BGMTrack, volume: Double? = nil
+    ) async -> CaptionExportMusic {
+        let setting = saved()[VideoBGMSetting.key(forMovie: movie)] ?? VideoBGMSetting()
+        var music = Self.music(
+            track: track, setting: setting, ranges: ranges,
+            videoLevels: storedLevels(movie, cache: levelCache), measuredDuration: nil,
+            start: await startOffset(of: track, setting: setting))
+        if let volume { music = music.withGain(Float(volume)) }
+        return music
     }
 
     /// The offset a setting gives a track the app never opened: its own seconds, or its measured

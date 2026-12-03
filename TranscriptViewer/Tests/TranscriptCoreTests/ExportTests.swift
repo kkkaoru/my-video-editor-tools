@@ -594,11 +594,10 @@ struct LoopClipFilesTests {
         await model.task?.value
         #expect(model.finished == output)
         // The bed reaches the job; its fit and per-segment fades are the group's own, added by
-        // the write, so only the bed's identity and level are pinned here. A group that plays the
-        // bed without naming its own level plays at the group's default, not at the movie's
-        // ducking gain (user, 2026-12-02).
+        // the write, so only the bed's identity and level are pinned here. A group that names no
+        // level keeps the level playback plays (user, 2026-12-03).
         #expect(await recorder.jobs.first?.music?.file == music.file)
-        #expect(await recorder.jobs.first?.music?.gain == Float(ExportModel.groupBGMDefaultGain))
+        #expect(await recorder.jobs.first?.music?.gain == music.gain)
         #expect(LoopClipFiles.holdsBGM(output))
         #expect(!LoopClipFiles.holdsBGM(fixture.movie))
         let srt = DeliveryCaptions.sibling(of: output, ".srt")

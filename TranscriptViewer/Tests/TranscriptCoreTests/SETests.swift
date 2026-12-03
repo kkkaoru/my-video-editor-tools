@@ -220,11 +220,14 @@ struct SETests {
             movie: movie, ranges: [], transition: nil, fadeSeconds: 0,
             bgm: GroupBGM(track: "b", volume: 0.35))
         #expect(GroupBed.track(own, library: library)?.0 == library[1].audioURL)
-        #expect(GroupBed.track(own, library: library)?.1 == 0.35)
+        // The gain is a Float on its way to the player, so 0.35 comes back a hair under it.
+        #expect(abs((GroupBed.track(own, library: library)?.1 ?? -1) - 0.35) < 1e-6)
         let plain = ExportJoin.Piece(
             movie: movie, ranges: [], transition: nil, fadeSeconds: 0,
             bgm: GroupBGM(track: "b"))
-        #expect(GroupBed.track(plain, library: library)?.1 == ExportModel.groupBGMDefaultGain)
+        #expect(GroupBed.track(plain, library: library)?.1
+            == Double(VideoBGMModel.bedGain(
+                for: movie, ranges: [], track: library[1], volume: nil)))
         let off = ExportJoin.Piece(
             movie: movie, ranges: [], transition: nil, fadeSeconds: 0,
             bgm: GroupBGM(track: "b", off: true, volume: 0.4))

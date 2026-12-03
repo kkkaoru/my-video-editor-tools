@@ -132,6 +132,16 @@ struct ExportGroup: Identifiable, Equatable {
         Self.bgmFactor(ranges: ranges, groupFade: bgmFadeSeconds, at: seconds)
     }
 
+    /// Whether the segment under `seconds` plays without the speaker's audio (user, 2026-12-03).
+    func speakerMuted(at seconds: Double) -> Bool {
+        Self.speakerMuted(ranges: ranges, at: seconds)
+    }
+
+    /// `speakerMuted(at:)` for ranges whose group is not to hand (a joined piece).
+    static func speakerMuted(ranges: [ExportRange], at seconds: Double) -> Bool {
+        ranges.first { seconds >= $0.start && seconds < $0.end }?.speakerMuted ?? false
+    }
+
     /// `bgmFactor(at:)` for ranges whose group is not to hand (a joined piece).
     static func bgmFactor(ranges: [ExportRange], groupFade: Double, at seconds: Double) -> Double {
         guard let index = ranges.firstIndex(where: { seconds >= $0.start && seconds < $0.end })
@@ -380,6 +390,10 @@ struct ExportRange: Identifiable, Equatable {
     /// Seconds the BGM takes to go out at this segment's end; nil follows the group's, and 0 is a
     /// hard edge.
     var bgmFadeOut: Double?
+    /// Whether this segment plays without the speaker's own audio: the movie's sound, voices
+    /// and room alike (user, 2026-12-03). The bed and the placed effects still play, in the
+    /// viewer and in the written movie.
+    var speakerMuted: Bool
     /// Sound effects placed inside this section, each at its own offset from its first frame
     /// (user, 2026-11-29).
     var sounds: [ClipSound] = []
@@ -397,7 +411,7 @@ struct ExportRange: Identifiable, Equatable {
         imageEntrySeconds: Double? = nil, imageExitSeconds: Double? = nil,
         imageEntryEasing: ClipImageEasing? = nil, imageExitEasing: ClipImageEasing? = nil,
         bgmMuted: Bool = false, bgmLevel: Double? = nil, bgmFadeIn: Double? = nil,
-        bgmFadeOut: Double? = nil, sounds: [ClipSound] = []
+        bgmFadeOut: Double? = nil, speakerMuted: Bool = false, sounds: [ClipSound] = []
     ) {
         id = UUID()
         self.start = start
@@ -423,6 +437,7 @@ struct ExportRange: Identifiable, Equatable {
         self.bgmLevel = bgmLevel
         self.bgmFadeIn = bgmFadeIn
         self.bgmFadeOut = bgmFadeOut
+        self.speakerMuted = speakerMuted
         self.sounds = sounds
     }
 
@@ -581,6 +596,8 @@ enum LoopClipFiles {
         var bgmFadeOut: Double? = nil
         /// Version 10: the sound effects placed inside this section (user, 2026-11-29).
         var sounds: [SavedSound]? = nil
+        /// Version 12: this segment plays without the speaker's audio (user, 2026-12-03).
+        var speakerMuted: Bool? = nil
     }
 
     /// One sound effect as the sidecar keeps it: the library id, where it starts in its section
@@ -677,7 +694,10 @@ enum LoopClipFiles {
                         ? group.marshmallowCaptions![index] : false,
                     marshmallowDurationSeconds: group.marshmallowDurations?.indices.contains(
                         index) == true
-                        ? group.marshmallowDurations![index] : nil)
+                        ? group.marshmallowDurations![index] : nil,
+                    // The mark lives on the saved range as well as on its item: a group written
+                    // before items carried it would otherwise lose the mute (user, 2026-12-03).
+                    speakerMuted: item.speakerMuted)
             }
             let linked = Self.linked(movie: group.linkedMovie, group: group.linkedGroup)
             let adopted = Self.adoptedSounds(
@@ -788,6 +808,7 @@ enum LoopClipFiles {
                 range.bgmLevel = item.bgmLevel
                 range.bgmFadeIn = item.bgmFadeIn
                 range.bgmFadeOut = item.bgmFadeOut
+                range.speakerMuted = item.speakerMuted ?? false
                 range.sounds = (item.sounds ?? []).map {
                     ClipSound(
                         id: $0.id ?? UUID(), track: $0.track, offset: $0.offset, gain: $0.gain)
@@ -812,14 +833,16 @@ enum LoopClipFiles {
 
     static func saveGroups(_ groups: [ExportGroup], for movie: URL) {
         let payload = SavedGroups(
-            version: 11,
+            version: 12,
             groups: groups.map { group in
                 let hasMarshmallow = group.ranges.contains(where: \.showsMarshmallow)
                 let hasDuration = group.ranges.contains { $0.marshmallowDurationSeconds != nil }
                 return SavedGroup(
                     name: group.name,
                     ranges: group.ranges.map {
-                        CaptionExportRange(start: $0.start, end: $0.end)
+                        CaptionExportRange(
+                            start: $0.start, end: $0.end,
+                            speakerMuted: $0.speakerMuted)
                     },
                     marshmallow: hasMarshmallow ? group.ranges.map(\.showsMarshmallow) : nil,
                     marshmallowCaptions: hasMarshmallow
@@ -881,7 +904,8 @@ enum LoopClipFiles {
                             bgmLevel: range.bgmLevel,
                             bgmFadeIn: range.bgmFadeIn,
                             bgmFadeOut: range.bgmFadeOut,
-                            sounds: nil)
+                            sounds: nil,
+                            speakerMuted: range.speakerMuted ? true : nil)
                     },
                     highQuality: group.highQuality,
                     outputs720p: group.outputs720p)
@@ -906,7 +930,9 @@ enum LoopClipFiles {
         guard let data = try? Data(contentsOf: rangesURL(of: movie)),
             let saved = try? JSONDecoder().decode(SavedRanges.self, from: data)
         else { return [] }
-        return saved.ranges.map { ExportRange(start: $0.start, end: $0.end) }
+        return saved.ranges.map {
+            ExportRange(start: $0.start, end: $0.end, speakerMuted: $0.speakerMuted)
+        }
     }
 
     /// The cues the ranges show, on the clip's clock; a cue across a range's edge is cut there. A
@@ -1384,6 +1410,17 @@ final class ExportModel {
         saveGroups()
     }
 
+    /// Whether this segment plays with the speaker's own audio (user, 2026-12-03). Saved with
+    /// the group, so the section is heard the same way the next time it plays.
+    func setSpeakerMuted(_ muted: Bool, for range: ExportRange) {
+        guard let index = items.firstIndex(where: { $0.range?.id == range.id }),
+            var chosen = items[index].range
+        else { return }
+        chosen.speakerMuted = muted
+        items[index] = .range(chosen)
+        saveGroups()
+    }
+
     /// This segment's own BGM level, 0...1, under the speech; nil is full level.
     func setBGMLevel(_ level: Double?, for range: ExportRange) {
         guard let index = items.firstIndex(where: { $0.range?.id == range.id }),
@@ -1572,6 +1609,8 @@ final class ExportModel {
     /// The bed one piece is written with: the piece's own group BGM (track and level), else the
     /// video's bed, with that piece's ranges' own segment settings on top. A link carries the
     /// linked group's bed, so Video B's BGM never reaches it (user, 2026-11-29).
+    /// The level is the one playback uses — the movie's automatic offset and ducking, or its manual
+    /// volume — so the written mix is what the viewer plays (user, 2026-12-03).
     nonisolated static func pieceBed(
         _ piece: ExportJoin.Piece, video: CaptionExportMusic?, joinSeconds: Double,
         playsBefore: Bool = false, playsAfter: Bool = false,
@@ -1587,17 +1626,14 @@ final class ExportModel {
                 $0.id == identifier
             })
         {
-            // A group's own track plays at the level the group asked for: no automatic ducking
-            // rescales it, so the written level is the configured one (user, 2026-11-28).
-            bed = CaptionExportMusic(
-                file: track.audioURL,
-                gain: Float(piece.bgm.volume ?? Self.groupBGMDefaultGain),
-                compressorEnabled: false)
-        } else {
-            // A group that plays the bed without naming its own level plays at the group's
-            // default, not at the movie's automatic ducking gain, which mixed the bed at 0.02
-            // (-34 dB) and left it inaudible in every gap between speech (user, 2026-12-02).
-            bed = bed?.withGain(Float(piece.bgm.volume ?? Self.groupBGMDefaultGain))
+            // A group's own track plays at the level the movie plays its bed at, so the export
+            // and the playback mix are the same (user, 2026-12-03).
+            bed = await VideoBGMModel.music(
+                for: piece.movie, ranges: piece.ranges, track: track)
+        }
+        // A level the group names is the group's own; nil keeps the movie's playback level.
+        if let volume = piece.bgm.volume {
+            bed = bed?.withGain(Float(volume))
         }
         let fitted = (try? await bed?.fitted(seconds: joinSeconds)) ?? bed
         return fitted?.segmenting(segments)
@@ -2064,6 +2100,20 @@ final class ExportModel {
     /// group 1's footage whatever group was chosen (user, 2026-11-23).
     func pieces() -> [ExportJoin.Piece] { joinPieces }
 
+    /// The intervals the export writes: the selected group's own items, so a setting kept per
+    /// interval — a speaker mute, a bed level — reaches the job. The movie's own ranges carry no
+    /// such settings, and writing from them dropped the panel's mute (user, 2026-12-03).
+    ///
+    /// Only `movie`'s own pieces: a linked group's seconds are counted on its own movie, and
+    /// handing them to this one made the write refuse the range as outside the movie (the group
+    /// 2 export of 2026-12-04 asked for 15166 s of a 5604 s review).
+    static func jobRanges(
+        _ ranges: [ExportRange], pieces: [ExportJoin.Piece], movie: URL
+    ) -> [ExportRange] {
+        let chosen = pieces.filter { $0.movie == movie }.flatMap(\.ranges)
+        return chosen.isEmpty ? ranges : chosen
+    }
+
     /// Frame intervals where the marshmallow card is enabled in `ranges`, starting from each
     /// interval's first frame for its configured duration (or the full interval when unset).
     func marshmallowIntervals(rate: Int = 30) -> [CaptionStandIn.MarshmallowSidecar.Interval] {
@@ -2206,7 +2256,9 @@ final class ExportModel {
             }
         var job = ExportJob(
             movie: movie, plan: includesCaptions ? shown : nil,
-            ranges: ranges.map { CaptionExportRange(start: $0.start, end: $0.end) },
+            ranges: Self.jobRanges(ranges, pieces: pieces(), movie: movie).map {
+                CaptionExportRange(start: $0.start, end: $0.end, speakerMuted: $0.speakerMuted)
+            },
             fill: captions.fill, shadow: captions.shadow,
             speakerFills: captions.speakerFills, style: captions.presetStyle,
             nameplate: shown == nil ? nil : captions.underlay?.bitmap,
@@ -2343,7 +2395,7 @@ final class ExportModel {
                 // there made 「高画質化」 a no-op for a 1080 source and left the 720p file a plain
                 // downscale of the write (user, 2026-11-30).
                 let order = self.pieces()
-                let passEdge = ExportHighQuality.shortEdge
+                let passEdge = ExportHighQuality.renderEdge
                 let ownEdge = await ExportHighQuality.movieShortEdge(of: output) ?? passEdge
                 // The picture the 720p file is made from, recorded before the pass so a write that
                 // never reached the high-quality pass's edge is visible to the check (user, 2026-11-30).
@@ -2367,6 +2419,9 @@ final class ExportModel {
                     {
                     case .failed(let failure):
                         note = "高画質化なし: \(failure)"
+                    case .cancelled:
+                        // The cancel the user asked for reaches the panel's own cancelled state.
+                        throw CancellationError()
                     case .alreadyAtTarget:
                         self.qualityEdge = await ExportHighQuality.movieShortEdge(of: output)
                     case .applied:
@@ -2600,7 +2655,9 @@ final class ExportModel {
             // movie would look delivered: name the file instead (user, 2026-11-23).
             let missing = Self.missingImages(ranges: piece.ranges, movie: piece.movie)
             guard missing.isEmpty else { throw ExportJoinError.missingImages(missing) }
-            let pieceRanges = piece.ranges.map { CaptionExportRange(start: $0.start, end: $0.end) }
+            let pieceRanges = piece.ranges.map {
+                CaptionExportRange(start: $0.start, end: $0.end, speakerMuted: $0.speakerMuted)
+            }
             let pieceCrop = same ? job.crop : nil
             // The bed this piece plays: its own group's, which for a link is the linked group's
             // (user, 2026-11-29).
@@ -2642,7 +2699,9 @@ final class ExportModel {
             }
             let report = try await CaptionExport.export(
                 movie: piece.movie, plan: same ? job.plan : own?.plan,
-                ranges: piece.ranges.map { CaptionExportRange(start: $0.start, end: $0.end) },
+                ranges: piece.ranges.map {
+                    CaptionExportRange(start: $0.start, end: $0.end, speakerMuted: $0.speakerMuted)
+                },
                 layout: same ? nil : own?.layout, faces: same ? nil : own?.faces,
                 style: pieceStyle,
                 fill: drawnLook.fill, shadow: drawnLook.shadow,

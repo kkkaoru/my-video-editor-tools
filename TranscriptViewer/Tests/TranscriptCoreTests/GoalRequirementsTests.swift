@@ -381,10 +381,10 @@ struct GoalRequirementsTests {
         // 720p, the BGM and the range order reach the job.
         #expect(job.maxShortEdge == 720)
         // The bed reaches the job; the fit and per-segment fades are the group's own, added by
-        // the write. A group that plays the bed without naming its own level plays at the group's
-        // default, not at the movie's ducking gain (user, 2026-12-02).
+        // the write. A group that names no level of its own keeps the level playback plays, so the
+        // written BGM is the one the viewer hears (user, 2026-12-03).
         #expect(job.music?.file == music?.file)
-        #expect(job.music?.gain == Float(ExportModel.groupBGMDefaultGain))
+        #expect(job.music?.gain == music?.gain)
         // The wrap is snapped to a pause, so the starts move; both ranges stay.
         #expect(job.ranges.count == 2)
         #expect(job.ranges.allSatisfy { $0.start >= 0 && $0.end <= 4 })

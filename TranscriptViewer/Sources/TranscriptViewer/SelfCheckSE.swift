@@ -365,10 +365,15 @@ extension SelfCheck {
     /// 20 dB margin names the hole and leaves the music's quieter bars at a join alone.
     nonisolated static func bedDips(
         _ windows: [Double], starts: [Double], lengths: [Double], window: Double = 0.25,
-        margin: Double = 20, edge: Double = 1
+        margin: Double = 20, edge: Double = 1, pieces: [ExportJoin.Piece] = []
     ) -> [(segment: Int, at: Double, level: Double)] {
         var dips: [(segment: Int, at: Double, level: Double)] = []
         for (index, start) in starts.enumerated() where lengths.indices.contains(index) {
+            // A segment whose bed is paused, or whose group plays none, is meant to be silent
+            // between its own effects: its edges are not a cut (user, 2026-12-03).
+            if pieces.indices.contains(index),
+                pieces[index].bgm.off || pieces[index].ranges.allSatisfy(\.bgmMuted)
+            { continue }
             let end = start + lengths[index]
             let lead = index == 0 ? edge : 0
             let trail = index == lengths.count - 1 ? edge : 0
