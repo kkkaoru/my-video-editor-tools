@@ -45,6 +45,11 @@ UNVOICED = frozenset("。、，．！？!?…・「」『』（）()〜~ー")
 PAUSE_SECONDS, WINDOW_SECONDS, PAD_SECONDS = 1.5, 20.0, 0.5
 # A late voice can sit this far past its recognized end; the window reaches that far when free.
 LATE_SECONDS = 1.5
+# A measured onset this far past the end of its own token has drifted out of the speech the
+# recognizer gave that token, so the recognized time is kept instead of clamping the rest.
+DRIFT_SECONDS = 0.5
+# A window with no CTC path is halved this many times before it keeps the recognizer's time.
+SPLIT_DEPTH = 3
 # Audio lengths are padded up to a multiple of this so the device compiles few input shapes.
 BUCKET_SECONDS = 2.0
 NEGATIVE = -1e30
@@ -225,9 +230,17 @@ def measured(
 def characters(tokens: Sequence[Token], onsets: dict[int, float]) -> list[dict[str, object]]:
     """One output token per character; ``onsets`` are measured times by character index."""
     times = recognized_times(tokens)
+    ends = [token.end for token in tokens for _ in token.text]
+    accepted = {
+        index: time
+        for index, time in onsets.items()
+        # A character cannot be voiced after its own token ends, and keeping such a time would
+        # clamp every character after it into one instant that cannot be displayed.
+        if index < len(ends) and time <= ends[index] + DRIFT_SECONDS
+    }
     starts: list[float] = []
     for index, time in enumerate(times):
-        starts.append(max(onsets.get(index, time), starts[-1] if starts else 0.0))
+        starts.append(max(accepted.get(index, time), starts[-1] if starts else 0.0))
     result: list[dict[str, object]] = []
     index = 0
     for token in tokens:
@@ -237,7 +250,7 @@ def characters(tokens: Sequence[Token], onsets: dict[int, float]) -> list[dict[s
             result.append({
                 "text": character, "start": starts[index], "end": max(end, starts[index]),
                 "anchor": token.start, "utterance": token.utterance,
-                "timing": "ctc" if index in onsets else "asr",
+                "timing": "ctc" if index in accepted else "asr",
             })  # fmt: skip
             index += 1
     return result
@@ -261,6 +274,38 @@ def bucketed(samples: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
     return padded
 
 
+def _window_onsets(
+    tokens: Sequence[Token],
+    window: range,
+    audio: npt.NDArray[np.float32],
+    duration: float,
+    emissions: Emissions,
+    vocabulary: dict[str, int],
+    depth: int = 0,
+) -> dict[int, float]:
+    """One window's measured onsets, retried as two shorter windows when it has no CTC path.
+
+    Repetitive text leaves a long window without a single path through the model, while its
+    halves align against their own audio; a window that still refuses keeps the recognizer's
+    time, so no onset is invented.
+    """
+    group = tokens[window.start : window.stop]
+    begin, end = bounds(tokens, window, duration)
+    samples = audio[int(begin * SAMPLE_RATE) : int(end * SAMPLE_RATE)]
+    frames = int(samples.size / SAMPLE_RATE / FRAME_SECONDS)
+    found = measured(group, begin, emissions(bucketed(samples))[:frames], vocabulary)
+    if found or len(group) < 2 or depth >= SPLIT_DEPTH:
+        return found
+    middle = window.start + len(group) // 2
+    halves = (range(window.start, middle), range(middle, window.stop))
+    left, right = (
+        _window_onsets(tokens, half, audio, duration, emissions, vocabulary, depth + 1)
+        for half in halves
+    )
+    shift = sum(len(token.text) for token in group[: middle - window.start])
+    return {**left, **{shift + index: time for index, time in right.items()}}
+
+
 def align(
     tokens: Sequence[Token],
     audio: npt.NDArray[np.float32],
@@ -272,14 +317,10 @@ def align(
     onsets: dict[int, float] = {}
     offset, unaligned = 0, 0
     for window in windows(tokens):
-        group = tokens[window.start : window.stop]
-        begin, end = bounds(tokens, window, duration)
-        samples = audio[int(begin * SAMPLE_RATE) : int(end * SAMPLE_RATE)]
-        frames = int(samples.size / SAMPLE_RATE / FRAME_SECONDS)
-        found = measured(group, begin, emissions(bucketed(samples))[:frames], vocabulary)
+        found = _window_onsets(tokens, window, audio, duration, emissions, vocabulary)
         unaligned += not found
         onsets.update({offset + index: time for index, time in found.items()})
-        offset += sum(len(token.text) for token in group)
+        offset += sum(len(token.text) for token in tokens[window.start : window.stop])
     result = characters(tokens, onsets)
     counts = {
         "windows": len(windows(tokens)),
@@ -351,8 +392,15 @@ def write_new(path: Path, value: object) -> None:
     with partial.open("x", encoding="utf-8") as stream:
         os.fchmod(stream.fileno(), 0o600)
         stream.write(json.dumps(value, ensure_ascii=False, indent=1, allow_nan=False) + "\n")
-    os.link(partial, path)
-    partial.unlink()
+    try:
+        os.link(partial, path)
+    except FileExistsError:
+        # A concurrent or repeated run published this name first. Identical content is the same
+        # alignment, so it is reused; different content stays refused rather than overwritten.
+        if path.read_bytes() != partial.read_bytes():
+            raise
+    finally:
+        partial.unlink()
 
 
 def main(argv: Sequence[str] | None = None) -> int:

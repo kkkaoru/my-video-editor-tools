@@ -17,6 +17,25 @@ VOCABULARY = {"<pad>": 0, "あ": 1, "い": 2, "あい": 3, "う": 4}
 STRONG, FAINT = math.log(0.98), math.log(0.01)
 
 
+def test_write_new_reuses_an_identical_published_result(tmp_path: Path) -> None:
+    """A repeated or concurrent run reuses the same alignment instead of failing to publish."""
+    target = tmp_path / "onsets.json"
+    value = {"version": 1, "tokens": [{"text": "あ", "start": 0.0, "end": 0.2}]}
+
+    speech_onsets.write_new(target, value)
+    speech_onsets.write_new(target, value)
+
+    assert json.loads(target.read_text(encoding="utf-8")) == value
+
+
+def test_write_new_still_refuses_different_content(tmp_path: Path) -> None:
+    target = tmp_path / "onsets.json"
+    speech_onsets.write_new(target, {"version": 1, "tokens": []})
+
+    with pytest.raises(FileExistsError):
+        speech_onsets.write_new(target, {"version": 1, "tokens": [{"text": "あ"}]})
+
+
 def emission_rows(frames: int, peaks: dict[int, int]) -> npt.NDArray[np.float64]:
     """Blank everywhere except each peak frame, which emits its vocabulary entry."""
     rows = np.full((frames, 5), FAINT)
@@ -362,3 +381,41 @@ def test_the_cli_writes_per_character_tokens_once(
     assert not (tmp_path / ".onsets.json.partial").exists()
     with pytest.raises(ReplayError, match="overwrite"):
         speech_onsets.main(arguments)
+
+
+def test_a_window_without_a_path_is_retried_as_shorter_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repetitive text defeats a long window's CTC path; its halves still measure."""
+    tokens = [
+        Token("あ", 1.0, 1.2, "u"),
+        Token("い", 1.2, 1.4, "u"),
+        Token("あ", 1.4, 1.6, "u"),
+        Token("い", 1.6, 1.8, "u"),
+    ]
+    calls: list[int] = []
+
+    def refusing(
+        group: object, begin: float, _rows: object, _vocabulary: object
+    ) -> dict[int, float]:
+        assert isinstance(group, list)
+        calls.append(len(group))
+        return {} if len(group) > 2 else {0: begin, 1: begin + 0.1}
+
+    monkeypatch.setattr(speech_onsets, "measured", refusing)
+    audio = np.zeros(int(4.0 * speech_onsets.SAMPLE_RATE), dtype=np.float32)
+    result, counts = speech_onsets.align(
+        tokens, audio, lambda samples: np.zeros((1, 5), np.float64), VOCABULARY
+    )
+    assert calls == [4, 2, 2]
+    assert counts["unalignedWindows"] == 0
+    assert counts["measuredCharacters"] == 4
+    assert [token["timing"] for token in result] == ["ctc"] * 4
+
+
+def test_a_measured_onset_past_the_end_of_its_token_is_dropped() -> None:
+    """A drifted CTC path may not collapse the characters after it into one instant."""
+    tokens = [Token("あいう", 1.0, 1.6, "u")]
+    result = speech_onsets.characters(tokens, {0: 2.5, 2: 1.5})
+    assert [token["timing"] for token in result] == ["asr", "asr", "ctc"]
+    assert [token["start"] for token in result] == [1.0, 1.2, 1.5]
