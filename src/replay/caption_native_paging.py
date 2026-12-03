@@ -134,10 +134,17 @@ def _monotonic_cues(cues: tuple[CaptionCue, ...], *, rate: int) -> tuple[Caption
     ordered: list[CaptionCue] = []
     for cue in cues:
         if ordered and display_time(cue.start) - display_time(ordered[-1].start) < 1 / rate:
-            # Text order is fixed, so a cue that cannot get its own frame joins the one it
-            # follows: the earlier onset stays, and the text stays in the order it was spoken.
             last = ordered[-1]
-            ordered[-1] = replace(last, text=last.text + cue.text, end=max(last.end, cue.end))
+            if display_time(cue.start) >= display_time(last.start) and cue.text.startswith(
+                last.text.replace("\n", "")
+            ):
+                # The earlier cue cannot get its own frame, and the page that replaced it already
+                # opens with its text, so only the later page is kept, on its own onset.
+                ordered[-1] = cue
+            else:
+                # A recognizer inverted the onsets: text order is fixed, so the earlier onset
+                # stays and the later cue's text follows it.
+                ordered[-1] = replace(last, text=last.text + cue.text, end=max(last.end, cue.end))
             continue
         ordered.append(cue)
     for index in range(len(ordered) - 1):

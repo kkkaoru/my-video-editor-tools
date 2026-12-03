@@ -10,6 +10,7 @@ from replay.caption_indivisible_fit import IndivisibleFit
 from replay.caption_linguistics import CaptionLayoutError
 from replay.caption_native_paging import assemble, paged_cues
 from replay.caption_scale import scale_fields
+from replay.caption_style_defaults import MAX_CAPTION_LINES
 from replay.caption_timing import CaptionCue, CaptionPolicy, ScaledCaptionCue, SpokenToken
 
 
@@ -312,16 +313,19 @@ def test_a_unit_whose_token_lost_a_recognizer_loop_binds_no_source_support() -> 
     IndivisibleFit(tokens, layout=Measurements(), maximum_height=None)
 
 
-def test_the_finest_alignment_wraps_a_token_it_keeps_whole() -> None:
-    """A merged text no alignment can split is wrapped, not refused, once refinement ends."""
+def test_the_finest_alignment_wraps_a_merged_text_no_alignment_can_split() -> None:
+    """A merged text no alignment can split keeps every character on its measured lines."""
     tokens = (
         SpokenToken("ふふふふふふふ", 0, 1.0, "u"),
         SpokenToken("うん", 1.0, 1.4, "u"),
         SpokenToken("現地の座席は", 1.4, 2.8, "u"),
     )
     merged = "ふふふふふふふうん現地の座席は"
-    strict = IndivisibleFit(tokens, layout=Measurements(), maximum_height=None)
-    with pytest.raises(CaptionLayoutError):
-        strict.wrap(merged)
-    exhausted = IndivisibleFit(tokens, layout=Measurements(), maximum_height=None, wrap_whole=True)
-    assert "\n" in exhausted.wrap(merged)
+    layout = Measurements()
+    strict = IndivisibleFit(tokens, layout=layout, maximum_height=None)
+    wrapped = strict.wrap(merged)
+    assert wrapped.replace("\n", "") == merged
+    assert len(wrapped.split("\n")) <= MAX_CAPTION_LINES
+    assert all(layout.measure(line)[0] <= layout.width for line in wrapped.split("\n"))
+    exhausted = IndivisibleFit(tokens, layout=layout, maximum_height=None, wrap_whole=True)
+    assert exhausted.wrap(merged) == wrapped
