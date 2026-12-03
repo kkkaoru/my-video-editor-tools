@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from replay.core import ReplayError
+from replay import caption_edits
 
 PLAN_SUFFIX = ".captions.json"
 EDITS_SUFFIX = ".caption-edits.json"
@@ -408,7 +409,12 @@ def apply_corrections(plan: dict[str, Any], edits: dict[str, Any]) -> dict[str, 
             }
         )
     updated = dict(plan)
-    updated["titles"] = corrected
+    # An edit that retimes or splits a caption must not leave it running into the same speaker's
+    # next one: the plan refuses that, and the viewer would draw both (`CaptionEdits.applied`).
+    ordered = sorted(corrected, key=lambda title: int(title["startFrame"]))
+    updated["titles"] = caption_edits.following(
+        ordered, stacking_unassigned=int(plan.get("version", 1)) > 1
+    )
     return updated
 
 
