@@ -15,6 +15,13 @@ def load(name: str) -> dict[str, object]:
     return data
 
 
+def records(value: object) -> list[dict[str, object]]:
+    """A plan's list of records, checked rather than cast."""
+    assert isinstance(value, list)
+    assert all(isinstance(row, dict) for row in value)
+    return value
+
+
 def resolved(case: str) -> list[dict[str, object]]:
     """The fixture plan and faces under one expected case's layout."""
     cases = load("caption-layout-expected-v1.json")["cases"]
@@ -382,7 +389,7 @@ def test_v2_speakers_sharing_an_x_stack_in_every_mode() -> None:
     # Three speakers on one x keep three rows and never draw one over another (the rows a stack
     # keeps are measured by the shared collision check, not by their exact pixels).
     for mode in ("top", "plan"):
-        layout = {"version": 1, "mode": mode}
+        layout: dict[str, object] = {"version": 1, "mode": mode}
         placed = caption_layout_file.resolve(shared, layout, None)
         assert len({round(float(str(item["y"])), 1) for item in placed}) == 3
         assert caption_layout_file.collisions(shared, layout, None) == []
@@ -505,12 +512,13 @@ def test_a_split_speaker_and_a_second_speaker_keep_separate_rows() -> None:
     edited = clip.apply_corrections({**plan, "titles": laned}, edits)
     # Every speaker in a delivery with icons has one, so the crowded moment draws two icons and
     # their live names beside the two rows (the middle speaker borrows the right one's file).
-    icon = next(item for item in plan["speakers"] if "icon" in item)
+    rows = records(plan["speakers"])
+    icon = next(item for item in rows if "icon" in item)
     speakers = [
         {**item, "icon": icon["icon"], "iconSha256": icon["iconSha256"]}
         if "icon" not in item
         else item
-        for item in plan["speakers"]
+        for item in rows
     ]
     shared = {
         **edited,
@@ -520,8 +528,9 @@ def test_a_split_speaker_and_a_second_speaker_keep_separate_rows() -> None:
             {"speaker": "middle", "box": box, "startFrame": 0, "endFrame": 90},
         ],
     }
-    layout = {"version": 1, "mode": "plan"}
+    layout: dict[str, object] = {"version": 1, "mode": "plan"}
     label = edits["label"]
+    assert isinstance(label, dict)
     items = caption_layout_file.drawn(shared, layout, None, label)
     # The moment the split part and the other speaker are alive together, each with its icon and
     # its live name: the crowding the viewer reported.

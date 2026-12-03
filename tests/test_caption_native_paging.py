@@ -8,7 +8,7 @@ import pytest
 from test_caption_native_layout import layout as layout
 from test_caption_native_reflow import exact as exact
 
-from replay import caption_joint_fit, caption_native_layout
+from replay import caption_ctc_refine, caption_joint_fit, caption_native_layout
 from replay import caption_native_paging as paging
 from replay import reflow_producer_evidence as producer
 from replay.caption_measure_cache import CachedCaptionLayout, CaptionMeasurer
@@ -655,10 +655,10 @@ def test_refined_stream_is_duration_limited_like_native(
     ) -> dict[int, tuple[SpokenToken, ...]]:
         handed.append(audio)
         scratch.mkdir(parents=True, exist_ok=True)
-        (scratch / paging.caption_ctc_refine.REFINED_NAME).write_text("{}")
+        (scratch / caption_ctc_refine.REFINED_NAME).write_text("{}")
         return {0: (SpokenToken("ぼ", 0.1, 3.7, "u"), SpokenToken("ん", 3.7, 3.9, "u"))}
 
-    monkeypatch.setattr(paging.caption_ctc_refine, "refine", sustained)
+    monkeypatch.setattr(caption_ctc_refine, "refine", sustained)
     result = paging.run(
         tmp_path,
         tmp_path / "paged",

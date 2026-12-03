@@ -233,7 +233,7 @@ def test_labels_clock_every_chunk_onto_the_source(tmp_path: Path) -> None:
         whisper_binary=whisper,
         whisper_model=tmp_path / "w.bin",
     )
-    assert [round(float(row["start"])) for row in rows] == [0, 60, 120]
+    assert [round(float(str(row["start"]))) for row in rows] == [0, 60, 120]
     assert all(str(row["text"]) == "はい。" for row in rows)
 
 
