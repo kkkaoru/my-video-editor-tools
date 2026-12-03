@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import NaturalLanguage
 
 /// A viewer's edits of a version-2 caption plan, saved beside it as
 /// `<movie stem>.caption-edits.json` and applied whenever the plan is read (TranscriptViewer,
@@ -515,10 +516,11 @@ public struct CaptionEdits: Codable, Equatable, Sendable {
         let source = title.flatMap({ $0.speaker == piece.speaker ? $0 : nil })
           ?? Self.nearest(plan.titles, speaker: piece.speaker, frame: piece.startFrame)
       else { throw CaptionRenderError.invalid("No caption to place \(piece.text) by") }
+      let text = Self.wrapped(piece.text, title: source, plan: plan)
       return place(
-        piece.text, source.x + Double(piece.dx), source.y - Double(piece.dy),
+        text, source.x + Double(piece.dx), source.y - Double(piece.dy),
         Self.retimed(
-          piece.text, from: piece.startFrame, to: piece.endFrame, keeping: title,
+          text, from: piece.startFrame, to: piece.endFrame, keeping: title,
           pace: Self.pace(plan.titles, own: title, speaker: piece.speaker, frame: piece.startFrame)),
         piece.startFrame, piece.endFrame, source, piece.speaker)
     }
@@ -538,7 +540,9 @@ public struct CaptionEdits: Codable, Equatable, Sendable {
       var x = title.x
       var y = title.y
       if let edit {
-        if let newText = edit.newText, !newText.isEmpty { text = newText }
+        if let newText = edit.newText, !newText.isEmpty {
+          text = Self.wrapped(newText, title: title, plan: plan)
+        }
         if let newSpeaker = edit.newSpeaker, newSpeaker != speaker, let lane = lanes[newSpeaker] {
           speaker = newSpeaker
           x = lane
@@ -645,6 +649,129 @@ public struct CaptionEdits: Codable, Equatable, Sendable {
       open[speaker] = result.count - 1
     }
     return result
+  }
+
+  /// An edited caption broken to the room beside its icon. An edit replaces the plan's wrapped
+  /// lines with one string, and drawn as it is that line runs past the safe edge (user,
+  /// 2026-12-01). Em advances are counted like `CaptionPlacement.estimatedBlockWidth`, so the
+  /// break agrees with the placement arithmetic; a title without an icon keeps its text.
+  static func wrapped(_ text: String, title: MotionCaptionTitle, plan: CaptionPlan) -> String {
+    guard !text.contains("\n"), let icon = CaptionPlacement.iconBox(of: title, plan: plan)
+    else { return text }
+    let size = (title.style ?? plan.style).fontSize
+    let room =
+      Double(plan.width) - Double(plan.safeRight ?? 0)
+      - (CaptionPlacement.iconColumn(plan) + Double(icon[2]) + CaptionPlacement.iconGap)
+    let columns = max(1, Int(room / (CaptionPlacement.emAdvance * size)))
+    guard text.count > columns else { return text }
+    return lines(of: text, columns: columns).joined(separator: "\n")
+  }
+
+  /// `text` broken into lines of at most `columns` characters, each break at a word boundary
+  /// the language's own segmentation gives (morphological analysis), so a break never splits a
+  /// word; only a word wider than a whole line is broken by characters (user, 2026-12-01).
+  static func lines(of text: String, columns: Int) -> [String] {
+    broken(Array(text), columns: columns).map { String($0) }
+  }
+
+  /// `characters` grouped into lines of at most `columns`, each break at a word boundary. Every
+  /// character is kept exactly once, so a caller can carry a per-character frame along.
+  static func broken(_ characters: [Character], columns: Int) -> [[Character]] {
+    broken(characters) { $0.count <= columns }
+  }
+
+  /// `characters` grouped into lines whose width `fits`, each break at a word boundary; a word
+  /// that does not fit a line of its own is broken by characters. Every character is kept once,
+  /// and a last line shorter than half a full one borrows the previous line's last word so a
+  /// particle does not end up alone (user, 2026-12-01).
+  static func broken(_ characters: [Character], fits: ([Character]) -> Bool) -> [[Character]] {
+    var lines: [[Character]] = []
+    var line: [Character] = []
+    for word in words(of: String(characters)).map(Array.init) {
+      if fits(line + word) {
+        line += word
+        continue
+      }
+      if !line.isEmpty {
+        lines.append(line)
+        line = []
+      }
+      if fits(word) {
+        line = word
+        continue
+      }
+      var rest = word
+      while !rest.isEmpty {
+        var take = rest.count
+        while take > 1 && !fits(Array(rest.prefix(take))) { take -= 1 }
+        lines.append(Array(rest.prefix(take)))
+        rest = Array(rest.dropFirst(take))
+      }
+    }
+    if !line.isEmpty { lines.append(line) }
+    guard let target = lines.map(\.count).max(), lines.count >= 2 else { return lines }
+    while lines.count >= 2, lines[lines.count - 1].count * 2 < target {
+      let previous = words(of: String(lines[lines.count - 2])).map(Array.init)
+      guard previous.count >= 2, fits(previous[previous.count - 1] + lines[lines.count - 1])
+      else { break }
+      lines[lines.count - 1] = previous[previous.count - 1] + lines[lines.count - 1]
+      lines[lines.count - 2] = previous.dropLast().flatMap { $0 }
+    }
+    return lines
+  }
+
+  /// The words of `text` as the platform segments them, each with the characters before it, so
+  /// the words concatenate back to the text.
+  static func words(of text: String) -> [String] {
+    // A plan of thousands of titles is resolved once per layout, so the tokenizer's answer is
+    // kept: rebuilding it every time stalled the viewer's main thread (user, 2026-12-01).
+    wordCacheLock.lock()
+    let cached = wordCache[text]
+    wordCacheLock.unlock()
+    if let cached { return cached }
+    let found = tokenizedWords(of: text)
+    wordCacheLock.lock()
+    if wordCache.count >= wordCacheLimit { wordCache.removeAll(keepingCapacity: true) }
+    wordCache[text] = found
+    wordCacheLock.unlock()
+    return found
+  }
+
+  private static let wordCacheLock = NSLock()
+  nonisolated(unsafe) private static var wordCache: [String: [String]] = [:]
+  private static let wordCacheLimit = 8192
+
+  /// Characters a line must not end on: the tokenizer splits `迷っ|て`, and a line that ends
+  /// there separates a small kana from the kana it belongs to (user, 2026-12-01).
+  private static let unbreakable: Set<Character> = [
+    "ぁ", "ぃ", "ぅ", "ぇ", "ぉ", "っ", "ゃ", "ゅ", "ょ", "ゎ", "ゕ", "ゖ", "ー",
+    "ァ", "ィ", "ゥ", "ェ", "ォ", "ッ", "ャ", "ュ", "ョ", "ヮ", "ヵ", "ヶ", "〜",
+  ]
+
+  private static func tokenizedWords(of text: String) -> [String] {
+    let tokenizer = NLTokenizer(unit: .word)
+    tokenizer.string = text
+    var found: [String] = []
+    var index = text.startIndex
+    tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
+      // A token that starts before the text already taken would repeat it, so the words would no
+      // longer add up to the text a caller carries frames along with.
+      guard range.lowerBound >= index else { return true }
+      if index < range.lowerBound { found.append(String(text[index..<range.lowerBound])) }
+      found.append(String(text[range]))
+      index = range.upperBound
+      return true
+    }
+    if index < text.endIndex { found.append(String(text[index...])) }
+    var joined: [String] = []
+    for word in found {
+      if let last = joined.last, let end = last.last, unbreakable.contains(end) {
+        joined[joined.count - 1] = last + word
+      } else {
+        joined.append(word)
+      }
+    }
+    return joined
   }
 
   /// The plan's margins in pixels with the edits' percents, and how far the left one moved.

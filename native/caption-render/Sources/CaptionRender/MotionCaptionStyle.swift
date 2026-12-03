@@ -99,19 +99,31 @@ public struct MotionCaptionStyle: Codable, Equatable, Sendable {
 
   /// Throws `CaptionRenderError.invalid` unless the lengths are finite and non-negative, the
   /// outlines nest (face ≤ keyline ≤ white band ≤ rim), the stops are ordered fractions, the
-  /// smoothness is a fraction and both colours are `#RRGGBB`.
+  /// smoothness is a fraction and both colours are `#RRGGBB`. The message names the rule that
+  /// broke: one opaque message hid a placement failure that left every caption at its raw
+  /// plan coordinate (measured 2026-12-01).
   public func validate() throws {
     let lengths = [
       fontSize, faceGrow, keyline, whiteBorder, rim, shadowOffsetY, shadowSigma, outputGamma,
     ]
-    guard lengths.allSatisfy({ $0.isFinite && $0 >= 0 }), fontSize > 0, outputGamma > 0,
-      faceGrow <= keyline, keyline <= whiteBorder, whiteBorder <= rim,
-      (0...1).contains(shadowOpacity),
-      (0...1).contains(topLocation), (topLocation...1).contains(bottomLocation),
-      (0...1).contains(smoothness),
-      CaptionRGB(hex: gradientTop) != nil, CaptionRGB(hex: gradientBottom) != nil,
+    func reject(_ reason: String) -> CaptionRenderError {
+      .invalid("Invalid Motion caption style: \(reason)")
+    }
+    guard lengths.allSatisfy({ $0.isFinite && $0 >= 0 })
+    else { throw reject("a length is not a finite non-negative number") }
+    guard fontSize > 0 else { throw reject("fontSize is not positive") }
+    guard outputGamma > 0 else { throw reject("outputGamma is not positive") }
+    guard faceGrow <= keyline else { throw reject("the face grows past its keyline") }
+    guard keyline <= whiteBorder else { throw reject("the keyline is wider than the white band") }
+    guard whiteBorder <= rim else { throw reject("the white band is wider than the rim") }
+    guard (0...1).contains(shadowOpacity) else { throw reject("shadowOpacity is not a fraction") }
+    guard (0...1).contains(topLocation) else { throw reject("the top stop is not a fraction") }
+    guard (topLocation...1).contains(bottomLocation)
+    else { throw reject("the gradient's stops are out of order") }
+    guard (0...1).contains(smoothness) else { throw reject("the smoothness is not a fraction") }
+    guard CaptionRGB(hex: gradientTop) != nil, CaptionRGB(hex: gradientBottom) != nil,
       [whiteBorderColor, rimColor].allSatisfy({ $0.map { CaptionRGB(hex: $0) != nil } ?? true })
-    else { throw CaptionRenderError.invalid("Invalid Motion caption style") }
+    else { throw reject("a colour is not #RRGGBB") }
   }
 
   /// This style with one plan key (`CodingKeys`) set to `value`; nil unless that is a valid style.
@@ -292,6 +304,13 @@ public struct MotionCaptionTitle: Codable, Equatable, Sendable {
   /// This title at another position (Motion's: first baseline, canvas centre origin, y up),
   /// for a placement that overrides the plan's.
   public func moved(x: Double, y: Double) -> MotionCaptionTitle {
+    MotionCaptionTitle(
+      text: text, startFrame: startFrame, endFrame: endFrame, x: x, y: y,
+      graphemeFrames: graphemeFrames, style: style, alignment: alignment, speaker: speaker)
+  }
+
+  /// This title drawn in another style: a placement that had to shrink it to fit its room.
+  public func styled(_ style: MotionCaptionStyle) -> MotionCaptionTitle {
     MotionCaptionTitle(
       text: text, startFrame: startFrame, endFrame: endFrame, x: x, y: y,
       graphemeFrames: graphemeFrames, style: style, alignment: alignment, speaker: speaker)

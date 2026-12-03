@@ -174,8 +174,9 @@ struct CaptionSpeakersTests {
     #expect(top.map { ($0.y * 10).rounded() / 10 } == [349.6, 265.3, 180.9])
     let kept = try CaptionPlacement.placements(
       plan: shared, layout: CaptionLayout(mode: .plan), faces: nil)
-    // The plan's own place too: overlapping speakers there show together (user, 2026-11-14).
-    #expect(kept.map { ($0.y * 10).rounded() / 10 } == [-430, -345.7, -203.4])
+    // The plan's own place too: overlapping speakers there show together (user, 2026-11-14),
+    // packed from their own heights and kept inside the margins (user, 2026-12-01).
+    #expect(kept.map { ($0.y * 10).rounded() / 10 } == [-345.7, -430.1, -203.5])
   }
 
   @Test func stackedTitlesKeepTheirIconsClear() throws {
@@ -194,7 +195,7 @@ struct CaptionSpeakersTests {
     ]
     let moved = try CaptionPlacement.placements(
       plan: iconic, layout: CaptionLayout(mode: .top), faces: nil)
-    #expect(moved.map { ($0.y * 10).rounded() / 10 } == [349.6, 167.2])
+    #expect(moved.map { ($0.y * 10).rounded() / 10 } == [342, 159.6])
   }
 
   @Test func refusesLayoutsNamingUnknownSpeakers() throws {

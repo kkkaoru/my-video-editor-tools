@@ -116,22 +116,70 @@ public enum CaptionSpeakerIcons {
       rgba: CaptionFrame.composite([layer] + names, width: plan.width, height: plan.height))
   }
 
-  /// The plan's icon spans of the speakers in `showing` (all when nil), each drawn once per
-  /// speaker and box as `bitmap` draws an `iconBox` icon (with its live name), cropped to it.
+  /// The icons of the speakers in `showing` (all when nil) that have a caption on screen, each
+  /// drawn once per speaker and box as `bitmap` draws an `iconBox` icon (with its live name),
+  /// cropped to it. Each span is one placed title's own frames, so an icon shows exactly while
+  /// its speaker says something: a span left by an earlier cut, or one speaker's span covering
+  /// the frames another speaks on, cannot leak an icon (user, 2026-12-01).
   public static func spanIcons(
     _ plan: CaptionPlan, icons: [String: Data], showing: Set<String>? = nil
   )
     throws -> [CaptionSpanIcon]
   {
-    var drawn: [CaptionIconSpan: CaptionLayer] = [:]
     var found: [CaptionSpanIcon] = []
-    for span in plan.iconSpans ?? [] where showing?.contains(span.speaker) ?? true {
-      let key = CaptionIconSpan(speaker: span.speaker, box: span.box, startFrame: 0, endFrame: 1)
-      if drawn[key] == nil {
-        let boxed = (plan.speakers ?? []).filter { $0.id == span.speaker }.map {
+    // A speaker this plan no longer draws is skipped: that keeps the other speakers' icons,
+    // where failing would drop every icon in the movie (user, 2026-12-01).
+    let drawable = Set((plan.speakers ?? []).filter { $0.icon != nil }.map(\.id))
+    let boxes = Dictionary(
+      uniqueKeysWithValues: (plan.speakers ?? []).compactMap { speaker in
+        speaker.iconBox.map { (speaker.id, $0) }
+      })
+    // Each speaker's spans indexed once and one icon rendered per speaker: scanning every span
+    // and re-rendering the canvas for every caption row stalled the main thread for seconds
+    // (user, 2026-12-01).
+    var spansBySpeaker: [String: [CaptionIconSpan]] = [:]
+    for span in plan.iconSpans ?? [] { spansBySpeaker[span.speaker, default: []].append(span) }
+    let ordered = spansBySpeaker.mapValues { $0.sorted { $0.startFrame < $1.startFrame } }
+    var rendered: [String: (delta: (Int, Int), layer: CaptionLayer)] = [:]
+    for title in plan.titles {
+      guard let speaker = title.speaker, drawable.contains(speaker),
+        showing?.contains(speaker) ?? true
+      else { continue }
+      // The icon's box is the stored span's over this caption when the plan has one (a plan cut
+      // with spans but no per-speaker box), else the speaker's own; `beside` moves it onto this
+      // caption's row (user, 2026-12-01).
+      let stored = ordered[speaker].flatMap { spans -> CaptionIconSpan? in
+        var low = 0
+        var high = spans.count - 1
+        var candidate: CaptionIconSpan?
+        while low <= high {
+          let mid = (low + high) / 2
+          if spans[mid].startFrame <= title.startFrame {
+            candidate = spans[mid]
+            low = mid + 1
+          } else {
+            high = mid - 1
+          }
+        }
+        return candidate.flatMap {
+          ($0.startFrame..<$0.endFrame).contains(title.startFrame) ? $0 : nil
+        }
+      }
+      // A plan cut with spans but no per-speaker box still says how big its icons are: any span
+      // of that speaker lends its box, and `beside` moves it onto this caption's row.
+      guard
+        let base = stored?.box ?? boxes[speaker]
+          ?? spansBySpeaker[speaker]?.first?.box
+      else { continue }
+      let box = beside(
+        CaptionIconSpan(
+          speaker: speaker, box: base, startFrame: title.startFrame, endFrame: title.endFrame),
+        row: title, plan: plan)
+      if rendered[speaker] == nil {
+        let boxed = (plan.speakers ?? []).filter { $0.id == speaker }.map {
           CaptionSpeaker(
             id: $0.id, name: $0.name, colorTop: $0.colorTop, colorBottom: $0.colorBottom,
-            laneX: $0.laneX, icon: $0.icon, iconSha256: $0.iconSha256, iconBox: span.box,
+            laneX: $0.laneX, icon: $0.icon, iconSha256: $0.iconSha256, iconBox: box,
             faceLaneX: $0.faceLaneX)
         }
         var alone = plan
@@ -141,17 +189,66 @@ public enum CaptionSpeakerIcons {
         alone.banner = nil
         guard
           let canvas = try bitmap(
-            alone, icons: icons.filter { $0.key == span.speaker }, showing: [span.speaker]),
+            alone, icons: icons.filter { $0.key == speaker }, showing: [speaker]),
           let cropped = canvas.cropped()
-        else { throw CaptionRenderError.invalid("No icon drawn for speaker \(span.speaker)") }
-        drawn[key] = CaptionLayer(bitmap: cropped, image: try cropped.image())
+        else { throw CaptionRenderError.invalid("No icon drawn for speaker \(speaker)") }
+        rendered[speaker] = (
+          (cropped.originX - box[0], cropped.originY - box[1]),
+          CaptionLayer(bitmap: cropped, image: try cropped.image())
+        )
       }
-      if let layer = drawn[key] {
+      if let one = rendered[speaker] {
+        // The same drawn icon, moved onto this caption's row: its pixels never change.
+        let placed = MotionCaptionBitmap(
+          originX: box[0] + one.delta.0, originY: box[1] + one.delta.1,
+          width: one.layer.bitmap.width, height: one.layer.bitmap.height,
+          rgba: one.layer.bitmap.rgba)
         found.append(
-          CaptionSpanIcon(startFrame: span.startFrame, endFrame: span.endFrame, layer: layer))
+          CaptionSpanIcon(
+            startFrame: title.startFrame, endFrame: title.endFrame,
+            layer: CaptionLayer(bitmap: placed, image: one.layer.image), speaker: speaker))
       }
     }
     return found
+  }
+
+  /// `span`'s box with both coordinates taken from its caption: its top on the row the plan
+  /// places that caption on, its left the plan's one icon column, so every icon shares that x and
+  /// none is placed free or meets its caption's text (user, 2026-12-01). A span no title covers
+  /// keeps its box.
+  static func beside(_ span: CaptionIconSpan, plan: CaptionPlan) -> [Int] {
+    guard
+      let row = plan.titles.first(where: {
+        $0.speaker == span.speaker && $0.startFrame < span.endFrame
+          && $0.endFrame > span.startFrame
+      })
+    else { return span.box }
+    return beside(span, row: row, plan: plan)
+  }
+
+  /// `span`'s box beside `row`, the caption it belongs to (the caller already has it).
+  static func beside(_ span: CaptionIconSpan, row: MotionCaptionTitle, plan: CaptionPlan) -> [Int] {
+    let font = row.style?.fontSize ?? plan.style.fontSize
+    let top =
+      Double(plan.height) / 2 - row.y - CaptionPlacement.padding
+      - CaptionPlacement.emAscent * Double(font)
+    let low = CaptionPlacement.iconColumn(plan)
+    let high = Double(plan.width) - Double(plan.safeRight ?? 0) - Double(span.box[2])
+    let x = max(0, min(low, high))
+    // A row placed off the canvas keeps its icon on the canvas, beside the row's nearest edge.
+    let y = max(0, min(top, Double(plan.height - span.box[3])))
+    return [Int(x.rounded()), Int(y.rounded()), span.box[2], span.box[3]]
+  }
+
+  /// Whether `box` meets the caption `title` placed at `x`: the two never share a pixel when the
+  /// icon is computed beside it, so a plan that says otherwise is refused (user, 2026-12-01).
+  static func meetsCaption(
+    _ box: [Int], title: MotionCaptionTitle, plan: CaptionPlan
+  ) -> Bool {
+    let centre = Double(plan.width) / 2 + title.x
+    let block = CaptionPlacement.estimatedBlockWidth(title, style: title.style ?? plan.style)
+    let left = title.alignment == .left ? centre : centre - block / 2
+    return Double(box[0] + box[2]) > left
   }
 
   /// The plan style for a speaker's live name: `label.share` of the icon's width, every length
@@ -271,11 +368,20 @@ extension CaptionUnderlay {
   }
 }
 
-/// One icon span ready to draw: its frames and its cropped icon (and live name).
+/// One icon span ready to draw: its frames, its cropped icon (and live name) and the speaker
+/// whose caption puts it on screen.
 public struct CaptionSpanIcon: Sendable {
   public let startFrame: Int
   public let endFrame: Int
   public let layer: CaptionLayer
+  public let speaker: String?
+
+  public init(startFrame: Int, endFrame: Int, layer: CaptionLayer, speaker: String? = nil) {
+    self.startFrame = startFrame
+    self.endFrame = endFrame
+    self.layer = layer
+    self.speaker = speaker
+  }
 
   public func shows(at frame: Int) -> Bool { (startFrame..<endFrame).contains(frame) }
 }

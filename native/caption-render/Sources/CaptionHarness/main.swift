@@ -27,7 +27,20 @@ enum Harness {
       try JSONDecoder().decode(CaptionLayout.self, from: Data(contentsOf: $0))
     }
     let faces = options.faces
+    // The icons the viewers draw, read from beside the plan: the check must measure the icons that
+    // are drawn, and a packed row moves its icon with it (user, 2026-12-02).
+    let folder = options.plan.deletingLastPathComponent()
+    let icons = Dictionary(
+      uniqueKeysWithValues: (plan.speakers ?? []).compactMap { speaker in
+        speaker.icon.flatMap { name in
+          (try? Data(contentsOf: folder.appending(path: name))).map { (speaker.id, $0) }
+        }
+      })
+    let placed = try layout.map {
+      try CaptionPlacement.resolve(plan: plan, layout: $0, faces: faces)
+    } ?? plan
     var overlay = try CaptionOverlay(plan: plan, layout: layout, faces: faces)
+    overlay.spanIcons = try CaptionSpeakerIcons.spanIcons(placed, icons: icons)
     try FileManager.default.createDirectory(at: options.out, withIntermediateDirectories: true)
     let frames = try options.frames(of: options.movie)
     print("movie\t\(options.movie.lastPathComponent)")
@@ -50,23 +63,31 @@ enum Harness {
     }
     var collisions = 0
     for frame in frames {
+      // `layers` draws the speaker icons first, then the captions on top; the icons are measured
+      // from the spans themselves so each pair is named.
+      let iconRects = overlay.spanIcons.filter { $0.shows(at: frame) }.map(\.layer.rect)
       let layers = try overlay.layers(at: frame)
-      let iconRects = plan.showsIcons(at: frame)
-        ? (plan.iconSpans ?? []).filter { ($0.startFrame..<$0.endFrame).contains(frame) }
-          .map { CGRect(x: $0.box[0], y: $0.box[1], width: $0.box[2], height: $0.box[3]) }
-        : []
       let icons = iconRects.count
-      let captionRects = layers.map(\.rect)
-      let hits = captionRects.flatMap { caption in
-        iconRects.filter { $0.intersects(caption) && !$0.intersection(caption).isNull }
-          .map { (caption, $0) }
+      let captionRects = Array(layers.dropFirst(icons)).map(\.rect)
+      // Everything drawn on the frame, so a caption can be held against another caption, an icon
+      // against an icon, and either against the name labels the icons carry (user, 2026-12-02).
+      let drawn =
+        captionRects.map { ("caption", $0) } + iconRects.map { ("icon", $0) }
+      var hits: [(one: (String, CGRect), other: (String, CGRect), shared: CGRect)] = []
+      for one in drawn.indices {
+        for other in drawn.indices where other > one {
+          let shared = drawn[one].1.intersection(drawn[other].1)
+          // Touching edges are not an overlap: two rows a gap apart share no pixel.
+          if !shared.isNull, shared.width > 0.5, shared.height > 0.5 {
+            hits.append((drawn[one], drawn[other], shared))
+          }
+        }
       }
       collisions += hits.count
-      for (caption, icon) in hits {
+      for hit in hits {
         print(
-          "overlap\tframe \(frame)\timpossible=\(hits.isEmpty)"
-            + "\tcaption \(rect(caption))\ticon \(rect(icon))\t"
-            + "\(rect(caption.intersection(icon)))")
+          "overlap\tframe \(frame)\t\(hit.one.0) \(rect(hit.one.1))\t\(hit.other.0) "
+            + "\(rect(hit.other.1))\tshared \(rect(hit.shared))")
       }
       if !hits.isEmpty, let first = layers.first {
         print("captionText\tframe \(frame)\t\(first.bitmap.width)x\(first.bitmap.height)")

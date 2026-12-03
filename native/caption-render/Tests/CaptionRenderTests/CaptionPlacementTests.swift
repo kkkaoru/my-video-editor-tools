@@ -199,30 +199,27 @@ struct CaptionPlacementTests {
       graphemeFrames: Array(repeating: 0, count: text.count))
   }
 
-  @Test func aCentredCaptionThatWouldReachItsIconStartsAfterIt() throws {
+  @Test func everyIconCaptionStartsAGapRightOfTheIconColumn() throws {
     let plan = try Self.iconPlan()
     let title = MotionCaptionTitle(
       text: "足かたいの", startFrame: 0, endFrame: 30, x: -900, y: -230,
       graphemeFrames: Array(repeating: 0, count: 5), speaker: "left")
-    // Centred on 960 - 900 = 60, its block starts left of the icon's 252 right edge.
-    #expect(CaptionPlacement.clearOfIcon(-900, title: title, plan: plan, top: 700, box: 72) > -900)
+    // Whatever x the plan stores, the block starts one gap right of the icon column.
+    #expect(CaptionPlacement.clearOfIcon(-900, title: title, plan: plan) > -900)
     let placed = try CaptionPlacement.placements(
       plan: plan, layout: CaptionLayout(mode: .plan), faces: nil)
     let width = CaptionPlacement.estimatedBlockWidth(title, style: plan.style)
     let left = Double(plan.width) / 2 + placed[0].x - width / 2
-    #expect(left >= 252 + CaptionPlacement.iconGap - 0.001)
+    #expect(
+      abs(left - (CaptionPlacement.iconColumn(plan) + 160 + CaptionPlacement.iconGap)) < 0.001)
   }
 
-  @Test func aCaptionClearOfItsIconAndOneAboveItKeepTheirPlace() throws {
+  @Test func aCaptionWithoutAnIconKeepsItsPlace() throws {
     let plan = try Self.iconPlan()
     let clear = MotionCaptionTitle(
       text: "あ", startFrame: 0, endFrame: 30, x: 300, y: -230,
-      graphemeFrames: [0], speaker: "left")
-    #expect(CaptionPlacement.clearOfIcon(300, title: clear, plan: plan, top: 700, box: 72) == 300)
-    let above = MotionCaptionTitle(
-      text: "足かたいの", startFrame: 0, endFrame: 30, x: -900, y: -230,
-      graphemeFrames: Array(repeating: 0, count: 5), speaker: "left")
-    #expect(CaptionPlacement.clearOfIcon(-240, title: above, plan: plan, top: 100, box: 72) == -240)
+      graphemeFrames: [0])
+    #expect(CaptionPlacement.clearOfIcon(300, title: clear, plan: plan) == 300)
   }
 
   /// A plan whose one speaker's icon span sits left of the caption row (a 160 x 224 icon).
@@ -281,5 +278,55 @@ struct CaptionPlacementTests {
     #expect(throws: CaptionRenderError.self) { try Self.plan(left: 5, right: nil) }
     #expect(throws: CaptionRenderError.self) { try Self.plan(left: 1000, right: 0) }
     #expect(throws: CaptionRenderError.self) { try Self.plan(left: -1, right: 2) }
+  }
+}
+
+struct CaptionPlacementFitTests {
+  /// A caption whose block is taller than the room above its face is drawn smaller, so it never
+  /// lands on the face and never leaves the safe zone: the defect the viewer reported
+  /// (user, 2026-12-01).
+  @Test(arguments: [
+    "above-face", "above-face-no-drift", "above-face-one-sided", "above-face-high",
+  ])
+  func keepsEachBlockAboveItsFaceInsideTheMargins(_ name: String) throws {
+    let fixture = try PlacementFixture.load()
+    let expected = try #require(fixture.cases.first { $0.name == name })
+    let plan = try PlacementFixture.plan()
+    let faces = try PlacementFixture.faces()
+    let placed = try CaptionPlacement.placements(
+      plan: plan, layout: expected.layout, faces: faces)
+    let height = Double(plan.height)
+    let margins = CaptionPlacement.verticalMargins(plan)
+    let options = CaptionPlacement.Options(expected.layout, speaker: nil)
+    for (title, place) in zip(plan.titles, placed) {
+      let style = title.style ?? plan.style
+      let size = place.fontSize ?? style.fontSize
+      let lines = Double(title.text.count { $0 == "\n" } + 1)
+      let box =
+        CaptionPlacement.emLineHeight * size + (lines - 1) * CaptionPlacement.emAdvance * size
+      let top =
+        height / 2 - place.y - CaptionPlacement.padding - CaptionPlacement.emAscent * size
+      #expect(
+        top >= margins.top - 1e-9,
+        Comment(rawValue: "\(name): a block starts inside the top margin"))
+      #expect(
+        top + box <= height - margins.bottom + 1e-9,
+        Comment(rawValue: "\(name): a block ends inside the bottom margin"))
+      guard place.basis == .face || place.basis == .held else { continue }
+      let tops = try CaptionPlacement.faceTops(
+        plan: plan, speaker: title.speaker, minScore: options.minScore, faces: faces)
+      guard
+        let face = CaptionPlacement.faceTop(tops, title: title, maxDrift: options.maxDrift)
+      else { continue }
+      // Above the face whenever the room reaches, else as high as the safe zone allows: a block
+      // taller than its room is drawn smaller, and one whose room starts above the layout's own
+      // margin cannot clear the face at all (the synthetic faceGap 600 case).
+      let highest = max(margins.top, options.margin)
+      #expect(
+        top + box <= face.top - options.faceGap + 1e-9 || top <= highest + 1e-9,
+        Comment(
+          rawValue: "\(name): a block is drawn over the face with room above it "
+            + "(box bottom \(top + box), face top \(face.top), highest \(highest))"))
+    }
   }
 }

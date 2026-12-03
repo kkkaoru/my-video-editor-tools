@@ -66,7 +66,7 @@ struct MotionCaptionRendererTests {
       fontName: "HiraginoSans-W6", fontSize: 60, faceGrow: 0, keyline: 7, whiteBorder: 6,
       rim: 8, shadowOpacity: 0.7, shadowOffsetY: 6, shadowSigma: 2, gradientTop: "#97D8F7",
       gradientBottom: "#2FB0EE", topLocation: 0.27, bottomLocation: 0.39, outputGamma: 1.961)
-    #expect(throws: CaptionRenderError.invalid("Invalid Motion caption style")) {
+    #expect(throws: CaptionRenderError.invalid("Invalid Motion caption style: the keyline is wider than the white band")) {
       try Self.renderer(style: style)
     }
   }
@@ -274,12 +274,12 @@ struct MotionCaptionRendererTests {
       CaptionFill(top: "#FFFFFF", bottom: "#000000", gradient: true))
     #expect(kept.topLocation == 0.27)
     #expect(kept.smoothness == 1)
-    #expect(throws: CaptionRenderError.invalid("Invalid Motion caption style")) {
+    #expect(throws: CaptionRenderError.invalid("Invalid Motion caption style: the gradient's stops are out of order")) {
       try Self.style.applying(
         CaptionFill(
           top: "#FFFFFF", bottom: "#000000", gradient: true, topLocation: 0.8, bottomLocation: 0.1))
     }
-    #expect(throws: CaptionRenderError.invalid("Invalid Motion caption style")) {
+    #expect(throws: CaptionRenderError.invalid("Invalid Motion caption style: the smoothness is not a fraction")) {
       try Self.style.applying(
         CaptionFill(top: "#FFFFFF", bottom: "#000000", gradient: true, smoothness: 1.5))
     }

@@ -51,6 +51,68 @@ struct CaptionEditsTests {
     #expect(try CaptionEdits().applied(to: plan) == plan)
   }
 
+  @Test func wrapsAnEditedCaptionToTheRoomBesideItsIcon() throws {
+    let plan = try CaptionPlan.decode(try CaptionSpeakerIconsTests.boxedPlan())
+    let long = String(repeating: "あ", count: 40)
+    let edits = CaptionEdits(titles: [.init(startFrame: 10, speaker: "left", text: "こんにちは", newText: long)])
+    let edited = try edits.applied(to: plan)
+    let title = edited.titles[0]
+    // The edit's one string would run past the safe edge, so it breaks where the icon leaves room.
+    #expect(title.text.contains("\n"))
+    #expect(title.text.replacingOccurrences(of: "\n", with: "") == long)
+    #expect(title.text.split(separator: "\n").allSatisfy { $0.count < long.count })
+    #expect(title.graphemeFrames.count == title.text.count)
+    try title.validate()
+    // A speaker without an icon has no icon room to clear, so its edit stays one line.
+    let solo = MotionCaptionTitle(
+      text: "こんにちは", startFrame: 10, endFrame: 20, x: 0, y: 0,
+      graphemeFrames: Array(repeating: 10, count: 5), speaker: nil)
+    #expect(CaptionEdits.wrapped(long, title: solo, plan: plan) == long)
+  }
+
+  @Test func breaksOverflowingTextAtWordBoundaries() {
+    // Morphological analysis puts the break between words, not mid-word.
+    #expect(CaptionEdits.lines(of: "こんにちは、せかい", columns: 6) == ["こんにちは、", "せかい"])
+    // The tokenizer splits 迷っ|て; a line never ends on the small kana that opens the next word.
+    #expect(CaptionEdits.words(of: "迷ってしまった").contains("迷っ") == false)
+    for line in CaptionEdits.lines(of: "おやおや?道に迷ってしまったようです", columns: 6).dropLast() {
+      #expect("っゃゅょー".contains(line.last ?? " ") == false)
+    }
+    // A word wider than a whole line still breaks by characters and loses nothing.
+    let long = String(repeating: "あ", count: 7)
+    let broken = CaptionEdits.lines(of: long, columns: 3)
+    #expect(broken.joined() == long)
+    #expect(broken.allSatisfy { $0.count <= 3 })
+  }
+
+  @Test func rewordsAMidWordBreakAtWordBoundaries() throws {
+    let plan = try CaptionPlan.decode(try CaptionSpeakerIconsTests.boxedPlan())
+    let joined = "おやおや?道に迷ってしまったようです"
+    // What the plan's character wrap produced: words split across lines.
+    let midWord = "おやおや?道\nに\n迷ってしま\nったようで\nす"
+    var frames: [Int] = []
+    for index in 0..<midWord.count { frames.append(100 + index) }
+    let title = MotionCaptionTitle(
+      text: midWord, startFrame: 10, endFrame: 90, x: 0, y: 0,
+      graphemeFrames: frames, speaker: "left")
+    let reworded = try #require(CaptionPlacement.reworded([title], plan: plan).first)
+    #expect(reworded.text.replacingOccurrences(of: "\n", with: "") == joined)
+    #expect(reworded.graphemeFrames.count == reworded.text.count)
+    // Every break falls between words, and no character lost its own onset frame.
+    var boundaries: Set<Int> = []
+    var total = 0
+    for word in CaptionEdits.words(of: joined) { total += word.count; boundaries.insert(total) }
+    var offset = 0
+    for line in reworded.text.split(separator: "\n", omittingEmptySubsequences: false).dropLast() {
+      offset += line.count
+      #expect(boundaries.contains(offset))
+    }
+    let onsets = { (text: String, frames: [Int]) in
+      zip(Array(text), frames).filter { $0.0 != "\n" }.map { $0.1 }
+    }
+    #expect(onsets(reworded.text, reworded.graphemeFrames) == onsets(midWord, frames))
+  }
+
   @Test func roundTripsAndRefusesBadEdits() throws {
     let edits = CaptionEdits(spacing: 3, icons: ["left": .init(scale: 2)])
     #expect(try CaptionEdits.decode(try edits.encoded()) == edits)

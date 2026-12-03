@@ -27,7 +27,7 @@ struct CaptionOverlayTests {
     #expect((single.gradientTop, single.gradientBottom) == ("#FF0000", "#FF0000"))
     #expect((both.gradientTop, both.gradientBottom) == ("#FF0000", "#0000FF"))
     #expect(single.fontSize == Self.style.fontSize)
-    #expect(throws: CaptionRenderError.invalid("Invalid Motion caption style")) {
+    #expect(throws: CaptionRenderError.invalid("Invalid Motion caption style: a colour is not #RRGGBB")) {
       try Self.style.applying(CaptionFill(top: "red", bottom: "#0000FF", gradient: false))
     }
   }
@@ -39,7 +39,7 @@ struct CaptionOverlayTests {
       CaptionFill(top: "#FFFFFF", bottom: "#FFFFFF", gradient: false))
     #expect(green.whiteBorderColor == "#2DB84B")
     #expect(kept.whiteBorderColor == nil)
-    #expect(throws: CaptionRenderError.invalid("Invalid Motion caption style")) {
+    #expect(throws: CaptionRenderError.invalid("Invalid Motion caption style: a colour is not #RRGGBB")) {
       try Self.style.applying(
         CaptionFill(top: "#FFFFFF", bottom: "#FFFFFF", gradient: false, border: "green"))
     }

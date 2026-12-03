@@ -76,26 +76,57 @@ struct CaptionSpeakerIconsTests {
     let plan = try CaptionPlan.decode(Self.spannedPlan(Self.spans))
     #expect(CaptionSpeakerIcons.placements(plan).isEmpty)
     #expect(try CaptionSpeakerIcons.bitmap(plan, icons: Self.icons()) == nil)
+    // An icon shows exactly while its speaker has a caption on screen, so the drawn spans are
+    // the titles' own frames, not the stored spans the plan was cut with (user, 2026-12-01).
     let spanned = try CaptionSpeakerIcons.spanIcons(plan, icons: Self.icons())
-    #expect(spanned.map { [$0.startFrame, $0.endFrame] } == [[0, 40], [40, 80], [80, 90]])
-    #expect(spanned[0].layer.rect == CGRect(x: 10, y: 20, width: 100, height: 120))
-    #expect(spanned[1].layer.rect == CGRect(x: 200, y: 20, width: 100, height: 120))
+    #expect(spanned.map { [$0.startFrame, $0.endFrame] } == [[10, 60], [50, 110], [160, 200]], "actual \(spanned.map { [$0.startFrame, $0.endFrame] })")
+    // Both coordinates come from the span's own caption: its top on that caption's block top, its
+    // right edge a gap left of that block, so an icon never meets its caption's words
+    // (user, 2026-12-01).
+    for (index, drawn) in spanned.enumerated() {
+      let caption = try #require(
+        plan.titles.first {
+          $0.speaker == drawn.speaker && $0.startFrame == drawn.startFrame
+        })
+      let box = CaptionSpeakerIcons.beside(
+        CaptionIconSpan(
+          speaker: try #require(drawn.speaker), box: [10, 20, 100, 120],
+          startFrame: drawn.startFrame, endFrame: drawn.endFrame),
+        plan: plan)
+      #expect(spanned[index].layer.rect.origin.x == CGFloat(box[0]))
+      #expect(spanned[index].layer.rect.origin.y == CGFloat(box[1]))
+      let font = Double((caption.style ?? plan.style).fontSize)
+      let start =
+        (Double(plan.height) / 2 - caption.y - CaptionPlacement.padding
+          - CaptionPlacement.emAscent * font).rounded()
+      #expect(spanned[index].layer.rect.origin.y == CGFloat(start))
+      #expect(!CaptionSpeakerIcons.meetsCaption(box, title: caption, plan: plan))
+    }
     #expect(Self.pixel(spanned[0].layer.bitmap, 0, 0) == [220, 60, 60, 255])
-    #expect(spanned[2].layer.image === spanned[0].layer.image)
-    #expect([39, 40].map(spanned[0].shows(at:)) == [true, false])
+    #expect([59, 60].map(spanned[0].shows(at:)) == [true, false])
     let left = try CaptionSpeakerIcons.spanIcons(plan, icons: Self.icons(), showing: ["left"])
-    #expect(left.map(\.startFrame) == [0, 80])
+    #expect(left.map(\.startFrame) == [10, 160])
     var overlay = try CaptionOverlay(plan: plan, layout: .plan)
     overlay.spanIcons = spanned
-    let rects = try overlay.layers(at: 45).map(\.rect)
-    #expect(rects.first == CGRect(x: 200, y: 20, width: 100, height: 120))
+    let rects = try overlay.layers(at: 55).map(\.rect)
+    #expect(rects.contains(spanned[1].layer.rect))
+  }
+
+  @Test func skipsASpanWhoseSpeakerThePlanNoLongerDraws() throws {
+    var plan = try CaptionPlan.decode(Self.spannedPlan(Self.spans))
+    // A placed plan can drop a speaker while its spans stay behind.
+    plan.speakers = plan.speakers?.filter { $0.id != "right" }
+    // The stale span must not cost the other speakers their icons.
+    let drawn = try CaptionSpeakerIcons.spanIcons(plan, icons: Self.icons())
+    #expect(drawn.map { [$0.startFrame, $0.endFrame] } == [[10, 60], [160, 200]])
   }
 
   @Test func aHiddenTitleTakesItsIconWithIt() throws {
     let plan = try CaptionPlan.decode(Self.spannedPlan(Self.spans))
     var overlay = try CaptionOverlay(plan: plan, layout: .plan)
-    overlay.spanIcons = try CaptionSpeakerIcons.spanIcons(plan, icons: Self.icons())
-    let icon = CGRect(x: 10, y: 20, width: 100, height: 120)
+    let spanned = try CaptionSpeakerIcons.spanIcons(plan, icons: Self.icons())
+    overlay.spanIcons = spanned
+    let icon = spanned[0].layer.rect
     let hidden = try #require(plan.titles.firstIndex { $0.startFrame <= 20 && 20 < $0.endFrame })
     #expect(try overlay.layers(at: 20).contains { $0.rect == icon })
     #expect(try !overlay.layers(at: 20, hiding: [hidden]).contains { $0.rect == icon })
