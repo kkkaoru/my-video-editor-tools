@@ -253,7 +253,15 @@ def offload_oldest(
 ) -> int:
     """Delete old local copies proven equal to R2, until ``volume`` has ``target`` free."""
     freed = 0
-    with r2_worker.session(delivery_offload.BUCKET) as store:
+    try:
+        session = r2_worker.session(delivery_offload.BUCKET)
+        store = session.__enter__()
+    except (OSError, ReplayError) as error:
+        # Without the R2 client nothing can be proven equal, so nothing may be deleted. The other
+        # tiers still run: a watcher that aborts here would stop freeing either volume.
+        print(f"offload skipped: {error}", flush=True)
+        return 0
+    try:
         for recording, role, path, key in offload_rows(rows):
             if disk_budget.measure(volume).free >= target:
                 break
@@ -273,6 +281,8 @@ def offload_oldest(
                 row = {"at": round(time.time()), "tier": "offload", "path": str(path),
                        "key": key, "bytes": size}  # fmt: skip
                 output.write(json.dumps(row, ensure_ascii=False) + "\n")
+    finally:
+        session.__exit__(None, None, None)
     return freed
 
 

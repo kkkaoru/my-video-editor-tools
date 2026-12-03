@@ -189,6 +189,27 @@ def test_only_videos_beyond_the_newest_are_offloaded_and_only_when_proven(
     assert logged == ["offload"]
 
 
+def test_an_unreachable_r2_client_skips_offloading_and_keeps_every_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = media(tmp_path / "m1.mp4")
+    rows: list[dict[str, object]] = [
+        {"replayId": "replay-1", "role": "delivery", "localPath": str(path),
+         "key": "media/m1.mp4"}
+    ]  # fmt: skip
+
+    def missing(_bucket: str) -> object:
+        raise FileNotFoundError("cf")
+
+    monkeypatch.setattr(r2_worker, "session", missing)
+    freed = relief.offload_oldest(
+        rows, volume=tmp_path, target=10**12, keep=keep(), log=tmp_path / "log.jsonl"
+    )
+    assert freed == 0
+    assert path.is_file()
+    assert "offload skipped" in capsys.readouterr().out
+
+
 def test_main_runs_one_pass_or_keeps_watching(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
