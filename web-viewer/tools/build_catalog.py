@@ -250,11 +250,14 @@ def observed_tops(faces, plan, title, min_score):
         boxes = sample["boxes"]
         if plan["version"] == 2 and title.get("speaker"):
             low, high = lane_band(plan, title["speaker"])
-            boxes = [
+            inside = [
                 b for b in boxes if b["score"] >= min_score and low <= b["x"] + b["w"] / 2 < high
             ]
-            if len(boxes) == 1:
-                found.append((sample["frame"], boxes[0]["y"]))
+            if not inside:
+                scored = [b for b in boxes if b["score"] >= min_score]
+                inside = [min(scored, key=lambda b: b["y"])] if scored else []
+            if len(inside) == 1:
+                found.append((sample["frame"], inside[0]["y"]))
         elif len(boxes) == 1 and boxes[0]["score"] >= min_score:
             found.append((sample["frame"], boxes[0]["y"]))
     return sorted(found, key=lambda face: face[0])
@@ -264,8 +267,9 @@ def caption_face_tops(stem, plan, layout):
     """Per title, the face top the "aboveFace" position reads, as [top, "face"|"held"] or None:
     replay.caption_layout_file's rule (person_top_with_hold over the trusted samples, held only
     from both sides within maxDrift) with that title's minScore and maxDrift; version 2 face
-    tracks give a speaker's title the one face in its lane band. The viewer resolves only mode
-    and offsets, so the megabytes of track stay here. None when there is no face track."""
+    tracks give a speaker's title the one face in its lane band, or the highest face on the
+    canvas when that band holds none. The viewer resolves only mode and offsets, so the megabytes
+    of track stay here. None when there is no face track."""
     p = stem + ".faces.json"
     if not os.path.isfile(p):
         return None

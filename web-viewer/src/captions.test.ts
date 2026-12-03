@@ -421,7 +421,7 @@ const planV2 = () => fixtureJson("caption-plan-v2.json");
 const BUILT_FACE_TOPS_V2: Record<string, ([number, string] | null)[]> = {
   absent: [
     [480.0, "face"],
-    [400.0, "held"],
+    [300.0, "held"],
     [300.0, "face"],
     [300.0, "face"],
     [300.0, "face"],
@@ -430,7 +430,7 @@ const BUILT_FACE_TOPS_V2: Record<string, ([number, string] | null)[]> = {
   ],
   "fixture-layout": [
     [480.0, "face"],
-    [400.0, "held"],
+    [300.0, "held"],
     [300.0, "face"],
     [300.0, "face"],
     [300.0, "face"],
@@ -439,7 +439,7 @@ const BUILT_FACE_TOPS_V2: Record<string, ([number, string] | null)[]> = {
   ],
   "bottom-all": [
     [480.0, "face"],
-    [400.0, "held"],
+    [300.0, "held"],
     [300.0, "face"],
     [300.0, "face"],
     [300.0, "face"],
@@ -448,7 +448,7 @@ const BUILT_FACE_TOPS_V2: Record<string, ([number, string] | null)[]> = {
   ],
   "above-face-all": [
     [480.0, "face"],
-    [400.0, "held"],
+    [300.0, "held"],
     [300.0, "face"],
     [300.0, "face"],
     [300.0, "face"],
@@ -466,7 +466,7 @@ const BUILT_FACE_TOPS_V2: Record<string, ([number, string] | null)[]> = {
   ],
   "per-speaker-offsets": [
     [480.0, "face"],
-    [400.0, "held"],
+    [300.0, "held"],
     [300.0, "face"],
     [300.0, "face"],
     [300.0, "face"],
@@ -487,7 +487,7 @@ it("stacks speakers sharing an x where a mode moves them", () => {
   const top = resolveTitles(shared, { version: 1, mode: "top" }, null);
   expect(top.map((item: { y: number }) => Math.round(item.y * 10) / 10)).toStrictEqual([349.6, 265.3, 180.9]);
   const kept = resolveTitles(shared, { version: 1, mode: "plan" }, null);
-  expect(kept.map((item: { y: number }) => Math.round(item.y * 10) / 10)).toStrictEqual([-430, -430, -372.2]);
+  expect(kept.map((item: { y: number }) => Math.round(item.y * 10) / 10)).toStrictEqual([-345.7, -430.1, -203.5]);
 });
 
 it("keeps stacked titles' icons clear of each other", () => {
@@ -501,7 +501,7 @@ it("keeps stacked titles' icons clear of each other", () => {
     { version: 1, mode: "top" },
     null,
   );
-  expect(moved.map((item: { y: number }) => Math.round(item.y * 10) / 10)).toStrictEqual([349.6, 167.2]);
+  expect(moved.map((item: { y: number }) => Math.round(item.y * 10) / 10)).toStrictEqual([342, 159.6]);
 });
 
 it("resolves multi-speaker positions as the shared version 2 expectations do", () => {

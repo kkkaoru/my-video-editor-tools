@@ -358,7 +358,7 @@ def test_precomputed_face_tops_follow_the_caption_layout_rule(tmp_path: Path) ->
 BUILT_FACE_TOPS_V2 = {
     "absent": [
         [480.0, "face"],
-        [400.0, "held"],
+        [300.0, "held"],
         [300.0, "face"],
         [300.0, "face"],
         [300.0, "face"],
@@ -367,7 +367,7 @@ BUILT_FACE_TOPS_V2 = {
     ],
     "fixture-layout": [
         [480.0, "face"],
-        [400.0, "held"],
+        [300.0, "held"],
         [300.0, "face"],
         [300.0, "face"],
         [300.0, "face"],
@@ -376,7 +376,7 @@ BUILT_FACE_TOPS_V2 = {
     ],
     "bottom-all": [
         [480.0, "face"],
-        [400.0, "held"],
+        [300.0, "held"],
         [300.0, "face"],
         [300.0, "face"],
         [300.0, "face"],
@@ -385,7 +385,7 @@ BUILT_FACE_TOPS_V2 = {
     ],
     "above-face-all": [
         [480.0, "face"],
-        [400.0, "held"],
+        [300.0, "held"],
         [300.0, "face"],
         [300.0, "face"],
         [300.0, "face"],
@@ -403,7 +403,7 @@ BUILT_FACE_TOPS_V2 = {
     ],
     "per-speaker-offsets": [
         [480.0, "face"],
-        [400.0, "held"],
+        [300.0, "held"],
         [300.0, "face"],
         [300.0, "face"],
         [300.0, "face"],

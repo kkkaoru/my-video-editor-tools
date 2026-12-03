@@ -622,12 +622,9 @@ function storedLayout(text) {
 const optionsFor = (layout, title) => ({ ...LAYOUT_DEFAULTS, ...layout, ...(layout.speakers?.[title.speaker ?? ""] ?? {}) });
 const STACK_GAP = 12;
 
-// caption_layout_file.stack_group: unassigned titles stack together; a speaker's title moved off
-// the plan by a mode stacks with the other speakers' titles at its plan x; null: none.
-const stackGroup = (title, mode) => {
-  if (!title.speaker) return "";
-  return mode === "plan" ? null : `x${title.x}`;
-};
+// caption_layout_file.stack_group: unassigned titles stack together; a speaker's title stacks
+// with the other speakers' titles at its plan x.
+const stackGroup = (title) => (title.speaker ? `x${title.x}` : "");
 
 // caption_layout_file.icon_reach: how far the icon span over a title's start reaches above and
 // below the title's plan box, so that stacking keeps the icons and their names clear too.
@@ -640,27 +637,36 @@ const iconReach = (plan, title, top, box) => {
   return [Math.max(0, top - y), Math.max(0, y + h - top - box)];
 };
 
-// Version 2's titles, in plan order, move clear of the earlier ones of their group (stackGroup) they
-// overlap in time (caption_layout_file.stacked); `placed` is their box top. Not clamped afterwards.
-function stacked(titles, placements, canvas) {
-  const done = [];
-  return placements.map((item, index) => {
-    if (item.stack === null) return item.placed;
+// Version 2's titles, in plan order: the titles alive together in one group (stackGroup) are one
+// stack, STACK_GAP apart, packed from the blocks' own heights and their icons' reach and clamped
+// inside the margins (caption_layout_file.stacked), so a moment with three speakers keeps its
+// rows together and never draws one above the top margin (user, 2026-12-01); `placed` is their
+// box top.
+function stacked(titles, placements, canvas, margins) {
+  const tops = placements.map((item) => item.placed);
+  const heights = placements.map((item) => item.box + item.reach[0] + item.reach[1]);
+  placements.forEach((item, index) => {
+    if (item.stack === null) return;
     const { startFrame } = titles[index];
-    const active = done.filter((other) => other.endFrame > startFrame && other.group === item.stack);
-    const [above, below] = item.reach;
-    const height = item.box + above + below;
-    const own = item.placed + item.box + below;
-    const candidates = [own, ...active.map((other) => other.top - STACK_GAP), ...active.map((other) => other.bottom + STACK_GAP + height)];
-    const fits = (bottom) => active.every((other) => bottom <= other.top - STACK_GAP || bottom - height >= other.bottom + STACK_GAP);
-    const clear = candidates.filter(fits);
-    // The nearest to its own that stays on the canvas (the higher on a tie), else the highest clear one.
-    const shown = clear.filter((bottom) => height <= bottom && bottom <= canvas);
-    const nearer = (a, b) => Math.abs(a - own) - Math.abs(b - own) || a - b;
-    const bottom = shown.length ? shown.sort(nearer)[0] : Math.min(...clear);
-    done.push({ endFrame: titles[index].endFrame, top: bottom - height, bottom, group: item.stack });
-    return bottom - below - item.box;
+    const live = titles
+      .map((_, other) => other)
+      .filter(
+        (other) =>
+          placements[other].stack === item.stack &&
+          titles[other].startFrame <= startFrame &&
+          startFrame < titles[other].endFrame,
+      );
+    const bandTop = (other) => placements[other].placed - placements[other].reach[0];
+    const order = [...live].sort((a, b) => bandTop(a) - bandTop(b) || a - b);
+    const total =
+      order.reduce((sum, other) => sum + heights[other], 0) + STACK_GAP * (order.length - 1);
+    let cursor = Math.max(margins[0], Math.min(Math.min(...order.map(bandTop)), canvas - margins[1] - total));
+    for (const other of order) {
+      tops[other] = cursor + placements[other].reach[0];
+      cursor += heights[other] + STACK_GAP;
+    }
   });
+  return tops;
 }
 
 // CaptionPlacement.estimatedBlockWidth: the widest line at 0.6 em per ASCII character, 0.5 em per
@@ -702,11 +708,20 @@ export function resolveTitles(plan, layout, faceTops) {
   const [topMargin, bottomMargin] = verticalMargins(plan);
   const placements = plan.titles.map((title, index) => {
     const options = optionsFor(layout, title);
-    const size = (title.style ?? plan.style).fontSize;
+    let size = (title.style ?? plan.style).fontSize;
     const lines = title.text.split("\n").length;
     const top = height / 2 - title.y - PADDING - EM_ASCENT * size;
-    const box = EM_LINE_HEIGHT * size + (lines - 1) * EM_ADVANCE * size;
+    let box = EM_LINE_HEIGHT * size + (lines - 1) * EM_ADVANCE * size;
     const face = faceTops?.[index] ?? null;
+    // A block taller than the room above the face is drawn smaller to fit it: clamped onto the
+    // face it is the defect the viewer reported (2026-12-01).
+    if (options.mode === "aboveFace" && face) {
+      const room = face[0] - options.faceGap - topMargin;
+      if (box > room && room > 0) {
+        size *= room / box;
+        box = EM_LINE_HEIGHT * size + (lines - 1) * EM_ADVANCE * size;
+      }
+    }
     const modes = {
       plan: [top, "plan"],
       top: [options.margin, "mode"],
@@ -723,11 +738,11 @@ export function resolveTitles(plan, layout, faceTops) {
       size,
       basis,
       x: insideSafeZone(Math.max(-width / 2, Math.min(title.x + options.offsetX, width / 2)), title, plan),
-      stack: plan.version === 2 ? stackGroup(title, options.mode) : null,
+      stack: plan.version === 2 ? stackGroup(title) : null,
       reach: iconReach(plan, title, top, box),
     };
   });
-  return stacked(plan.titles, placements, height).map((placed, index) => ({
+  return stacked(plan.titles, placements, height, [topMargin, bottomMargin]).map((placed, index) => ({
     x: placements[index].x,
     y: height / 2 - (placed + PADDING + EM_ASCENT * placements[index].size),
     basis: placements[index].basis,
