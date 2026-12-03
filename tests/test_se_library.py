@@ -3,12 +3,32 @@
 from __future__ import annotations
 
 import json
+import runpy
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import pytest
 
 from replay import se_library
 from replay.core import ReplayError
+
+
+class Answer:
+    """A urlopen result: a response whose body is read whole."""
+
+    def __init__(self, body: bytes) -> None:
+        self.body = body
+
+    def read(self, limit: int) -> bytes:
+        return self.body[:limit]
+
+    def __enter__(self) -> Answer:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        return None
+
 
 PAGE = """<html><body><main><ul>
 <li><span>決定ボタンを押す1</span>ピッ。アプリなどに<a href="mp3/decision1.mp3"><img></a></li>
@@ -193,3 +213,109 @@ def test_aFetchFailureIsReportedAsAFailedCommand(
     monkeypatch.setattr(se_library, "fetch_url", broken)
     assert se_library.main(["register", "--root", str(tmp_path)]) == 1
     assert "error:" in capsys.readouterr().err
+
+
+def test_anIndexPageTakesItsFolderAsTheCategory() -> None:
+    assert (
+        se_library.category_of("https://soundeffect-lab.info/sound/button/index.html") == "button"
+    )
+
+
+def test_aLinkWhoseFileNameIsNotAWordIsSkipped() -> None:
+    markup = '<li><span>a</span>d<a href="mp3/!!.mp3"><img></a></li>'
+    assert se_library.parse("https://soundeffect-lab.info/sound/button/", markup) == ()
+
+
+def test_anIndexThatIsNotASoundListIsRefused(tmp_path: Path) -> None:
+    broken_indexes: tuple[dict[str, object], ...] = ({"sounds": {}}, {"sounds": [1]})
+    for broken in broken_indexes:
+        (tmp_path / se_library.INDEX_NAME).write_text(json.dumps(broken), encoding="utf-8")
+        with pytest.raises(ReplayError, match="sounds|must be an object"):
+            se_library.read_index(tmp_path)
+
+
+def test_theAudioIsReadWholeWithinItsLimit(monkeypatch: pytest.MonkeyPatch) -> None:
+    asked: list[tuple[str, float]] = []
+
+    def answer(request: urllib.request.Request, timeout: float) -> Answer:
+        asked.append((str(request.full_url), timeout))
+        return Answer(b"sound")
+
+    monkeypatch.setattr(urllib.request, "urlopen", answer)
+    page = "https://soundeffect-lab.info/sound/button/"
+    assert se_library.fetch_url(page) == b"sound"
+    assert se_library.fetch_url(f"{page}mp3/decision1.mp3") == b"sound"
+    assert asked == [
+        (page, se_library.PAGE_TIMEOUT_SECONDS),
+        (f"{page}mp3/decision1.mp3", se_library.AUDIO_TIMEOUT_SECONDS),
+    ]
+
+
+def test_aWrongUrlIsKeptOutOfTheLibrary(monkeypatch: pytest.MonkeyPatch) -> None:
+    page = "https://soundeffect-lab.info/sound/button/"
+
+    def too_large(request: object, timeout: float) -> Answer:
+        return Answer(b"x" * (se_library.PAGE_LIMIT + 1))
+
+    monkeypatch.setattr(urllib.request, "urlopen", too_large)
+    with pytest.raises(ReplayError, match="larger than"):
+        se_library.fetch_url(page)
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda request, timeout: Answer(b""))
+    with pytest.raises(ReplayError, match="empty response"):
+        se_library.fetch_url(page)
+
+    def unreachable(request: object, timeout: float) -> Answer:
+        raise urllib.error.URLError("name resolution failed")
+
+    monkeypatch.setattr(urllib.request, "urlopen", unreachable)
+    with pytest.raises(ReplayError, match="name resolution failed"):
+        se_library.fetch_url(page)
+
+
+def test_audioAlreadyOnDiskWithoutItsIndexEntryIsKept(tmp_path: Path) -> None:
+    page = "https://soundeffect-lab.info/sound/button/"
+    (tmp_path / "button-decision1.mp3").write_bytes(b"old")
+    added, kept = se_library.register(
+        [page],
+        tmp_path,
+        fetch=fetcher(
+            {
+                page: PAGE.encode(),
+                f"{page}mp3/decision2.mp3": b"two",
+                f"{page}mp3/plain.mp3": b"three",
+            }
+        ),
+    )
+    assert (added, kept) == (2, 1)
+    assert (tmp_path / "button-decision1.mp3").read_bytes() == b"old"
+    assert [sound.id for sound in se_library.read_index(tmp_path)] == [
+        "button-decision1",
+        "button-decision2",
+        "button-plain",
+    ]
+
+
+def test_aSoundListedTwiceIsNamed(tmp_path: Path) -> None:
+    sound = se_library.Sound("button-a", "a", "", "button", "https://x/", "https://x/a.mp3")
+    (tmp_path / "button-a.mp3").write_bytes(b"a")
+    se_library.write_index(tmp_path, [sound, sound])
+    assert se_library.verify(tmp_path) == ["button-a: listed twice"]
+
+
+def test_theListCommandCanNameOneCategory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sound = se_library.Sound("battle-a", "a", "", "battle", "https://x/", "https://x/a.mp3")
+    se_library.write_index(tmp_path, [sound])
+    assert se_library.main(["list", "--root", str(tmp_path), "--category", "button"]) == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_theModuleRunsItsCommandWhenExecuted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("sys.argv", ["se_library", "list", "--root", str(tmp_path)])
+    with pytest.raises(SystemExit) as stopped:
+        runpy.run_path(se_library.__file__, run_name="__main__")
+    assert stopped.value.code == 0

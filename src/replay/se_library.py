@@ -207,10 +207,11 @@ def fetch_url(url: str) -> bytes:
 def register(
     pages: Sequence[str],
     root: Path,
-    fetch: Fetcher = fetch_url,
+    fetch: Fetcher | None = None,
     replace: bool = False,
 ) -> tuple[int, int]:
     """Downloads every sound the pages list; returns how many were added and already present."""
+    fetch = fetch or fetch_url
     known = {sound.id: sound for sound in read_index(root)}
     order = [sound.id for sound in read_index(root)]
     added = 0
