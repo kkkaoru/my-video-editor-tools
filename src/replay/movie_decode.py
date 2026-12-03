@@ -12,6 +12,7 @@ import json
 import math
 import subprocess
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from pathlib import Path
 
@@ -80,6 +81,12 @@ def _finish(child: subprocess.Popen[str]) -> tuple[bool, str]:
     return child.returncode == 0 and not err.strip(), out
 
 
+def _finish_all(children: Sequence[subprocess.Popen[str]]) -> list[tuple[bool, str]]:
+    """Drain every child at once: an unread progress pipe blocks its writer and its decoder."""
+    with ThreadPoolExecutor(max_workers=len(children)) as pool:
+        return list(pool.map(_finish, children))
+
+
 def decoded_frames(progress: str) -> int | None:
     """The last ``frame=N`` of an ``-progress`` report."""
     counts = [line[6:] for line in progress.splitlines() if line.startswith("frame=")]
@@ -113,7 +120,7 @@ def decodes(movie: Path, *, ffmpeg: str, ffprobe: str, frames: int) -> bool:
     if split is None:
         return single_pass(movie, ffmpeg)
     children = [_start(command) for command in commands(movie, ffmpeg, split)]
-    results = [_finish(child) for child in children]
+    results = _finish_all(children)
     if not all(clean for clean, _ in results):
         return False
     counts = [decoded_frames(progress) for _, progress in results[:2]]
