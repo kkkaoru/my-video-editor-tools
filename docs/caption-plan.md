@@ -499,7 +499,7 @@ rounded to whole pixels.
   each come together: every margin at least 0, each pair's sum below `width`/`height`.
   `replay.caption_plan` writes all four. Readers accept a plan without a pair and change nothing
   for it.
-- **Lines:** a title's line breaks are made once, by paging, at the width the margins leave (972 px
+- **Lines:** a title's line breaks are made once, by paging, at the width the margins leave (960 px
   at 1080x1920). Readers draw the breaks they are given.
 - **Position:** after the clamp above, a title that is not left-aligned moves so that its block
   lies between the side margins, and a block wider than they leave sits in their middle; a block
@@ -562,6 +562,29 @@ plan in `replay.youtube_render`; a vertical edit over a fixed still of its speak
 
 `replay.caption_plan`, `CaptionRender` and the web viewer each check their parity against
 these fixtures.
+
+### Making a one-speaker delivery multi-speaker
+
+```bash
+python -m replay.caption_speakers MOVIE \
+  --speaker 熊童子かすみ --speaker みらいちゃ --speaker かしすくみるく \
+  --default 熊童子かすみ --from DONOR_MOVIE
+```
+
+writes the delivery's plan as version 2: one speaker per `--speaker` in lane order (left, middle,
+right), the donor plan's style and each lane's colour and place, every caption on the default
+speaker, and `<stem>.srt.speakers.json` beside the movie. Who says what is separated afterwards, one
+caption at a time. The donor's icons and icon spans are its own frames, so only its look is copied,
+and its layout and subtitle preset come with it; a movie whose donor names no preset keeps its own
+beside it as `.bak`, because a preset replaces the plan's style. A caption that already names one of
+the speakers keeps it, so running it again renames a video's speakers without losing a separation a
+human did; a caption naming a speaker the table lost goes back to unassigned rather than onto a
+speaker it may overlap.
+
+TranscriptViewer's 字幕 panel has the same writer in its 話者 section (three name fields, the default
+speaker, 「この動画の話者を設定」), and `TranscriptViewer --self-check-speakers MOVIE` prints the
+speaker table, each one's caption count and the labels beside the movie, and fails when the Viewer
+draws a different set (user, 2026-11-29).
 
 ### Decisions (2026-11-03, the agent's recommendations, autonomy granted by the user)
 
