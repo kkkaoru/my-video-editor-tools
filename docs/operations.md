@@ -515,7 +515,13 @@ python -m replay.colab_remote stop --session replay-gpu2
 (`ProxyCommand colab ssh --proxy-mode -s SESSION`, multiplexed with `ControlMaster`), stages the
 checkout's `face_columns_sr`/`sttn_remote` and the pinned STTN checkpoint, and marks the host
 `.linux-cuda` so it is driven with `python3`/`ffmpeg` instead of a Windows `cmd` line. Each Colab
-L4 is billed per hour while it exists: stop the sessions you are not using.
+L4 is billed per hour while it exists: stop the sessions you are not using. `scale` sizes the pool
+from the work left **and** from the account's compute-unit balance (`colab usage`): one runtime per
+remaining unit, none once the balance is spent, so a 0 CU account never keeps an idle host alive.
+
+```bash
+python -m replay.colab_remote scale --auto   # prints: colab hosts: N (chunks left X, balance B CU)
+```
 
 Each backend's lease capacity is kept to what it can take without OOM. `my-win` and the Colab
 hosts are re-probed at most once per 30 s (`FreePhysicalMemory` + `LoadPercentage` on Windows;
