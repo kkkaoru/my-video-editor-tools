@@ -468,6 +468,15 @@ def test_parse_defaults(tmp_path: Path) -> None:
     assert args.decoder == "videotoolbox"
 
 
+def test_parse_accepts_a_remote_rocm_device(tmp_path: Path) -> None:
+    args = tracking.parse(
+        [str(tmp_path / "v.mp4"), str(tmp_path / "o.json"), "--weights", "w",
+         "--weights-sha256", "x", "--config-directory", "c", "--work", "w", "--end", "5",
+         "--step", "1", "--device", "cuda"]
+    )  # fmt: skip
+    assert args.device == "cuda"
+
+
 def test_main_refuses_to_overwrite_before_loading_anything(tmp_path: Path) -> None:
     output = tmp_path / "out.json"
     output.write_text("{}", encoding="utf-8")

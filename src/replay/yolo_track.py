@@ -414,7 +414,9 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--end", type=int, required=True)
     parser.add_argument("--step", type=int, required=True)
     parser.add_argument("--batch", type=int, default=16)
-    parser.add_argument("--device", choices=("mps", "cpu"), default="mps")
+    # ``cuda`` is the ROCm/CUDA device name PyTorch reports on a remote host (an RX 6900 XT
+    # answers ``cuda`` for ``cuda:0``); Apple's GPU stays ``mps``.
+    parser.add_argument("--device", choices=("mps", "cuda", "cpu"), default="mps")
     parser.add_argument("--decoder", choices=DECODERS, default="videotoolbox")
     parser.add_argument("--imgsz", type=int, default=640)
     parser.add_argument("--ffmpeg", default="ffmpeg")
@@ -502,6 +504,11 @@ def main(argv: list[str] | None = None) -> int:
     os.environ["ULTRALYTICS_OFFLINE"] = "1"
     if args.device == "mps":
         require_mps()
+    if args.device == "cuda":
+        # Deferred: the shim imports torch, which this module otherwise leaves to Ultralytics.
+        from replay import torch_nms
+
+        torch_nms.install(args.device)
     from ultralytics.engine.results import Results
     from ultralytics.models.yolo.model import YOLO
 
