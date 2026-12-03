@@ -41,8 +41,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     resolved.add_argument("--titles", action="store_true")
     checked = commands.add_parser("check")
     checked.add_argument("movie", type=Path)
-    faces = commands.add_parser("faces").add_subparsers(dest="faces", required=True)
-    built = faces.add_parser("build")
+    face_commands = commands.add_parser("faces").add_subparsers(dest="faces", required=True)
+    built = face_commands.add_parser("build")
     built.add_argument("work", type=Path)
     built.add_argument("movie", type=Path)
     args = parser.parse_args(argv)
@@ -73,6 +73,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         label = (
             json.loads(edits.read_text(encoding="utf-8")).get("label") if edits.exists() else None
         )
+        assert label is None or isinstance(label, dict)
         found = caption_layout_file.escapes(plan, layout, faces)
         over = caption_layout_file.collisions(plan, layout, faces, label)
         print(json.dumps({"escapes": len(found), "titles": found,

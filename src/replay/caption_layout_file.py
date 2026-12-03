@@ -438,7 +438,7 @@ def icon_reach(
 
 
 def label_bottom(
-    plan: Mapping[str, object], title: Mapping[str, object], icon: Sequence[object], box: float,
+    plan: Mapping[str, object], title: Mapping[str, object], icon: Sequence[float], box: float,
     label: Mapping[str, object] | None = None,
 ) -> float:  # fmt: skip
     """How far below the row's top the icon and its live name reach, in canvas pixels: a plan
@@ -885,6 +885,14 @@ def drawn(
     return found
 
 
+def rectangle(value: object) -> tuple[float, float, float, float] | None:
+    """A drawn rectangle as ``meets`` reads it, or None when nothing is drawn there."""
+    if not isinstance(value, (list, tuple)) or len(value) != 4:
+        return None
+    left, top, right, bottom = value
+    return (float(left), float(top), float(right), float(bottom))
+
+
 def meets(one: tuple[float, float, float, float], other: tuple[float, float, float, float]) -> bool:
     """Whether two drawn rectangles share pixels (left, top, right, bottom)."""
     return (
@@ -913,16 +921,18 @@ def collisions(
             if int(str(second["startFrame"])) >= int(str(first["endFrame"])):
                 break
             frame = max(int(str(first["startFrame"])), int(str(second["startFrame"])))
-            for kind, rect in (
+            for kind, value in (
                 ("block", first["block"]),
                 ("icon", first["icon"]),
                 ("label", first["label"]),
             ):
-                for other_kind, other_rect in (
+                rect = rectangle(value)
+                for other_kind, other_value in (
                     ("block", second["block"]),
                     ("icon", second["icon"]),
                     ("label", second["label"]),
                 ):
+                    other_rect = rectangle(other_value)
                     if rect is None or other_rect is None or not meets(rect, other_rect):
                         continue
                     found.append(
