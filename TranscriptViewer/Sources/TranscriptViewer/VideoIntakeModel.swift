@@ -131,6 +131,15 @@ final class VideoIntakeModel {
 
     /// A portrait source keeps its frame, so the display menu does not apply to it.
     var displayApplies: Bool { aspect != .portrait }
+    /// The checkbox beside the display menu: a wide YouTube source keeps its centre as the
+    /// picture and the character is cut out of her own corner and placed over the bottom of it
+    /// (``--display bust``, ``replay.source_bust``). Only the YouTube intake measures the
+    /// character's window, so the TikTok retrieval does not offer it.
+    var bustLayout: Bool {
+        didSet { defaults?.set(bustLayout, forKey: Self.bustLayoutKey) }
+    }
+    /// Whether the checkbox is offered at all: a wide source the YouTube intake takes.
+    var bustApplies: Bool { source == .youtube && displayApplies }
     private(set) var jobs: [Job] = []
     private(set) var status = "まだ取り込んでいません。"
     private(set) var debugText = ""
@@ -154,6 +163,7 @@ final class VideoIntakeModel {
     nonisolated static let subtitlesKey = "TranscriptViewer.intakeRemoveSubtitles"
     nonisolated static let bgmKey = "TranscriptViewer.intakeRemoveBGM"
     nonisolated static let silenceCutKey = "TranscriptViewer.intakeSilenceCut"
+    nonisolated static let bustLayoutKey = "TranscriptViewer.intakeBustLayout"
 
     init(checkout: URL? = VideoIntakeModel.checkoutOfApp(), defaults: UserDefaults? = .standard) {
         self.checkout = checkout
@@ -162,6 +172,8 @@ final class VideoIntakeModel {
         self.removeSubtitles = defaults?.object(forKey: Self.subtitlesKey) as? Bool ?? true
         self.removeBGM = defaults?.object(forKey: Self.bgmKey) as? Bool ?? true
         self.silenceCut = defaults?.object(forKey: Self.silenceCutKey) as? Bool ?? true
+        // The cut-out changes the framing, so it is off until someone asks for it.
+        self.bustLayout = defaults?.object(forKey: Self.bustLayoutKey) as? Bool ?? false
     }
 
     /// The checkout this app was built from: the bundle sits at `<checkout>/TranscriptViewer/dist`.
@@ -203,7 +215,11 @@ final class VideoIntakeModel {
     /// The flags the YouTube intake reads (``replay.youtube_intake``), the session choices included.
     var options: String {
         var parts = ["--speakers \(speakers)", "--aspect \(aspect.rawValue)"]
-        if displayApplies { parts.append("--display \(display.rawValue)") }
+        if bustApplies && bustLayout {
+            parts.append("--display bust")
+        } else if displayApplies {
+            parts.append("--display \(display.rawValue)")
+        }
         if let speechCorrection {
             parts.append("--speech-correction \(speechCorrection ? "on" : "off")")
         }
@@ -277,6 +293,13 @@ final class VideoIntakeModel {
     func job(for recordingID: String?) -> Job? {
         guard let recordingID else { return nil }
         return jobs.first { recordingID.hasSuffix($0.id) }
+    }
+
+    /// The job that owns this movie: its filename carries the recording ID whether the file is a
+    /// `-review` delivery or the source download still being processed (user, 2026-12-02).
+    func job(forMovie url: URL) -> Job? {
+        let stem = url.deletingPathExtension().lastPathComponent
+        return jobs.first { stem.contains($0.id) }
     }
 
     /// The jobs no listed recording covers: a video still being fetched or processed has no movie
@@ -359,7 +382,7 @@ final class VideoIntakeModel {
                     Job(
                         id: last.id, state: last.state, detail: last.detail, finish: finish,
                         finishStamp: stampOf(finish), remainingSeconds: after("left ", finish),
-                        elapsedSeconds: after("elapsed ", finish)))
+                        elapsedSeconds: after("elapsed ", finish), stages: last.stages))
                 continue
             }
             // An indented `stage: 36% (read of …)` line belongs to the job above it.

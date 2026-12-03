@@ -42,6 +42,38 @@ struct VideoIntakeTests {
         #expect(VideoIntakeModel.parsed("runner started\nnonsense\n").isEmpty)
     }
 
+    @Test func aStageLinePrintedBeforeTheEstimateSurvivesIt() {
+        // The status prints a paused queue's own line above its estimate, and the estimate line
+        // rebuilds the job: dropping its stages there would hide the only progress the row has.
+        let output = """
+            7000000000000000003: ready, 0/33 steps, last -, next audio-clock, clocks, yolo-track
+              queue: paused (no step is launched until resume)
+              finish: 12-02 07:19 (left 5h23m, elapsed 0h00m)
+            """
+        let jobs = VideoIntakeModel.parsed(output)
+        #expect(jobs.count == 1)
+        #expect(jobs[0].stages == ["queue: paused (no step is launched until resume)"])
+        #expect(jobs[0].finishStamp == "12-02 07:19")
+    }
+
+    @Test func theMeasuredPercentagesAreVisibleInTheRow() async throws {
+        // The window shows the runner's per-step lines, not just the step counts: this is the
+        // surface the user reads while a recording processes.
+        let status = """
+            7000000000000000005: running, 1/33 steps, last audio-clock, next clocks, yolo-track
+              finish: 12-02 07:45 (left 5h23m, elapsed 0h00m)
+              clocks: 57% (read of 2026-12-01_18-30-49_JST_replay-7714265619289443124.mp4)
+            """
+        let model = Self.model { _ in (0, status) }
+        await model.refresh()
+        #expect(model.jobs.first?.stages == ["clocks: 57% (read of 2026-12-01_18-30-49_JST_replay-7714265619289443124.mp4)"])
+        let view = VideoIntakeView(model: model)
+        let shown = try view.inspect().find(
+            text: "clocks: 57% (read of 2026-12-01_18-30-49_JST_replay-7714265619289443124.mp4)"
+        )
+        #expect(try shown.string().contains("clocks: 57%"))
+    }
+
     @Test func aFailedIntakeIsNotAJobAndBecomesTheStatusLine() async {
         // The launcher exits zero as soon as the intake starts, so only this line says the click
         // queued nothing.
@@ -79,6 +111,17 @@ struct VideoIntakeTests {
         #expect(model.job(for: "youtube-7000000000000000001")?.state == "done")
         #expect(model.job(for: "replay-7000000000000000009") == nil)
         #expect(model.job(for: nil) == nil)
+    }
+
+    @Test func aSourceDownloadFindsItsJobByTheIDInItsFilename() async {
+        // The pipeline's source file has no `-review` suffix, so it carries no recording ID; the
+        // row still has to find its job or the progress never shows (user, 2026-12-02).
+        let model = Self.model { _ in (0, Self.status) }
+        await model.refresh()
+        let source = URL(
+            fileURLWithPath: "/media/2026-12-01_18-30-49_JST_replay-7000000000000000002.mp4")
+        #expect(model.job(forMovie: source)?.state == "running")
+        #expect(model.job(forMovie: URL(fileURLWithPath: "/media/other.mp4")) == nil)
     }
 
     @Test func theJobsNoListedRecordingCoversAreThePendingOnes() async {
@@ -176,6 +219,29 @@ struct VideoIntakeTests {
         #expect(!model.displayApplies)
         #expect(!model.options.contains("--display"))
         #expect(model.options.contains("--speakers 3"))
+    }
+
+    @Test func theBustCheckboxReplacesTheDisplayChoiceAndIsYouTubeOnly() {
+        let model = Self.model { _ in (0, "") }
+        model.aspect = .landscape
+        model.display = .character
+        // The cut-out is off until someone asks for it, so the menu still decides.
+        #expect(model.bustApplies == false)
+        model.source = .youtube
+        #expect(model.bustApplies)
+        #expect(model.options.contains("--display character"))
+        model.bustLayout = true
+        #expect(model.options.contains("--display bust"))
+        #expect(!model.options.contains("--display character"))
+        // The TikTok retrieval does not measure a window, so it keeps the menu.
+        model.source = .tiktok
+        #expect(!model.bustApplies)
+        #expect(model.options.contains("--display character"))
+        // A portrait source keeps its frame: no menu and no cut-out.
+        model.source = .youtube
+        model.aspect = .portrait
+        #expect(!model.bustApplies)
+        #expect(!model.options.contains("--display"))
     }
 
     @Test func theTikTokButtonStartsTheIntakeScriptWithTheSessionChoices() async {

@@ -23,7 +23,7 @@ struct VideoIntakeView: View {
                 }
             }
             .pickerStyle(.segmented)
-            .disabled(!model.displayApplies)
+            .disabled(!model.displayApplies || (model.bustApplies && model.bustLayout))
             .accessibilityIdentifier("intake-display")
             Text(
                 model.displayApplies
@@ -32,6 +32,17 @@ struct VideoIntakeView: View {
             )
             .font(.caption)
             .foregroundStyle(.secondary)
+            if model.bustApplies {
+                Toggle("立ち絵を切り抜いて下に置く", isOn: $model.bustLayout)
+                    .accessibilityIdentifier("intake-bust-layout")
+                    .help(
+                        "横画面の中央を9:16で残し、右下のキャラクターを背景ごと切り抜いて下に重ねます。"
+                            + "選ぶと上の表示の選択は使いません。"
+                    )
+                Text("中央の映像の下に、背景を消したキャラクターを重ねます。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             requiredChoice(
                 "発話音声補正", selection: $model.speechCorrection, identifier: "intake-speech-correction"
             )

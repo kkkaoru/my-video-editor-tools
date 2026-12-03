@@ -4,6 +4,9 @@ from pathlib import Path
 
 import pytest
 
+# build-app.sh runs the installed bundle for --build-id, so the fake must be executable.
+FAKE_APP = "#!/bin/sh\nprintf 'build-id new\\n'\n"
+
 
 @pytest.fixture
 def viewer_build(tmp_path: Path) -> tuple[Path, dict[str, str]]:
@@ -20,7 +23,7 @@ def viewer_build(tmp_path: Path) -> tuple[Path, dict[str, str]]:
     (root / "dist/TranscriptViewer.app/Contents/MacOS/TranscriptViewer").write_text(
         "old", encoding="utf-8"
     )
-    (root / "fake-bin/TranscriptViewer").write_text("new", encoding="utf-8")
+    (root / "fake-bin/TranscriptViewer").write_text(FAKE_APP, encoding="utf-8")
     (binaries / "swift").write_text(
         '#!/bin/sh\nprintf "%s\\n" "$@" >> "$ARGS_CAPTURE"\n'
         'printf "%s\\n" "$TMPDIR" "$TMP" "$TEMP" "$XDG_CACHE_HOME" '
@@ -60,7 +63,10 @@ def viewer_build(tmp_path: Path) -> tuple[Path, dict[str, str]]:
         encoding="utf-8",
     )
     (binaries / "open").write_text(
-        '#!/bin/sh\nprintf "open %s\\n" "$*" >> "$TRACE"\nprintf new > "$RUNNING_STATE"\n',
+        '#!/bin/sh\nprintf "open %s\\n" "$*" >> "$TRACE"\nprintf new > "$RUNNING_STATE"\n'
+        # The relaunched app reports the build window closed plus its own build id.
+        'reported="$("$MOCK_APP/Contents/MacOS/TranscriptViewer" --build-id)"\n'
+        'printf "closed %s\\n" "${reported#build-id }" > "$MOCK_APP/../.build-window-status"\n',
         encoding="utf-8",
     )
     (binaries / "swift").chmod(0o755)
@@ -99,7 +105,7 @@ def test_signed_upgrade_replaces_old_app_and_restarts_only_matching_process(
     )
     assert (root / "dist/TranscriptViewer.app/Contents/MacOS/TranscriptViewer").read_text(
         encoding="utf-8"
-    ) == "new"
+    ) == FAKE_APP
     assert not tuple((root / "dist").glob("TranscriptViewer-backup.*"))
     assert not tuple((root / "dist").glob(".TranscriptViewer.stage.*"))
     assert Path(environ["RUNNING_STATE"]).read_text(encoding="utf-8") == "new"
@@ -167,7 +173,7 @@ def test_build_does_not_launch_when_checkout_app_was_not_running(
     )
     assert (root / "dist/TranscriptViewer.app/Contents/MacOS/TranscriptViewer").read_text(
         encoding="utf-8"
-    ) == "new"
+    ) == FAKE_APP
     assert Path(environ["RUNNING_STATE"]).read_text(encoding="utf-8") == "other"
     assert Path(environ["TRACE"]).read_text(encoding="utf-8") == (
         "codesign --sign\ncodesign --verify\ncodesign --verify\n"

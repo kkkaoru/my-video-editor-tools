@@ -39,6 +39,11 @@ enum QualityTarget: String, CaseIterable, Identifiable, Sendable {
 enum ExportHighQuality {
     static let shortEdge = 1080
 
+    /// The edge the pass renders at: above every delivered source, so a 1080 movie is really
+    /// resampled by the model. A target at or below the source was written as it was, which made
+    /// the 720p switch's high-quality export a plain downscale (user, 2026-11-30).
+    static let renderEdge = 2160
+
     /// The short edge the export delivers: the 720p switch's 720, else the high-quality pass's 1080, so a
     /// 720p write is not re-made at 1080p by the pass that follows it (user, 2026-11-24).
     nonisolated static func edge(outputs720p: Bool) -> Int { outputs720p ? 720 : shortEdge }
@@ -133,6 +138,9 @@ enum ExportHighQuality {
         /// there is nothing to replace; the write must not report a failure for it (user,
         /// 2026-12-03: the false 高画質化を反映できません after すでに 720p).
         case alreadyAtTarget
+        /// The export was cancelled while the pass ran: its child was ended and the half-made
+        /// picture removed, so the movie stays as written (user, 2026-12-03).
+        case cancelled
         case failed(String)
     }
 
@@ -143,6 +151,15 @@ enum ExportHighQuality {
             let size = try? await track.load(.naturalSize)
         else { return nil }
         return Int(min(size.width, size.height).rounded())
+    }
+
+    /// The staging picture and its parts folder, which are regenerable from the movie: a pass that
+    /// failed or was cancelled leaves neither behind (user, 2026-12-03).
+    nonisolated static func removeParts(of staging: URL) {
+        try? FileManager.default.removeItem(at: staging)
+        try? FileManager.default.removeItem(
+            at: staging.deletingLastPathComponent().appending(
+                path: staging.deletingPathExtension().lastPathComponent + "-upscale"))
     }
 
     /// Writes `config` beside `movie`, runs `build` and `verify`, then replaces `movie` with the
@@ -169,11 +186,17 @@ enum ExportHighQuality {
             try? FileManager.default.removeItem(at: receipt(for: movie))
         }
         try? FileManager.default.removeItem(at: staging)
-        let built = await BGMLibraryModel.run(
+        // Cancellable, so cancelling the export ends the builder instead of leaving it to make a
+        // picture nobody asked for any more (user, 2026-12-03).
+        let built = await BGMLibraryModel.runCancellable(
             python, ["-B", "-m", "replay.export_upscale", "build", configURL.path],
             in: checkout, environment: environment)
+        if Task.isCancelled {
+            removeParts(of: staging)
+            return .cancelled
+        }
         guard built.status == 0 else {
-            try? FileManager.default.removeItem(at: staging)
+            removeParts(of: staging)
             return .failed("高画質化できません: \(lastLine(of: built.output))")
         }
         // A movie already at or above the target is left as written: `build` reports it in the
@@ -182,11 +205,15 @@ enum ExportHighQuality {
         guard FileManager.default.fileExists(atPath: staging.path(percentEncoded: false)) else {
             return .alreadyAtTarget
         }
-        let verified = await BGMLibraryModel.run(
+        let verified = await BGMLibraryModel.runCancellable(
             python, ["-B", "-m", "replay.export_upscale", "verify", receipt(for: movie).path],
             in: checkout, environment: environment)
+        if Task.isCancelled {
+            removeParts(of: staging)
+            return .cancelled
+        }
         guard verified.status == 0 else {
-            try? FileManager.default.removeItem(at: staging)
+            removeParts(of: staging)
             return .failed("高画質化を確かめられません: \(lastLine(of: verified.output))")
         }
         do {
@@ -199,6 +226,5 @@ enum ExportHighQuality {
         try? FileManager.default.removeItem(
             at: staging.deletingLastPathComponent().appending(
                 path: staging.deletingPathExtension().lastPathComponent + "-upscale"))
-        return .applied
-    }
+        return .applied    }
 }
