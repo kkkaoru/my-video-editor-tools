@@ -323,10 +323,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("Workflow deadline exceeded; inspect private stage logs.", file=sys.stderr)
         return 1
     except (StageError, OSError, ValueError) as error:
-        print(
-            f"Workflow stopped ({type(error).__name__}); inspect its private state.",
-            file=sys.stderr,
-        )
+        # The reason, not a pointer: a bare pointer hid which stage refused and why for hours.
+        print(f"Workflow stopped ({type(error).__name__}): {error}", file=sys.stderr)
         return 1
     finally:
         signal.signal(signal.SIGTERM, previous_handler)
