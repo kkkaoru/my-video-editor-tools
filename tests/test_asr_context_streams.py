@@ -713,3 +713,86 @@ def test_the_worker_seeds_every_sampled_request(
     streams.worker(audio, tmp_path / "model")
     assert seen == [0.4, 0.0]
     assert seeds == [0]
+
+
+def loud_wav(path: Path, *, seconds: float = 70.0) -> Path:
+    """Audio with real energy, so a dropped chunk is a miss rather than silence."""
+    frames = int(seconds * RATE)
+    values = [8000 if (index // 40) % 2 else -8000 for index in range(frames)]
+    with wave.open(str(path), "wb") as audio:
+        audio.setnchannels(1)
+        audio.setsampwidth(2)
+        audio.setframerate(RATE)
+        audio.writeframes(np.array(values, dtype=np.int16).tobytes())
+    return path
+
+
+def parakeet_stub(directory: Path, payload: str) -> Path:
+    """A fake nemo-speech: it prints its document on stdout."""
+    directory.mkdir(parents=True, exist_ok=True)
+    body = directory / "payload.json"
+    body.write_text(payload, encoding="utf-8")
+    script = directory / "nemo-speech"
+    script.write_text(f"#!/bin/sh\ncat {body}\n", encoding="utf-8")
+    script.chmod(0o755)
+    return script
+
+
+def clock_stub(directory: Path, payload: str) -> Path:
+    """A fake whisper.cpp: it writes ``<stem>.json`` beside ``-of``, not stdout."""
+    directory.mkdir(parents=True, exist_ok=True)
+    body = directory / "payload.json"
+    body.write_text(payload, encoding="utf-8")
+    script = directory / "clock.sh"
+    script.write_text(
+        '#!/bin/sh\nout=""\nprev=""\nfor a in "$@"; do\n'
+        '  if [ "$prev" = "-of" ]; then out="$a"; fi\n  prev="$a"\ndone\n'
+        f'cat {body} > "$out.json"\n',
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    return script
+
+
+def test_parakeet_publication_binds_both_engines_weights(tmp_path: Path) -> None:
+    """The manifest must bind the GGUF that wrote the words and the model that timed them."""
+    audio = loud_wav(tmp_path / "mono.wav")
+    model = tmp_path / "mlx-model"
+    model.mkdir()
+    (model / "weights.safetensors").write_bytes(b"w")
+    binary = parakeet_stub(tmp_path / "parakeet", json.dumps({"text": "", "words": []}))
+    gguf = tmp_path / "parakeet.gguf"
+    gguf.write_bytes(b"g")
+    clock = clock_stub(
+        tmp_path / "clock",
+        json.dumps(
+            {
+                "transcription": [
+                    {
+                        "offsets": {"from": 0, "to": 60000},
+                        "tokens": [
+                            {"text": "は", "offsets": {"from": 0, "to": 300}},
+                            {"text": "い", "offsets": {"from": 300, "to": 600}},
+                        ],
+                    }
+                ]
+            },  # fmt: skip
+            ensure_ascii=False,
+        ),
+    )
+    clock_model = tmp_path / "ggml-large-v3-turbo.bin"
+    clock_model.write_bytes(b"c")
+    labels, manifest = tmp_path / "labels.json", tmp_path / "inputs.json"
+    summary = streams.publish_parakeet(
+        audio, model, tmp_path / "work", labels, manifest,
+        clock, clock_model, binary=binary, parakeet_model=gguf,
+    )  # fmt: skip
+    assert summary["engine"] == "parakeet"
+    bound = {Path(key).name for key in json.loads(manifest.read_text(encoding="utf-8"))["inputs"]}
+    assert {"mono.wav", "weights.safetensors", "nemo-speech", "parakeet.gguf",
+            "ggml-large-v3-turbo.bin"} <= bound  # fmt: skip
+    document = json.loads(labels.read_text(encoding="utf-8"))
+    assert document["clock"] == "input-pcm-not-projected"
+    assert document["labels"], "the clock must supply the words parakeet dropped"
+    assert all(str(row["provenance"]).startswith("whisper-fallback:") for row in document["labels"])
+    assert document["parentSHA256"] == {str(manifest): file_digest(manifest)}

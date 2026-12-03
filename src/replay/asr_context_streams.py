@@ -49,7 +49,7 @@ from pathlib import Path
 import numpy as np
 from numpy.typing import NDArray
 
-from replay import asr_decode_patches, caption_io, caption_linguistics
+from replay import asr_decode_patches, caption_io, caption_linguistics, parakeet_asr
 from replay.core import ReplayError
 from replay.recordings import record
 from replay.replay_transcription_plan import mono_command
@@ -706,17 +706,17 @@ def prepare_mono(vocals: Path, ffmpeg: Path, mono: Path, receipt: Path) -> dict[
     return document
 
 
-def publish(
-    audio: Path, model: Path, work: Path, labels_path: Path, manifest: Path
-) -> dict[str, object]:
-    """Recognize ``audio`` (context, one stream) and write its manifest and bound labels."""
-    if labels_path.exists() or manifest.exists():
-        raise ReplayError("Refusing to overwrite recognition labels or their manifest")
-    summary = run(audio, model, work, streams=1, context=True)
-    recognized = record(json.loads((work / "labels.json").read_text(encoding="utf-8")))
+def bound(
+    audio: Path,
+    weights: Sequence[Path],
+    summary: dict[str, object],
+    rows: object,
+    labels_path: Path,
+    manifest: Path,
+) -> None:
+    """The manifest and its bound labels: one contract, whichever recognizer ran."""
     code = [Path(__file__), Path(caption_io.__file__), Path(caption_linguistics.__file__),
             Path(asr_decode_patches.__file__)]  # fmt: skip
-    weights = sorted(path for path in model.iterdir() if path.is_file())
     with wave.open(str(audio), "rb") as stream:
         samples = stream.getnframes()
     inputs = {str(path): file_digest(path) for path in (audio, *weights, *code)}
@@ -727,16 +727,52 @@ def publish(
         "method": summary["method"],
     }, indent=1) + "\n", encoding="utf-8")  # fmt: skip
     labels_path.write_text(json.dumps({
-        "version": 1, "clock": "input-pcm-not-projected", "labels": recognized["labels"],
+        "version": 1, "clock": "input-pcm-not-projected", "labels": rows,
         "parentSHA256": {str(manifest): file_digest(manifest)}, "recognition": summary,
         "humanReviewed": False, "speechAccuracyVerified": False, "deliveryComplete": False,
     }, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")  # fmt: skip
+
+
+def publish(
+    audio: Path, model: Path, work: Path, labels_path: Path, manifest: Path
+) -> dict[str, object]:
+    """Recognize ``audio`` (context, one stream) and write its manifest and bound labels."""
+    if labels_path.exists() or manifest.exists():
+        raise ReplayError("Refusing to overwrite recognition labels or their manifest")
+    summary = run(audio, model, work, streams=1, context=True)
+    rows = record(json.loads((work / "labels.json").read_text(encoding="utf-8")))["labels"]
+    weights = sorted(path for path in model.iterdir() if path.is_file())
+    bound(audio, weights, summary, rows, labels_path, manifest)
+    return summary
+
+
+def publish_parakeet(
+    audio: Path, model: Path, work: Path, labels_path: Path, manifest: Path,
+    whisper_binary: Path, whisper_model: Path,
+    *, binary: Path = parakeet_asr.BINARY, parakeet_model: Path = parakeet_asr.MODEL,
+) -> dict[str, object]:  # fmt: skip
+    """The same manifest and bound labels, recognized by the pinned parakeet model.
+
+    The manifest binds every weight that decided the text: parakeet's binary and GGUF for the words,
+    and whisper.cpp's binary and clock model for the times, so the binding is not a claim the
+    manifest cannot keep.
+    """
+    if labels_path.exists() or manifest.exists():
+        raise ReplayError("Refusing to overwrite recognition labels or their manifest")
+    document = parakeet_asr.recognition(
+        audio, work / "parakeet", binary=binary, model=parakeet_model,
+        whisper_binary=whisper_binary, whisper_model=whisper_model,
+    )  # fmt: skip
+    summary = record(document["summary"])
+    weights = [*sorted(path for path in model.iterdir() if path.is_file()), binary, parakeet_model,
+               whisper_model]  # fmt: skip
+    bound(audio, weights, summary, document["labels"], labels_path, manifest)
     return summary
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("run", "worker", "publish", "mono"))
+    parser.add_argument("mode", choices=("run", "worker", "publish", "publish-parakeet", "mono"))
     parser.add_argument("audio", type=Path)
     parser.add_argument("model", type=Path)
     parser.add_argument("output", type=Path, nargs="?")
@@ -744,6 +780,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("manifest", type=Path, nargs="?")
     parser.add_argument("--streams", type=int, default=1)
     parser.add_argument("--no-context", action="store_true")
+    parser.add_argument("--timing-binary", type=Path)
+    parser.add_argument("--timing-model", type=Path)
     args = parser.parse_args(argv)
     if args.mode == "worker":
         worker(args.audio, args.model)
@@ -759,6 +797,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.labels is None or args.manifest is None:
             raise ReplayError("publish needs labels and manifest paths")
         summary = publish(args.audio, args.model, args.output, args.labels, args.manifest)
+        print(json.dumps(summary, ensure_ascii=False))
+        return 0
+    if args.mode == "publish-parakeet":
+        if args.labels is None or args.manifest is None:
+            raise ReplayError("publish-parakeet needs labels and manifest paths")
+        if args.timing_binary is None or args.timing_model is None:
+            raise ReplayError("publish-parakeet needs the timing clock's binary and model")
+        summary = publish_parakeet(
+            args.audio, args.model, args.output, args.labels, args.manifest,
+            args.timing_binary, args.timing_model,
+        )  # fmt: skip
         print(json.dumps(summary, ensure_ascii=False))
         return 0
     summary = run(args.audio, args.model, args.output, streams=args.streams,
