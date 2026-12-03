@@ -71,6 +71,19 @@ def test_the_intent_is_optional_and_strict(tmp_path: Path) -> None:
         vertical.intent(tmp_path)
 
 
+def test_a_character_intent_carrying_upscale_is_still_the_intent(tmp_path: Path) -> None:
+    # The intake writes upscale beside a character intent, so the intent is its two keys, not the
+    # whole dict: an equality against REFRAME dropped it and the pipeline then refused the source.
+    (tmp_path / "video-config.json").write_text(
+        json.dumps({
+            "version": 1,
+            "orientation": {"aspect": [9, 16], "follow": "character", "upscale": True},
+        }),
+        encoding="utf-8",
+    )  # fmt: skip
+    assert vertical.intent(tmp_path) == (9, 16)
+
+
 def test_the_crop_keeps_the_height_at_an_even_width() -> None:
     assert vertical.crop_width(1920, 1080, (9, 16)) == 608
     assert vertical.crop_width(320, 180, (9, 16)) == 102

@@ -73,7 +73,15 @@ def intent(edit_root: Path) -> tuple[int, int] | None:
     (``video-config.json`` orientation, else ``reframe.json``)."""
     present, orientation = video_config.setting(edit_root, "orientation")
     if present:
-        return (9, 16) if orientation == video_config.REFRAME else None
+        # The intent's own two keys decide it: ``upscale`` rides along on a character crop, so
+        # comparing the whole dict to REFRAME would drop a valid intent.
+        return (
+            (9, 16)
+            if isinstance(orientation, dict)
+            and orientation.get("aspect") == video_config.REFRAME["aspect"]
+            and orientation.get("follow") == video_config.REFRAME["follow"]
+            else None
+        )
     path = edit_root / INTENT
     if not path.exists():
         return None

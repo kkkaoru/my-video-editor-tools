@@ -53,9 +53,12 @@ class Stack:
 
 
 def intent(edit_root: Path) -> Stack | None:
-    """The recording's stack, or None when its orientation is anything else."""
+    """The recording's stack, or None when its orientation is anything else (a 9:16 intent of any
+    kind, the character's bust included, is another module's)."""
     present, orientation = video_config.setting(edit_root, "orientation")
-    if not present or orientation in ("source", video_config.REFRAME):
+    if not present or orientation == "source":
+        return None
+    if not isinstance(orientation, dict) or "stack" not in orientation:
         return None
     panels, left_out = video_config.stack(orientation)
     return Stack(tuple(panels), tuple(left_out))
