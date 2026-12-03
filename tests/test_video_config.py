@@ -19,6 +19,7 @@ from replay.core import ReplayError
 ICON = {"name": "speaker", "icon": "/abs/icon.png", "iconSha256": "a" * 64}
 LAYOUT = {"canvas": [1920, 1080], "align": "left", "originX": 780, "regionTop": 560,
           "regionBottom": 1056, "regionRight": 1880}  # fmt: skip
+ROSTERED = {"id": "a", "name": "A", "color": "#7ED9A6", "enroll": [[1.0, 2.0]]}
 
 
 def write(root: Path, value: object) -> Path:
@@ -192,9 +193,72 @@ def test_a_setting_held_by_both_the_config_and_its_side_file_is_refused(tmp_path
         ({"version": 1, "speakers": {"count": 9}}, "speakers.count is 1 to 8"),
         ({"version": 1, "speakers": {"icon": "/i"}}, "icon needs the speaker's name"),
         ({"version": 1, "speakers": {"bad": 1}}, "speakers takes only"),
+        ({"version": 1, "speakers": {"count": 3, "roster": []}}, "roster lists at least two"),
+        (
+            {"version": 1, "speakers": {"count": 3, "roster": [ROSTERED, {**ROSTERED, "id": "b"}]}},
+            "speakers.count is the roster's length",
+        ),
+        (
+            {"version": 1, "speakers": {"count": 2, "roster": [ROSTERED, ROSTERED]}},
+            "two rostered speakers share an id",
+        ),
+        (
+            {
+                "version": 1,
+                "speakers": {
+                    "count": 2,
+                    "roster": [ROSTERED, {**ROSTERED, "id": "b", "color": "green"}],
+                },
+            },
+            "colour is #RRGGBB",
+        ),  # fmt: skip
+        (
+            {
+                "version": 1,
+                "speakers": {
+                    "count": 2,
+                    "roster": [ROSTERED, {**ROSTERED, "id": "b", "enroll": []}],
+                },
+            },
+            "enrolls a stretch it talks in",
+        ),  # fmt: skip
+        (
+            {
+                "version": 1,
+                "speakers": {
+                    "count": 2,
+                    "roster": [ROSTERED, {**ROSTERED, "id": "b", "enroll": [[5.0, 4.0]]}],
+                },
+            },
+            "end after start",
+        ),  # fmt: skip
+        (
+            {
+                "version": 1,
+                "speakers": {"count": 2, "roster": [ROSTERED, {"id": "b", "name": "B"}]},
+            },
+            "a rostered speaker is {id, name, color, enroll}",
+        ),  # fmt: skip
+        (
+            {
+                "version": 1,
+                "speakers": {
+                    "count": 2,
+                    "roster": [ROSTERED, {**ROSTERED, "id": " ", "name": "B"}],
+                },
+            },
+            "needs an id and a name",
+        ),  # fmt: skip
         ({"version": 1, "captions": {"layout": {"nameplate": {}}}}, "nameplate needs"),
         ({"version": 1, "audio": {"delivery": "music"}}, "vocals or original-mix"),
         ({"version": 1, "audio": {"delivery": "original-mix"}}, "why the music is kept"),
+        (
+            {
+                "version": 1,
+                "audio": {"delivery": "original-mix", "intent": video_config.SESSION_BGM_INTENT},
+            },
+            "needs a reason recorded for this recording",
+        ),  # fmt: skip
         ({"version": 1, "audio": {"loudness": {"targetLufs": -18}}}, "numeric targetLufs"),
         ({"version": 1, "audio": {"deesser": "yes"}}, "audio.deesser must be true or false"),
         ({"version": 1, "audio": {"judge": 1}}, "audio.judge must be true or false"),

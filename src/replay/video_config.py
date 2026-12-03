@@ -9,6 +9,7 @@ files, never both for the same setting. Schema (version 1)::
     {
       "version": 1,
       "orientation": "source" | {"aspect": [9, 16], "follow": "character"}
+                     | {"aspect": [9, 16], "follow": "bust", "inset": [1400, 540, 520, 520]}
                      | {"stack": [{"crop": [480, 228, 960, 852], "height": 960},
                                   {"crop": [1582, 680, 338, 400], "height": 960,
                                    "width": 812}],
@@ -52,6 +53,10 @@ multi-speaker flow.
 source's centre with its ``inset`` (x, y, width, height in source pixels: the character's own
 window) placed at the bottom, for each ``[start, end]`` range of delivery seconds.
 
+A ``bust`` orientation keeps the source's centre as the picture and places the character's
+measured window (``inset``, x, y, width and height in even source pixels) over the bottom of it,
+cut out of its own background (``replay.source_bust``); the intake measures that window
+(``replay.character_bust``), so it is a measurement of the recording, not a per-video constant.
 An ``orientation`` with ``stack`` recomposes the source (``replay.source_stack``): its panels, top
 to bottom, each a ``crop`` of the source (x, y, width, height in even source pixels) scaled to the
 canvas's width and its own ``height``; a smaller ``width`` centres it, its sides continuing its
@@ -82,16 +87,18 @@ KEYS = frozenset(
     {"version", "orientation", "speakers", "captions", "audio", "cut", "cleanup", "clips",
      "channelLabel", "asrGlossary", "verticals", "speechEdit"}
 )  # fmt: skip
-SPEAKER_KEYS = frozenset({"count", "name", "icon", "iconSha256"})
+SPEAKER_KEYS = frozenset({"count", "name", "icon", "iconSha256", "roster"})
 CAPTION_KEYS = frozenset({"palette", "layout", "fill"})
 AUDIO_KEYS = frozenset({"delivery", "intent", "loudness", "repair", "deesser", "judge"})
 LOUDNESS_KEYS = frozenset({"targetLufs", "truePeakDbtp"})
 NAMEPLATE_KEYS = frozenset({"font", "fontSha256", "iconX", "iconY", "iconSize", "nameSize"})
-# The portrait framing choices the intake offers: a fixed crop of the source, or one that follows
-# the character's face (with an optional upscale of the crop).
+# The portrait framing choices the intake offers: a fixed crop of the source, one that follows the
+# character's face (with an optional upscale of the crop), or the character's bust measured in the
+# bottom-right corner and placed over the source's centre (``replay.source_bust``).
 REFRAME = {"aspect": [9, 16], "follow": "character"}
 FIXED = {"aspect": [9, 16], "follow": "fixed"}
-REFRAME_KEYS = frozenset({"aspect", "follow", "upscale"})
+REFRAME_KEYS = frozenset({"aspect", "follow", "upscale", "inset"})
+BUST = "bust"
 STACK_KEYS = frozenset({"stack", "leftOut"})
 PANEL_KEYS = frozenset({"crop", "height", "width"})
 PANEL_REQUIRED = frozenset({"crop", "height"})
@@ -146,6 +153,41 @@ def validated(value: object) -> dict[str, object]:
         raise ReplayError(
             f"{NAME}: speakers.count is 1 to 8 (several speakers: multi-speaker flow)"
         )
+    if "roster" in speakers:
+        roster = speakers["roster"]
+        if not isinstance(roster, list) or len(roster) < 2:
+            raise ReplayError(f"{NAME}: speakers.roster lists at least two speakers")
+        if type(count) is int and count != len(roster):
+            raise ReplayError(f"{NAME}: speakers.count is the roster's length")
+        seen: set[str] = set()
+        for item in roster:
+            if not isinstance(item, dict) or set(item) != {"id", "name", "color", "enroll"}:
+                raise ReplayError(f"{NAME}: a rostered speaker is {{id, name, color, enroll}}")
+            if not all(isinstance(item[key], str) and str(item[key]).strip() for key in
+                       ("id", "name")):  # fmt: skip
+                raise ReplayError(f"{NAME}: a rostered speaker needs an id and a name")
+            if str(item["id"]) in seen:
+                raise ReplayError(f"{NAME}: two rostered speakers share an id")
+            seen.add(str(item["id"]))
+            if COLOUR.fullmatch(str(item["color"])) is None:
+                raise ReplayError(f"{NAME}: a rostered speaker's colour is #RRGGBB")
+            enroll = item["enroll"]
+            if not isinstance(enroll, list) or not enroll:
+                raise ReplayError(f"{NAME}: a rostered speaker enrolls a stretch it talks in")
+            for span in enroll:
+                if (
+                    not isinstance(span, list)
+                    or len(span) != 2
+                    or not all(
+                        isinstance(value, (int, float)) and not isinstance(value, bool)
+                        for value in span
+                    )  # fmt: skip
+                    or float(span[1]) <= float(span[0])
+                    or float(span[0]) < 0
+                ):
+                    raise ReplayError(
+                        f"{NAME}: an enrolled stretch is [start, end] seconds, end after start"
+                    )
     if ("icon" in speakers or "iconSha256" in speakers) and "name" not in speakers:
         raise ReplayError(f"{NAME}: a speaker icon needs the speaker's name")
     captions = section(data, "captions", CAPTION_KEYS)
@@ -157,8 +199,18 @@ def validated(value: object) -> dict[str, object]:
     audio = section(data, "audio", AUDIO_KEYS)
     if audio.get("delivery", "vocals") not in DELIVERIES:
         raise ReplayError(f"{NAME}: audio.delivery is vocals or original-mix")
-    if audio.get("delivery") == "original-mix" and not str(audio.get("intent", "")).strip():
-        raise ReplayError(f"{NAME}: audio.intent must say why the music is kept")
+    if audio.get("delivery") == "original-mix":
+        reason = str(audio.get("intent", "")).strip()
+        if not reason:
+            raise ReplayError(f"{NAME}: audio.intent must say why the music is kept")
+        # A session-wide toggle is not a decision about this recording, and it used to bake the
+        # mix into the movie for good (youtube-nq7rRvTu82Q, 2026-12-03): the movie stays
+        # voice-only and its .bgm.m4a sidecar carries the music.
+        if reason == SESSION_BGM_INTENT:
+            raise ReplayError(
+                f"{NAME}: audio.delivery original-mix needs a reason recorded for this "
+                "recording; the intake's session toggle is not one"
+            )
     if "loudness" in audio:
         loudness = section(audio, "loudness", LOUDNESS_KEYS)
         if set(loudness) != LOUDNESS_KEYS or not all(
@@ -271,19 +323,27 @@ def overlapping(first: Box, second: Box) -> bool:
 
 
 def reframe(value: object) -> dict[str, object]:
-    """A portrait framing intent: the 9:16 aspect, whether the crop follows the character's face or
-    stays fixed, and whether the crop is upscaled to the canvas."""
+    """A portrait framing intent: the 9:16 aspect, whether the crop follows the character's face,
+    stays fixed, or keeps the measured bust (``inset``) over the source's centre, and whether the
+    crop is upscaled to the canvas."""
     if (
         not isinstance(value, dict)
         or not {"aspect", "follow"} <= set(value) <= REFRAME_KEYS
         or value.get("aspect") != [9, 16]
-        or value.get("follow") not in ("character", "fixed")
+        or value.get("follow") not in ("character", "fixed", BUST)
     ):
         raise ReplayError(
-            f'{NAME}: orientation is "source", a 9:16 intent (follow character or fixed) or a stack'
+            f'{NAME}: orientation is "source", a 9:16 intent (follow character, fixed or bust)'
+            " or a stack"
         )
     if "upscale" in value:
         flag(value["upscale"], "orientation.upscale")
+    # The bust layout places a measured window, so it is the one intent that needs the box; the
+    # other two crops are decided by the pipeline and refuse it.
+    if value["follow"] == BUST:
+        box(value.get("inset"), "orientation.inset")
+    elif "inset" in value:
+        raise ReplayError(f"{NAME}: only a bust orientation takes an inset")
     return value
 
 
