@@ -73,8 +73,12 @@ class AudioFrameClock:
         if not isfinite(seconds):
             raise ValueError("Recognition clock must be finite")
         position = Fraction(str(seconds)) * self.sample_rate
-        if not 0 <= position <= self.sample_ends[-1]:
+        # A clock quantized to milliseconds can name an end half a quantum past the last
+        # decoded sample; the decode stays the authority on where its audio stops.
+        support = Fraction(self.sample_ends[-1])
+        if not 0 <= position <= support + self.sample_rate // 2000:
             raise ValueError("Recognition clock exceeds decoded sample support")
+        position = min(position, support)
         search = bisect_left if end else bisect_right
         index = min(search(self.sample_ends, position), len(self.pts) - 1)
         prior = self.sample_ends[index - 1] if index else 0

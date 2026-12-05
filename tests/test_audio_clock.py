@@ -34,6 +34,14 @@ def test_out_of_support_clock_rejected(point: float) -> None:
         clock.source_time(point)
 
 
+def test_millisecond_rounded_end_is_the_last_decoded_sample() -> None:
+    clock = AudioFrameClock((0,), (300,), 10000, Fraction(1, 10000))
+    # Half a millisecond of clock quantization names the decode's own end, not a later one.
+    assert clock.source_time(0.0305) == clock.source_time(0.03)
+    with pytest.raises(ValueError):
+        clock.source_time(0.0306)
+
+
 def test_projection_retains_unresolved_points_and_original_provenance() -> None:
     clock = AudioFrameClock((50, 150, 400), (100, 100, 100), 10000, Fraction(1, 10000))
     groups = (
