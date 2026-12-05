@@ -979,6 +979,18 @@ struct TranscriptRootView: View {
         .help(session.isPlaying ? "Space: 一時停止" : "Space: 再生")
         .accessibilityLabel(session.transportTitle)
         .accessibilityIdentifier("play-pause")
+        // Reverse playback, beside play/pause: the movie runs backwards at the chosen speed
+        // (user, 2026-12-05).
+        Button {
+            session.toggleReversePlayback()
+        } label: {
+            iconLabel(
+                "逆再生", systemImage: session.playsBackwards ? "backward.fill" : "forward.fill")
+        }
+        .buttonStyle(.borderless)
+        .help(session.playsBackwards ? "逆再生をやめる" : "逆再生する")
+        .accessibilityLabel("逆再生")
+        .accessibilityIdentifier("reverse-playback")
         Button {
             session.skip(by: -10)
         } label: {

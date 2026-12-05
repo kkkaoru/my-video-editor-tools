@@ -140,7 +140,7 @@ final class PlaybackSession {
         didSet {
             player.defaultRate = playbackSpeed.rawValue
             if player.rate != 0 {
-                player.rate = playbackSpeed.rawValue
+                player.rate = transportRate
             }
         }
     }
@@ -195,6 +195,16 @@ final class PlaybackSession {
     /// Whether the movie is running: kept by the player's own status, so the transport's
     /// play/pause button shows what is happening rather than what was last asked for.
     private(set) var isPlaying = false
+    /// Reverse playback: the movie runs backwards at the chosen speed (user, 2026-12-05).
+    private(set) var playsBackwards = false
+    /// The rate the transport plays at: negative while it runs backwards.
+    /// shortcut: AVPlayer only runs backwards for an item that supports it, and a delivery's
+    /// separated layers may not; upgrade by falling back to stepped seeks if that shows up.
+    var transportRate: Float { playsBackwards ? -playbackSpeed.rawValue : playbackSpeed.rawValue }
+    /// A seek asked for while another is in flight, applied when that one lands, so repeated
+    /// seeks stay consecutive instead of queueing behind each other (user, 2026-12-05).
+    @ObservationIgnored private var queuedSeek: Double?
+    @ObservationIgnored private var seekInFlight = false
 
     /// What the transport's play/pause button says, so the button and the check that reads it
     /// name the same thing (user, 2026-12-02).
@@ -1042,8 +1052,14 @@ final class PlaybackSession {
             player.pause()
         } else {
             player.play()
-            player.rate = playbackSpeed.rawValue
+            player.rate = transportRate
         }
+    }
+
+    /// Runs the movie backwards, or forwards again (user, 2026-12-05).
+    func toggleReversePlayback() {
+        playsBackwards.toggle()
+        if isPlaying { player.rate = transportRate }
     }
 
     /// Whether `event` is a Space that should play or pause: a bare space with no text field
@@ -1071,12 +1087,30 @@ final class PlaybackSession {
     /// Seeks to `seconds` exactly, remembering the target until the player gets there.
     private func exactSeek(to seconds: Double) {
         seekingTo = seconds
+        guard !seekInFlight else {
+            queuedSeek = seconds
+            return
+        }
+        issueSeek(to: seconds)
+    }
+
+    /// Seeks, then applies the position asked for while it was in flight, so consecutive seeks
+    /// (a dragged slider) issue one at a time and the last one wins (user, 2026-12-05).
+    private func issueSeek(to seconds: Double) {
+        seekInFlight = true
         player.seek(
             to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: .zero,
             toleranceAfter: .zero
         ) { [weak self] _ in
             Task { @MainActor in
-                if self?.seekingTo == seconds { self?.seekingTo = nil }
+                guard let self else { return }
+                self.seekInFlight = false
+                if self.seekingTo == seconds { self.seekingTo = nil }
+                if let next = self.queuedSeek {
+                    self.queuedSeek = nil
+                    self.seekingTo = next
+                    self.issueSeek(to: next)
+                }
             }
         }
     }
@@ -1095,6 +1129,7 @@ final class PlaybackSession {
         pendingResume = nil
         exactSeek(to: clamped)
         player.play()
+        player.rate = transportRate
         // A plain seek is not a clip sequence: the BGM follows the movie's time again.
         videoBGM.endSequence()
         updateCue(at: clamped)
