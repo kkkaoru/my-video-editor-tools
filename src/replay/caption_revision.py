@@ -518,7 +518,7 @@ def timed_to_onsets(
         own = onset_frames(title)
         moved = [placed.get((index, slot), frame) for slot, frame in enumerate(own)]
         title["graphemeFrames"] = _filled(graphemes(str(title["text"])), moved)
-    return _fitted(shown, frames)
+    return _fitted(shown, frames, rate)
 
 
 def _onset_places(
@@ -543,10 +543,14 @@ def _onset_places(
     for tag, left, right, low, _high in matcher.get_opcodes():
         if tag != "equal":
             continue
+        # The alignment itself is the evidence: a run of two or more characters matched in order
+        # cannot be a different saying, so its onsets win however far the paging clock was off.
+        # A single matched character keeps the reach guard, which is what rejects a stray one.
+        trusted = right - left >= 2
         for step in range(right - left):
             index, slot, _, frame = slots[left + step]
             onset = round(times[low + step] * rate)
-            if abs(onset - frame) <= limit:
+            if trusted or abs(onset - frame) <= limit:
                 places[(index, slot)] = onset
     return places
 
@@ -563,22 +567,38 @@ def _filled(marks: Sequence[str], frames: list[int]) -> list[int]:
     return filled
 
 
-def _fitted(titles: list[dict[str, object]], frames: int) -> list[dict[str, object]]:
-    """Titles in order, each grapheme inside its title, none overlapping the next."""
+def _fitted(titles: list[dict[str, object]], frames: int, rate: int) -> list[dict[str, object]]:
+    """Titles in order, each grapheme inside its title, none overlapping the next.
+
+    The last grapheme leaves the reveal tail fully visible, as the parts' reveals do: an onset on
+    the page's last frame shows the whole text for a single frame. A tail that does not fit before
+    the next page's first onset ends this page later, in the silence, instead of pulling the reveal
+    earlier: no character is shown before the onset measured for it.
+    """
+    tail = math.ceil(caption_display_hold.REVEAL_TAIL * rate)
+    following = [min(onset_frames(title)) for title in titles[1:]] + [frames]
     previous_end = 0
-    for title in titles:
+    for index, title in enumerate(titles):
         own = onset_frames(title)
         measured = min(own)
         if measured < previous_end:
-            _close_previous(titles, title, measured)
-            previous_end = measured
+            previous_end = _close_previous(titles, title, measured)
         start = min(max(measured, previous_end), frames - 2)
         shifted = [max(frame, start) for frame in own]
         monotonic: list[int] = []
         for frame in shifted:
             monotonic.append(frame if not monotonic else max(frame, monotonic[-1]))
         end = min(max(int(str(title["endFrame"])), monotonic[-1] + 1, start + 1), frames)
-        title["graphemeFrames"] = [min(frame, end - 1) for frame in monotonic]
+        if following[index] > monotonic[-1] + 1:  # the tail fits in the silence, not in the reveal
+            end = max(end, min(monotonic[-1] + tail + 1, following[index], frames))
+        title["graphemeFrames"] = [
+            min(max(frame, onset), end - 1)
+            for frame, onset in zip(
+                caption_display_hold.reveal_tail(monotonic, start, end, rate),
+                monotonic,
+                strict=True,
+            )
+        ]
         title["startFrame"] = start
         title["endFrame"] = end
         previous_end = end
@@ -587,12 +607,12 @@ def _fitted(titles: list[dict[str, object]], frames: int) -> list[dict[str, obje
         start = int(str(title["startFrame"]))
         if start >= int(str(previous["endFrame"])):
             continue
-        if start > int(str(previous["startFrame"])):
-            previous["endFrame"] = start
-            previous["graphemeFrames"] = [min(frame, start - 1) for frame in onset_frames(previous)]
-            continue
-        start = int(str(previous["endFrame"]))
+        # Two pages cross: the page that has not started yet waits. A grapheme is never moved
+        # before the onset measured for it (11/2: the old clamp here and in ``_close_previous``
+        # put 1,645 of 3,987 graphemes more than 2 frames early, 43 more than 15, one 1.97 s).
+        start = max(int(str(previous["endFrame"])), onset_frames(previous)[-1] + 1)
         end = max(int(str(title["endFrame"])), start + 1)
+        previous["endFrame"] = start
         title["startFrame"] = start
         title["endFrame"] = min(end, frames)
         title["graphemeFrames"] = [
@@ -601,14 +621,19 @@ def _fitted(titles: list[dict[str, object]], frames: int) -> list[dict[str, obje
     return titles
 
 
-def _close_previous(titles: Sequence[dict[str, object]], title: dict[str, object], at: int) -> None:
-    """End the title before ``title`` at ``at`` when that still leaves it a frame."""
+def _close_previous(titles: Sequence[dict[str, object]], title: dict[str, object], at: int) -> int:
+    """End the page before ``title`` at ``at`` and return that end.
+
+    The end moves to the page's own last onset, never the onsets to the end: a page keeps the
+    measured clock of its words, and the page that follows waits for it.
+    """
     index = titles.index(title)
     if index == 0 or at <= int(str(titles[index - 1]["startFrame"])):
-        return
+        return at
     previous = titles[index - 1]
-    previous["endFrame"] = at
-    previous["graphemeFrames"] = [min(frame, at - 1) for frame in onset_frames(previous)]
+    end = max(at, onset_frames(previous)[-1] + 1)
+    previous["endFrame"] = end
+    return end
 
 
 def voice_aligned(

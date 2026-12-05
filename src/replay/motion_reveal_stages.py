@@ -35,7 +35,7 @@ from pathlib import Path
 
 import regex
 
-from replay.caption_display_hold import held_frames
+from replay.caption_display_hold import held_frames, reveal_tail
 from replay.caption_style_defaults import MOTION_ENTRANCE
 from replay.core import ReplayError
 from replay.motion_caption import (
@@ -201,7 +201,9 @@ def onset_frames(
             if tokens is None
             else spoken_frames(new, stage, tokens, rate=rate, offset=offset)
         )
-    return frames
+    if tokens is None:
+        return frames
+    return reveal_tail(frames, chain[0].start, chain[-1].end, rate)
 
 
 def reveal(

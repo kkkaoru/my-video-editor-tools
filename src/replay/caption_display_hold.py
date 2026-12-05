@@ -37,6 +37,7 @@ Sources:
 minimum duration, and nothing stays longer than that after its speech.
 """
 
+import math
 from collections.abc import Sequence
 from fractions import Fraction
 
@@ -48,6 +49,9 @@ LINGER = Fraction(1, 2)
 MAX_LINGER = MIN_DISPLAY
 CHAIN_GAP = Fraction(1, 2)
 MIN_GAP_FRAMES = 2
+# The finished text stays fully visible this long before its page ends (``caption_readability``'s
+# FLASH: under it a title is a flash), at most a third of a page too short for that.
+REVEAL_TAIL = Fraction(3, 10)
 
 
 def characters(text: str) -> int:
@@ -89,3 +93,27 @@ def held_frames(captions: Sequence[tuple[str, int, int]], *, rate: int, limit: i
         )  # fmt: skip
         ends.append(max(end, int(held * rate)))
     return ends
+
+
+def reveal_tail(frames: list[int], first: int, end: int, rate: int) -> list[int]:
+    """The onsets, compressed so the finished text stays visible before the page ends.
+
+    Speech-timed onsets reach the page's last frame while paging starts the next page within a
+    frame or two, so the whole text was on screen for one frame in 365 of 1,652 titles (11/3).
+    The reveal keeps its shape and finishes ``REVEAL_TAIL`` early instead; a page shorter than two
+    tails keeps its speech onsets, since no tail would be readable there.
+    """
+    if not frames:
+        return frames
+    full = math.ceil(REVEAL_TAIL * rate)
+    if end - first <= 2 * full:
+        return frames
+    tail = min(full, max((end - first) // 3, 1))
+    limit = max(end - 1 - tail, first)
+    span = frames[-1] - frames[0]
+    if frames[-1] <= limit or span <= 0:
+        return frames
+    room = limit - frames[0]
+    if room <= 0:
+        return [frames[0]] * len(frames)
+    return [frames[0] + round((frame - frames[0]) * room / span) for frame in frames]

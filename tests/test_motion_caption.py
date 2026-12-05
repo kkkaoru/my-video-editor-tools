@@ -1593,6 +1593,39 @@ def test_each_grapheme_appears_on_its_spoken_onset_frame() -> None:
     )
 
 
+def test_the_finished_text_stays_visible_before_the_page_ends() -> None:
+    # Speech fills the page and the next page starts a frame later, so the last grapheme used to
+    # appear on the page's last frame and the whole text showed for one frame (11/3: 365/1,652).
+    chain = [reveal_stage("あいうえおかきくけこ", 0, 60)]
+    tokens = spoken(
+        *[(mark, index / 5, (index + 1) / 5) for index, mark in enumerate("あいうえおかきくけこ")]
+    )
+    frames = motion_reveal_stages.onset_frames(chain, 30, tokens)
+    assert frames[-1] == 60 - 1 - 9
+    assert frames[0] == 0
+    assert frames == sorted(frames)
+    assert len(set(frames)) == len(frames)
+
+
+def test_a_page_too_short_for_a_tail_keeps_its_speech_onsets() -> None:
+    chain = [reveal_stage("あい", 0, 6)]
+    tokens = spoken(("あ", 0.0, 0.1), ("い", 0.15, 0.2))
+    # Six frames cannot hold both the reveal and a readable tail, so the onsets stay as spoken.
+    assert motion_reveal_stages.onset_frames(chain, 30, tokens) == [0, 4]
+
+
+def test_a_reveal_that_already_finishes_early_keeps_its_speech_onsets() -> None:
+    chain = [reveal_stage("あい", 0, 30)]
+    tokens = spoken(("あ", 0.0, 0.1), ("い", 0.1, 0.2))
+    assert motion_reveal_stages.onset_frames(chain, 30, tokens) == [0, 3]
+
+
+def test_a_one_frame_page_keeps_one_onset_without_failing() -> None:
+    chain = [reveal_stage("あ", 0, 1)]
+    tokens = spoken(("あ", 0.0, 0.1))
+    assert motion_reveal_stages.onset_frames(chain, 30, tokens) == [0]
+
+
 def test_a_measured_onset_after_the_stage_start_shows_nothing_until_it_is_voiced() -> None:
     chain = [reveal_stage("あい", 0, 30)]
     # Recognized at 0.0 s (the anchor paging used), voiced at 0.2 s and 0.5 s.

@@ -938,3 +938,68 @@ def test_graphemes_move_onto_the_measured_onset_and_keep_their_order() -> None:
     assert moved[1]["startFrame"] == 48
     assert int(str(moved[0]["endFrame"])) <= int(str(moved[1]["startFrame"]))
     caption_plan.validate(plan(*moved, frames=300))
+
+
+def test_the_plan_keeps_the_reveal_tail_visible_before_the_page_ends() -> None:
+    """A page whose onsets reach its last frame flashes its text, as the parts' reveals do not."""
+    page = title(
+        "ね、あーもう本当に。",
+        3609,
+        3666,
+        [3609, 3614, 3616, 3626, 3626, 3629, 3645, 3651, 3658, 3665],
+    )
+    fitted = caption_revision._fitted([page], 4000, 30)
+    onsets = [int(str(frame)) for frame in caption_plan.rows_of(fitted[0]["graphemeFrames"])]
+    assert int(str(fitted[0]["endFrame"])) - onsets[-1] >= 9
+
+
+def test_a_page_whose_words_run_past_the_next_keeps_them_and_the_next_waits() -> None:
+    """Two pages whose measured onsets cross: no character moves before its own onset.
+
+    The old fit ended the first page at the second page's first onset and pulled every grapheme
+    of the first page in front of it, which is what showed a cue's text before it was spoken.
+    """
+    first = title("ただいま", 0, 40, [0, 1, 2, 3])
+    second = title("帰り", 40, 80, [40, 45])
+    tokens = [
+        {"text": "た", "start": 1.0},
+        {"text": "だ", "start": 1.1},
+        {"text": "い", "start": 1.2},
+        {"text": "ま", "start": 1.4},
+        {"text": "帰", "start": 1.35},
+        {"text": "り", "start": 1.5},
+    ]
+    moved = caption_revision.timed_to_onsets([first, second], tokens, rate=30, frames=300)
+    assert moved[0]["graphemeFrames"] == [30, 33, 36, 42]
+    assert int(str(moved[0]["endFrame"])) == 43
+    assert int(str(moved[1]["startFrame"])) == 43
+    assert moved[1]["graphemeFrames"] == [43, 45]
+    caption_plan.validate(plan(*moved, frames=300))
+
+
+def test_a_run_of_matched_characters_wins_over_a_far_paging_clock() -> None:
+    """The alignment is the evidence: a page's paging frames can be seconds off its onsets.
+
+    c0004 title 106 kept six graphemes on one paging frame (6309) while the onsets had 6359, 6361,
+    6364 and 6368, because the reach guard rejected every measured onset further than 2.5 s from
+    the paging clock. A run of two or more characters matched in order cannot be another saying.
+    """
+    page = title("あいうえお", 0, 200, [0, 0, 0, 0, 0])
+    tokens = [
+        {"text": "あ", "start": 5.0},
+        {"text": "い", "start": 5.1},
+        {"text": "う", "start": 5.2},
+        {"text": "え", "start": 5.3},
+        {"text": "お", "start": 5.4},
+    ]
+    moved = caption_revision.timed_to_onsets([page], tokens, rate=30, frames=400)
+    assert moved[0]["graphemeFrames"] == [150, 153, 156, 159, 162]
+
+
+def test_one_matched_character_far_from_its_paging_frame_keeps_that_frame() -> None:
+    """A single matched character is no evidence of position, so the reach guard rejects it."""
+    page = title("あ", 0, 200, [0])
+    moved = caption_revision.timed_to_onsets(
+        [page], [{"text": "あ", "start": 5.0}], rate=30, frames=400
+    )
+    assert moved[0]["graphemeFrames"] == [0]
