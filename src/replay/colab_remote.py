@@ -75,6 +75,12 @@ def ssh_block(*, alias: str, session: str, colab: Path) -> str:
             "    UserKnownHostsFile /dev/null",
             "    LogLevel ERROR",
             "    ServerAliveInterval 30",
+            # The Colab proxy serves one client per runtime: a second `colab ssh` is refused
+            # (HTTP 429), which killed every concurrent STTN stream but one (2026-12-06). All
+            # sessions share one master connection instead.
+            "    ControlMaster auto",
+            "    ControlPath ~/.ssh/replay-control-%C",
+            "    ControlPersist 60",
             f"    ProxyCommand {colab} ssh --proxy-mode -s {session}",
             f"# <<< replay-colab-remote {alias} <<<",
         ]

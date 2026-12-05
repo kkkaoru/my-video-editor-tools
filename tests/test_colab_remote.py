@@ -145,6 +145,9 @@ def test_ssh_config_block_is_idempotent_and_preserves_other_hosts(tmp_path: Path
     first = cfg.read_text(encoding="utf-8")
     assert "Host existing" in first
     assert "ProxyCommand /usr/local/bin/colab ssh --proxy-mode -s replay-gpu" in first
+    # One proxy client per runtime: every session multiplexes through one master connection.
+    assert "ControlMaster auto" in first
+    assert "ControlPath ~/.ssh/replay-control-%C" in first
     assert (cfg.stat().st_mode & 0o777) == 0o600
 
     # Updating the same alias replaces the block without duplicating it.

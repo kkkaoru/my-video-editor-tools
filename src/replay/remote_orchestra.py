@@ -27,10 +27,14 @@ LOCAL = "mac"
 DEFAULT_SETTINGS = Path("edits/work/remote-orchestra/settings.json")
 MAX_CAPACITY = 5
 # A Colab runtime runs one chunk: its ssh tunnel is exclusive.
-COLAB_CAPACITY = 1
+# A Colab runtime shares one multiplexed ssh connection (ControlMaster), so it can carry more
+# than one chunk; each STTN worker needs about VRAM_PER_WORKER_GIB of the GPU.
+# Three, not two: an L4 carrying two chunks measured 69% GPU busy (19/30 samples above 80%) at
+# 14.0 GiB of 23.0 GiB used, so a third chunk fits the card and fills the idle third (2026-12-06).
+COLAB_CAPACITY = 3
 # Per-worker footprint measured on my-win (one STTN process: 1.1 GiB private) plus workspace;
 # 70% of a host's free memory may be used, at most MAX_CAPACITY workers per host.
-VRAM_PER_WORKER_GIB = 2.5
+VRAM_PER_WORKER_GIB = 2.5  # my-win; an L4 chunk measured 6.8 GiB, which the cap above covers
 RAM_PER_WORKER_GIB = 2.0
 HEADROOM_FRACTION = 0.70
 CPU_HIGH_WATER = 85.0
@@ -133,10 +137,9 @@ def refresh_host_capacity(host: str, *, now: float | None = None) -> int | None:
         return None
     _LAST_PROBED[host] = current
     if remote.is_linux(host):
-        # A Colab runtime serves one chunk at a time: `colab ssh` is an exclusive tunnel (a
-        # second concurrent session is refused with HTTP 429), and probing over ssh fails while
-        # a chunk holds it. Capacity is therefore a constant here, and more Colab throughput
-        # comes from more runtimes (`colab_remote scale`), not from more streams.
+        # A Colab runtime's capacity is a constant: probing over ssh competes with the chunk
+        # streams for the same tunnel. Two streams fit an L4's 24 GiB with VRAM_PER_WORKER_GIB
+        # each; more Colab throughput still comes from more runtimes (`colab_remote scale`).
         set_capacity(host, COLAB_CAPACITY)
         return COLAB_CAPACITY
     ps = (

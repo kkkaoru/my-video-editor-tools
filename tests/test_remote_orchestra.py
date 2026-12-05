@@ -86,9 +86,9 @@ def test_safe_capacity_respects_vram_ram_cpu_and_cap(
         "run",
         lambda *_a, **_k: type("R", (), {"returncode": 0, "stdout": "22.10,45.00,12.0\n"})(),
     )
-    # A Colab runtime is one exclusive ssh tunnel, so its capacity is a constant 1.
-    assert remote_orchestra.refresh_host_capacity("colab-replay", now=200.0) == 1
-    assert (tmp_path / "remote-colab-replay" / "settings.json").read_text() == '{"capacity": 1}\n'
+    # A Colab runtime's capacity is a constant: its tunnel is multiplexed, so three streams fit.
+    assert remote_orchestra.refresh_host_capacity("colab-replay", now=200.0) == 3
+    assert (tmp_path / "remote-colab-replay" / "settings.json").read_text() == '{"capacity": 3}\n'
 
 
 def test_cli_sets_order_and_reports_status(
