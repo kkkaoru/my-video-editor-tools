@@ -84,8 +84,9 @@ def load_order(
     env = os.environ if environ is None else environ
     raw_env = env.get(remote.ENV, "").strip()
     if raw_env:
-        parts = [part.strip() for part in raw_env.split(",") if part.strip()]
-        return validated_order(parts)
+        return validated_order(
+            tuple(normalize(part.strip()) for part in raw_env.split(",") if part.strip())
+        )
     target = settings_path() if path is None else path
     if not target.is_file():
         return (LOCAL,)
@@ -93,7 +94,7 @@ def load_order(
     raw = data.get("order")
     if not isinstance(raw, list) or any(not isinstance(item, str) for item in raw):
         raise ReplayError(f"Invalid backend order in {target}.")
-    return validated_order([str(item) for item in raw])
+    return validated_order(tuple(normalize(str(item)) for item in raw))
 
 
 def save_order(items: Sequence[str], *, path: Path | None = None) -> tuple[str, ...]:
