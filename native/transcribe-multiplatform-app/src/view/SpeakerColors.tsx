@@ -13,6 +13,7 @@ import { useMessages } from "../i18n/use-messages.ts";
 import type { FrameSize } from "../layout/preview-layout.ts";
 import { contrastRatio, meetsAa } from "../styling/contrast.ts";
 import { ColorPicker } from "./ColorPicker.tsx";
+import { FontCombobox } from "./FontField.tsx";
 import { FormatLimit } from "./FormatLimit.tsx";
 import { LayerAdjust, whenPresent } from "./fields.tsx";
 import { LayeredText } from "./LayeredText.tsx";
@@ -25,6 +26,7 @@ export interface SpeakerColorsProps {
   openSlot: number | null;
   onOpenSlotChange: (slot: number | null) => void;
   onChange: (palette: SpeakerColor[]) => void;
+  onFailure: (error: unknown) => void;
 }
 
 const BACKING_ON: string = "on";
@@ -75,11 +77,14 @@ function ChoiceRow({ label, value, choices, onChange }: ChoiceRowProps): VNode {
 interface TypeSectionProps {
   name: string;
   color: SpeakerColor;
+  /** The look's family, used the moment a speaker stops following it. */
+  fontFamily: string;
   onChange: (color: SpeakerColor) => void;
+  onFailure: (error: unknown) => void;
 }
 
 /** A speaker's own font family and size, and their own plate, each able to follow the look instead. */
-function TypeSection({ name, color, onChange }: TypeSectionProps): VNode {
+function TypeSection({ name, color, fontFamily, onChange, onFailure }: TypeSectionProps): VNode {
   const messages: Messages = useMessages();
   const backing: Backing | null = color.backing;
   const plate: Backing = backing ?? DEFAULT_BACKING;
@@ -93,18 +98,18 @@ function TypeSection({ name, color, onChange }: TypeSectionProps): VNode {
           { value: OWN, label: messages.fontFamily },
         ]}
         onChange={(choice: string): void =>
-          onChange({ ...color, font_family: choice === FOLLOW ? null : (color.font_family ?? "") })
+          onChange({
+            ...color,
+            font_family: choice === FOLLOW ? null : (color.font_family ?? fontFamily),
+          })
         }
       />
       {color.font_family === null ? null : (
-        <input
-          type="text"
-          aria-label={`${name}: ${messages.fontFamily}`}
-          className="h-9 rounded-md border border-input bg-transparent px-3 text-sm"
-          value={color.font_family}
-          onChange={(event: Event): void =>
-            onChange({ ...color, font_family: (event.target as HTMLInputElement).value })
-          }
+        <FontCombobox
+          label={`${name}: ${messages.fontFamily}`}
+          value={color.font_family === "" ? fontFamily : color.font_family}
+          onChange={(family: string): void => onChange({ ...color, font_family: family })}
+          onFailure={onFailure}
         />
       )}
       <ChoiceRow
@@ -198,6 +203,7 @@ interface SlotProps {
   name: string;
   fontFamily: string;
   onChange: (color: SpeakerColor) => void;
+  onFailure: (error: unknown) => void;
 }
 
 interface LayerRowProps {
@@ -286,7 +292,7 @@ const LayerRow = ({ label, picker, adjust }: LayerRowProps): VNode => (
   </div>
 );
 
-function SpeakerSlot({ slot, color, name, fontFamily, onChange }: SlotProps): VNode {
+function SpeakerSlot({ slot, color, name, fontFamily, onChange, onFailure }: SlotProps): VNode {
   const messages: Messages = useMessages();
   const ratio: number = contrastRatio(color.fill, color.outline);
   const noShadow: boolean = color.shadow === null;
@@ -486,7 +492,13 @@ function SpeakerSlot({ slot, color, name, fontFamily, onChange }: SlotProps): VN
             />
           </CollapsibleContent>
         </Collapsible>
-        <TypeSection name={name} color={color} onChange={onChange} />
+        <TypeSection
+          name={name}
+          color={color}
+          fontFamily={fontFamily}
+          onChange={onChange}
+          onFailure={onFailure}
+        />
       </AccordionPanel>
       {meetsAa(ratio) ? null : (
         <Alert className="mb-4">{format(messages.contrastWarning, { name, ratio: ratio.toFixed(1) })}</Alert>
@@ -502,6 +514,7 @@ export function SpeakerColors({
   openSlot,
   onOpenSlotChange,
   onChange,
+  onFailure,
 }: SpeakerColorsProps): VNode {
   const messages: Messages = useMessages();
   return (
@@ -527,6 +540,7 @@ export function SpeakerColors({
                 color={color}
                 name={format(messages.speakerName, { number: index + 1 })}
                 fontFamily={fontFamily}
+                onFailure={onFailure}
                 onChange={(next: SpeakerColor): void =>
                   onChange(
                     palette.map(

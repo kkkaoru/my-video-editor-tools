@@ -24,6 +24,7 @@ const SPEAKER_TWO: SpeakerColor = { ...SPEAKER_ONE, fill: "#333333", rim: null, 
 interface Shown {
   onChange: Mock<(palette: SpeakerColor[]) => void>;
   onOpenSlotChange: Mock<(slot: number | null) => void>;
+  onFailure: Mock<(error: unknown) => void>;
 }
 
 interface ShowOptions {
@@ -33,7 +34,7 @@ interface ShowOptions {
 }
 
 function show({ palette, openSlot, subtitleFormat }: ShowOptions): Shown {
-  const shown: Shown = { onChange: vi.fn(), onOpenSlotChange: vi.fn() };
+  const shown: Shown = { onChange: vi.fn(), onOpenSlotChange: vi.fn(), onFailure: vi.fn() };
   render(
     <main>
       <SpeakerColors
@@ -43,6 +44,7 @@ function show({ palette, openSlot, subtitleFormat }: ShowOptions): Shown {
         openSlot={openSlot}
         onOpenSlotChange={shown.onOpenSlotChange}
         onChange={shown.onChange}
+        onFailure={shown.onFailure}
       />
     </main>,
   );
@@ -385,9 +387,9 @@ it("gives one speaker a plate of its own", () => {
   // A speaker that followed the look takes the default size the first time it is given its own.
   fireEvent.click(screen.getByRole("button", { name: "Text size (percent of the short edge)" }));
   expect(onChange.mock.lastCall?.[0][0]?.font_ratio).not.toBe(null);
-  // The same for its own font, which starts from an empty family.
+  // The same for its own font, which starts from the family the look uses, never an empty one.
   fireEvent.click(screen.getByRole("button", { name: "Font family" }));
-  expect(onChange.mock.lastCall?.[0][0]?.font_family).toBe("");
+  expect(onChange.mock.lastCall?.[0][0]?.font_family).toBe("Test Font");
 });
 
 it("gives one speaker its own font and size, and shows a plate that is off", () => {
@@ -405,10 +407,8 @@ it("gives one speaker its own font and size, and shows a plate that is off", () 
     subtitleFormat: "drt",
   });
   expect(screen.getByRole("button", { name: "Off" }).getAttribute("aria-pressed")).toBe("true");
-  fireEvent.input(screen.getByRole("textbox", { name: "Speaker 1: Font family" }), {
-    target: { value: "Mono" },
-  });
-  expect(onChange.mock.lastCall?.[0][0]?.font_family).toBe("Mono");
+  // The speaker's own family is chosen from the same searchable list the look's field offers.
+  expect(screen.getByRole("combobox", { name: "Speaker 1: Font family" }).textContent).toContain("Serif");
   typeInto("Speaker 1: Text size (percent of the short edge)", "7");
   expect(onChange.mock.lastCall?.[0][0]?.font_ratio).not.toBe(0.05);
 });

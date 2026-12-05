@@ -284,6 +284,7 @@ export function StylePane({ store, settings, profiles, faceOptions }: StylePaneP
             openSlot={openSlot}
             onOpenSlotChange={setOpenSlot}
             onChange={(palette: SpeakerColor[]): void => update({ palette })}
+            onFailure={(error: unknown): void => reportFailure(store.setState, error)}
           />
           <Card>
             <CardHeader>

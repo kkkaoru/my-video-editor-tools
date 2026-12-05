@@ -1,4 +1,5 @@
-// Runs with bun: picks the one font family every speaker's captions use, from those installed here.
+// Runs with bun: picks a font family from those installed here, searchable because a computer can
+// have thousands; the look's field and each speaker's own field use the same picker.
 import type { VNode } from "preact";
 import { useMemo, useState } from "preact/hooks";
 import {
@@ -16,6 +17,13 @@ import { fontFamilies } from "../backend/backend.ts";
 import { format, type Messages } from "../i18n/messages.ts";
 import { useMessages } from "../i18n/use-messages.ts";
 import { whenPresent } from "./fields.tsx";
+
+export interface FontComboboxProps {
+  label: string;
+  value: string;
+  onChange: (family: string) => void;
+  onFailure: (error: unknown) => void;
+}
 
 export interface FontFieldProps {
   value: string;
@@ -36,7 +44,8 @@ export const familyChoices = (fonts: string[] | null, value: string): string[] =
   return installed.includes(value) ? installed : [value, ...installed];
 };
 
-export function FontField({ value, onChange, onFailure }: FontFieldProps): VNode {
+/** The picker alone, so a speaker's own family is chosen the same way as the look's. */
+export function FontCombobox({ label, value, onChange, onFailure }: FontComboboxProps): VNode {
   const messages: Messages = useMessages();
   const [fonts, setFonts] = useState<string[] | null>(null);
   const choices: string[] = useMemo((): string[] => familyChoices(fonts, value), [fonts, value]);
@@ -47,8 +56,7 @@ export function FontField({ value, onChange, onFailure }: FontFieldProps): VNode
     }
   };
   return (
-    <div className="grid grid-cols-1 gap-2">
-      <span className="text-sm font-medium">{messages.fontFamily}</span>
+    <>
       <Combobox
         items={choices}
         value={value}
@@ -57,10 +65,10 @@ export function FontField({ value, onChange, onFailure }: FontFieldProps): VNode
         onOpenChange={loadFonts}
         onValueChange={(next: string | null): void => whenPresent(next, onChange)}
       >
-        <ComboboxTrigger aria-label={messages.fontFamily}>
+        <ComboboxTrigger aria-label={label}>
           <ComboboxValue />
         </ComboboxTrigger>
-        <ComboboxContent aria-label={messages.fontFamily}>
+        <ComboboxContent aria-label={label}>
           <ComboboxInput aria-label={messages.fontSearch} />
           {fonts === null ? <ComboboxStatus>{messages.fontLoading}</ComboboxStatus> : null}
           <ComboboxEmpty>{messages.fontNoMatch}</ComboboxEmpty>
@@ -73,10 +81,20 @@ export function FontField({ value, onChange, onFailure }: FontFieldProps): VNode
           </ComboboxList>
         </ComboboxContent>
       </Combobox>
-      <p className="text-muted-foreground">{messages.fontHint}</p>
       {fonts === null || fonts.includes(value) ? null : (
         <p className="text-muted-foreground">{format(messages.fontNotInstalled, { font: value })}</p>
       )}
+    </>
+  );
+}
+
+export function FontField({ value, onChange, onFailure }: FontFieldProps): VNode {
+  const messages: Messages = useMessages();
+  return (
+    <div className="grid grid-cols-1 gap-2">
+      <span className="text-sm font-medium">{messages.fontFamily}</span>
+      <FontCombobox label={messages.fontFamily} value={value} onChange={onChange} onFailure={onFailure} />
+      <p className="text-muted-foreground">{messages.fontHint}</p>
     </div>
   );
 }
