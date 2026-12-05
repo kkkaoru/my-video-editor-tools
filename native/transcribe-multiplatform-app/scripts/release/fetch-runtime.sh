@@ -21,13 +21,14 @@ VOICE_MODEL_SHA256=2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6
 MY_FFMPEG_TAG=n8.0.1-2
 MY_FFMPEG_MAC_SHA256=b4896f6bc6a2f1e8aa4e86c60066bfeda880d0e6abdc2edd0ddbc24072b3c896
 MY_FFMPEG_WIN_SHA256=3e6b6cb550204a0b765c7b7f7261f7fe15e16907f69787295304791c12c7158b
-ONNXRUNTIME_VERSION=1.31.1
 # microsoft/onnxruntime serves no release assets any more (the repo itself answers 404), so the macOS
 # library comes from the pinned PyPI wheel, which ships the same dylib, licence and third-party notices.
 ONNXRUNTIME_MAC_VERSION=1.32.0
 ONNXRUNTIME_MAC_WHEEL_URL=https://files.pythonhosted.org/packages/6f/a4/480cd367bc135dd9951c89d461cc6af6be9302cd2ce91e231f6cb0e7ee1b/onnxruntime-1.32.0-cp312-cp312-macosx_14_0_arm64.whl
 ONNXRUNTIME_MAC_WHEEL_SHA256=d52510bbbcc880c13b826f7d75cdf33ac5cf0bb864d960000fc29ce73f0cb83e
-ONNXRUNTIME_WIN_SHA256=5869e26bb25314375f2d5ef1877e3ea06b1543d6c710e6e4a1ec2f7177ab4b2c
+# The Windows release asset answers 404 as well, so the same wheel route serves Windows.
+ONNXRUNTIME_WIN_WHEEL_URL=https://files.pythonhosted.org/packages/45/b2/793b4051d8dc6acb379ead9b72050f0ffa283ca49a6904add2e218b83e2e/onnxruntime-1.31.1-cp312-cp312-win_amd64.whl
+ONNXRUNTIME_WIN_WHEEL_SHA256=ae8a9a351efda685cc59a66226cdefaa37a126c1d66872ca23a2de9425326130
 VULKAN_LOADER_DEF_TAG="vulkan-sdk-1.4.335.0"
 VULKAN_LOADER_DEF_SHA256=9ba339b7f5ee2df28487698a6840ecf095fac58b415c2c89ad9f161e9d316378
 mkdir -p "$runtime" "$work"
@@ -230,10 +231,6 @@ vc_runtime_into() { # folder
   find "$runtime/nemo" \( -name 'vcruntime140*.dll' -o -name 'msvcp140*.dll' -o -name 'vcomp140.dll' \) -exec cp {} "$1/" \;
 }
 
-onnxruntime_url() { # asset
-  echo "https://github.com/microsoft/onnxruntime/releases/download/v$ONNXRUNTIME_VERSION/$1"
-}
-
 # ONNX Runtime for MossFormer2, on the CPU; the app loads the library at run time.
 mac_onnxruntime() {
   fetch "$ONNXRUNTIME_MAC_WHEEL_URL" "$ONNXRUNTIME_MAC_WHEEL_SHA256" "$work/onnxruntime.whl"
@@ -254,11 +251,10 @@ mac_separate_coreml() {
 }
 
 windows_onnxruntime() {
-  local name="onnxruntime-win-x64-$ONNXRUNTIME_VERSION"
-  fetch "$(onnxruntime_url "$name.zip")" "$ONNXRUNTIME_WIN_SHA256" "$work/onnxruntime.zip"
+  fetch "$ONNXRUNTIME_WIN_WHEEL_URL" "$ONNXRUNTIME_WIN_WHEEL_SHA256" "$work/onnxruntime.whl"
   rm -rf "$runtime/onnxruntime" "$work/onnxruntime" && mkdir -p "$runtime/onnxruntime" "$work/onnxruntime"
-  unzip -q -o "$work/onnxruntime.zip" -d "$work/onnxruntime"
-  cp "$work/onnxruntime/$name/lib/onnxruntime.dll" "$work/onnxruntime/$name/LICENSE" "$work/onnxruntime/$name/ThirdPartyNotices.txt" "$runtime/onnxruntime/"
+  unzip -q -o "$work/onnxruntime.whl" -d "$work/onnxruntime"
+  cp "$work/onnxruntime/onnxruntime/capi/onnxruntime.dll" "$work/onnxruntime/onnxruntime/LICENSE" "$work/onnxruntime/onnxruntime/ThirdPartyNotices.txt" "$runtime/onnxruntime/"
   vc_runtime_into "$runtime/onnxruntime"
 }
 
