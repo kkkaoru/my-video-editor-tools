@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from replay import disk_budget, gpu_lease, memory_admission
+from replay import disk_budget, gpu_lease, memory_admission, worker_budget
 from replay import recording_pipeline as pipelines
 from replay import recording_priority as priority
 from replay import recording_queue as queue
@@ -642,10 +642,13 @@ def test_a_failed_lease_order_is_reported_and_the_queue_goes_on(
     )
 
 
-def test_auto_slots_admit_one_ready_recording_per_tick_while_memory_admits(tmp_path: Path) -> None:
+def test_auto_slots_fill_from_the_measured_load_and_memory_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     root = checkout(tmp_path)
     directory = recording(tmp_path, "3")
     started: list[str] = []
+    monkeypatch.setattr(queue, "auto_slots", lambda *, admits: 2 if admits() else 0)
     with execution_lock(directory, "pipeline"):
         rows = queue.tick(
             queue_file(tmp_path, "1", "2", "3", slots="auto"),
@@ -968,3 +971,27 @@ def test_a_step_marked_as_added_after_publication_counts_as_done(tmp_path: Path)
     (steps / "legacy").mkdir()
     (steps / "legacy/clips.json").write_text("{}", encoding="utf-8")
     assert queue.done(pipelines.layout_of("7", defaults(tmp_path), root)) is True
+
+
+def test_auto_slots_follow_the_measured_load() -> None:
+    resources = worker_budget.Resources
+    idle = resources(8, 1.2, 4096.0, 0.0)
+    busy = resources(8, 7.5, 4096.0, 0.0)
+    assert queue.auto_slots(admits=lambda: True, read=lambda: idle) == queue.MAX_SLOTS
+    assert queue.auto_slots(admits=lambda: True, read=lambda: busy) == 1
+    assert queue.auto_slots(admits=lambda: False, read=lambda: idle) == 0
+
+
+def test_an_auto_queue_fills_its_slots_from_the_measured_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = checkout(tmp_path)
+    monkeypatch.setattr(queue, "auto_slots", lambda *, admits: 2)
+    started: list[str] = []
+    queue.tick(
+        queue_file(tmp_path, "1", "3", "2", slots="auto"),
+        defaults(tmp_path),
+        checkout=root,
+        launch=recorder(started),
+    )
+    assert started == ["3", "2"]

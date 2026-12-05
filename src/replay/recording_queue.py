@@ -51,7 +51,7 @@ from collections.abc import Callable, Sequence
 from datetime import datetime
 from pathlib import Path
 
-from replay import disk_budget, gpu_lease, memory_admission
+from replay import disk_budget, gpu_lease, memory_admission, worker_budget
 from replay import recording_pipeline as pipelines
 from replay import recording_priority as priority
 from replay import recording_redo as redo
@@ -283,9 +283,9 @@ def state(
         return "missing", 0
     try:
         pipelines.bind(replay_id, str(defaults["python"]), checkout)
-        broadcast = cached_broadcast(edit_root, checkout)
     except (ReplayError, OSError, subprocess.CalledProcessError):
         return "unbound", 0
+    broadcast = cached_broadcast(edit_root, checkout)
     layout = pipelines.layout_of(replay_id, defaults, checkout)
     if running(layout):
         return "running", broadcast
@@ -404,6 +404,18 @@ def memory_admits() -> bool:
     )
 
 
+def auto_slots(
+    *,
+    admits: Callable[[], bool],
+    read: Callable[[], worker_budget.Resources] = worker_budget.read_resources,
+) -> int:
+    """Pipelines this Mac can carry now: the 1-minute load leaves cores free and memory has room."""
+    if not admits():
+        return 0
+    resources = read()
+    return max(1, min(MAX_SLOTS, resources.cpus - int(resources.load)))
+
+
 def tick(
     queue: Path,
     defaults: dict[str, object],
@@ -438,7 +450,7 @@ def tick(
     running = sum(1 for row in rows if row["state"] == "running")
     free = slots - running
     if slots == AUTO_SLOTS:
-        free = 1 if any(row["state"] == "ready" for row in rows) and admits() else 0
+        free = max(0, auto_slots(admits=admits) - running)
     if free > 0 and (swap_thrashing if thrashing is None else thrashing)():
         free = min(free, 1 - running)
     for row in rows:
