@@ -1034,12 +1034,20 @@ def prepared(
     else:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         measured = picture_for(source, directory, tool=picture_tool(native))
+        # The page's rows reach into the measurement's bottom edge only once the stream has
+        # started; one sample near the beginning can miss them, so three are read and the
+        # shortest picture is kept.
+        length = seconds_of(source, ffprobe)
+        frame_height = frame_size(source, ffprobe)[1]
         picture = [
             measured[0],
             measured[1],
             measured[2],
-            picture_bottom(
-                source, measured, ffmpeg=ffmpeg, frame_height=frame_size(source, ffprobe)[1]
+            min(
+                picture_bottom(
+                    source, measured, ffmpeg=ffmpeg, frame_height=frame_height, seconds=at
+                )
+                for at in (length * 0.25, length * 0.5, length * 0.75)
             ),
         ]
     expected = {
