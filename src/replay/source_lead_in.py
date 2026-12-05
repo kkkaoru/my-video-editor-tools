@@ -56,13 +56,23 @@ def video_stream(source: Path, ffprobe: str) -> dict[str, object]:
 
 
 def video_pts(movie: Path, ffprobe: str) -> list[int]:
-    """Every video packet's PTS in presentation order."""
+    """Every presented video packet's PTS in presentation order.
+
+    A live-stream chunk can carry a pre-roll before the edit list's start: packets no decoder
+    presents (12/05 c0017: 18000 packets from -16000, but 17970 decoded from 0). A copy that
+    encodes only presented frames must compare equal, so packets before ``start_pts`` are
+    dropped."""
     result = subprocess.run(
-        [ffprobe, "-v", "error", "-select_streams", "v", "-show_entries", "packet=pts",
-         "-of", "csv=p=0", str(movie)],
+        [ffprobe, "-v", "error", "-select_streams", "v", "-show_entries",
+         "stream=start_pts:packet=pts", "-of", "json", str(movie)],
         capture_output=True, text=True, check=True,
     )  # fmt: skip
-    return sorted(int(line) for line in result.stdout.split())
+    data = record(json.loads(result.stdout))
+    streams, packets = data.get("streams"), data.get("packets")
+    start = record(streams[0]).get("start_pts") if isinstance(streams, list) and streams else None
+    rows = packets if isinstance(packets, list) else []
+    pts = sorted(int(str(record(packet)["pts"])) for packet in rows if "pts" in record(packet))
+    return pts if start is None else [value for value in pts if value >= int(str(start))]
 
 
 def lead_in_command(

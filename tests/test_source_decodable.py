@@ -99,6 +99,24 @@ def test_the_source_directory_and_bad_copies_are_refused(
         decodable.prepared(source, tmp_path / "b", ffmpeg="ffmpeg", ffprobe="ffprobe")
 
 
+def test_a_copy_that_moved_a_frame_is_encoded_once_more(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = movie(tmp_path, "libvpx-vp9", "libopus")
+    real = video_pts
+    copies = []
+
+    def counted(path: Path, ffprobe: str) -> list[int]:
+        if path.name.startswith("partial-"):
+            copies.append(path.name)
+            return [1] if len(copies) == 1 else real(path, ffprobe)
+        return real(path, ffprobe)
+
+    monkeypatch.setattr(decodable, "video_pts", counted)
+    output = decodable.prepared(source, tmp_path / "store", ffmpeg="ffmpeg", ffprobe="ffprobe")
+    assert output.is_file() and len(copies) == 2
+
+
 def test_a_source_without_one_video_and_one_audio_stream_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

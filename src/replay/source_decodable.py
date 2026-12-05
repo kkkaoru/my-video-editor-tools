@@ -261,22 +261,27 @@ def prepared(source: Path, directory: Path, *, ffmpeg: str, ffprobe: str) -> Pat
         # with FileNotFoundError at 33 of 34 steps, and every resume stopped there again).
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     partial = directory / f"partial-{output.name}"
-    partial.unlink(missing_ok=True)
-    subprocess.run(
-        encode_command(source, partial, video, audio, ffmpeg=ffmpeg, repair=bool(broken)),
-        check=True,
-    )  # fmt: skip
-    derived = [str(stream.get("codec_name")) for stream in streams(partial, ffprobe)]
-    if derived[0] not in VIDEO_CODECS or derived[1] not in AUDIO_CODECS:
-        raise ReplayError("The decodable copy is not in decodable codecs; it is not used")
+    for _ in (1, 2):
+        partial.unlink(missing_ok=True)
+        subprocess.run(
+            encode_command(source, partial, video, audio, ffmpeg=ffmpeg, repair=bool(broken)),
+            check=True,
+        )  # fmt: skip
+        derived = [str(stream.get("codec_name")) for stream in streams(partial, ffprobe)]
+        if derived[0] not in VIDEO_CODECS or derived[1] not in AUDIO_CODECS:
+            raise ReplayError("The decodable copy is not in decodable codecs; it is not used")
+        # An encoder under load can move a frame; the same encode again is exact (12/05 c0013:
+        # rejected at 15:16 and 15:17, equal when re-encoded at 17:55).
+        if broken or video_pts(partial, ffprobe) == video_pts(source, ffprobe):
+            break
+    else:
+        raise ReplayError("The decodable copy moved a source frame; it is not used")
     repaired = (
         repair_record(partial, source, ffmpeg=ffmpeg, ffprobe=ffprobe,
                       limit=DROPS_PER_SPLICE * len(broken))
         if broken
         else {}
     )  # fmt: skip
-    if not broken and video_pts(partial, ffprobe) != video_pts(source, ffprobe):
-        raise ReplayError("The decodable copy moved a source frame; it is not used")
     partial.rename(output)
     receipt.write_text(
         json.dumps({**expected, **repaired,
