@@ -913,7 +913,8 @@ def test_a_voice_level_policy_reaches_compose_and_finish_and_is_pinned(
         json.dumps({**settings, "voiceLoudness": level}), "utf-8"
     )
     producers = Producers(tmp_path)
-    (tmp_path / "steps/caption-parts.json").write_text("{}", encoding="utf-8")
+    # compose waits for the cut plan whose supported cuts it draws; no caption part is laid over it.
+    (tmp_path / "steps/cut-plan.json").write_text("{}", encoding="utf-8")
     sidecar = tmp_path / "media/replay-123/final/audio/tempo.m4a.loudness.json"
     sidecar.parent.mkdir(parents=True)
     sidecar.write_text('{"gainDb": -9.4}', encoding="utf-8")
@@ -2139,3 +2140,9 @@ def test_only_the_steps_that_read_captions_bind_them(tmp_path: Path) -> None:
         assert bound[step] is True, step
     assert set(captions.STEPS) >= captions.CAPTION_READERS
     assert all(bound[step] for step in captions.CAPTION_READERS)
+
+
+def test_a_caption_layout_change_never_re_renders_the_movie() -> None:
+    """compose draws the movie from the cut plan and the clean source; no caption part is laid
+    over the picture, so a paging change must not invalidate a multi-GB render."""
+    assert "caption-parts" not in captions.DEPENDENCIES["compose"]

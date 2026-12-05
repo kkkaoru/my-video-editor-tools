@@ -1500,7 +1500,8 @@ DEPENDENCIES: dict[str, tuple[str, ...]] = {
     "placement": ("paging", "yolo-track"),
     "onsets": ("paging",),
     "caption-parts": ("placement", "onsets"),
-    "compose": ("caption-parts", "cleanup"),
+    # No caption part is laid over the picture, so a caption-layout change must not re-render it.
+    "compose": ("cut-plan", "cleanup"),
     "finish": ("compose",),
     "voice-audio": ("paging",),
     "voice-remux": ("finish", "voice-audio"),
