@@ -199,11 +199,22 @@ def _split(
         members = {
             index for index, token in enumerate(stream) if offset <= token.start < offset + duration
         }
+        # A character the aligner left with a zero-length span still has a measured onset: it
+        # stays visible until the next onset, so its end comes from that onset. Merging it onto
+        # the previous onset instead rebuilt the over-budget token this refinement must split.
+        characters = [
+            (index, text, start, end)
+            for index, (text, start, end) in zip(owner, refined, strict=True)
+            if index in members
+        ]
         window: list[SpokenToken] = []
         prefix = ""
-        for index, (text, start, end) in zip(owner, refined, strict=True):
-            if index not in members:
-                continue
+        for position, (index, text, start, end) in enumerate(characters):
+            if end <= start:
+                end = next(
+                    (later for _, _, later, _ in characters[position + 1 :] if later > start),
+                    start + 1.0 / rate,
+                )
             if not window:
                 # A refined span may overlap the previous segment's, but the segment's first
                 # onset still has to follow the last one: a caption that begins before its
@@ -220,7 +231,10 @@ def _split(
                 and ceil(low * rate) / rate < duration
                 and (not window or low > window[-1].start)
             ):
-                window.append(SpokenToken(prefix + text, low, high, f"ctc-{len(window)}"))
+                # A refined character belongs to the utterance it was aligned from. A label
+                # minted per character made every caption one character wide: caption planning
+                # resets on any utterance change, so no word could ever be grouped or carried.
+                window.append(SpokenToken(prefix + text, low, high, stream[index].utterance))
                 last_start = start
                 prefix = ""
             elif window:
@@ -254,13 +268,16 @@ def refine(
     checkout: Path,
 ) -> dict[int, tuple[SpokenToken, ...]] | None:
     """Per-segment measured characters, or ``None`` when refinement cannot be proven."""
-    if (
-        not (checkout / ALIGNER_PYTHON).is_file()
-        or not (checkout / ALIGNER_MODEL).is_dir()
-        or not audio.is_file()
-    ):
+    if not (checkout / ALIGNER_PYTHON).is_file() or not (checkout / ALIGNER_MODEL).is_dir():
         _note("unavailable aligner inputs")
         return None
+    if not audio.is_file():
+        # An absent aligner is an optional capability; absent candidate audio is a lost
+        # producer output, so degrading it would resurface as a refusal about token size.
+        raise ReplayError(
+            f"Finer alignment needs the tempo candidate audio, missing at {audio}; "
+            "re-run its producer (cut-tempo-audio) instead of relaxing the caption budget"
+        )
     scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         refined = _refined_segments(directory, entries, rate, audio, scratch, checkout)

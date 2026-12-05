@@ -605,18 +605,28 @@ def run(
                         audio = output / "prepared" / "tempo" / "candidate.wav"
                         if not audio.is_file():
                             audio = output.parent / "tempo" / "candidate.wav"
-                        refined = caption_ctc_refine.refine(
-                            directory,
-                            entries,
-                            rate,
-                            audio,
-                            output / "ctc-refine",
-                            checkout=Path(__file__).resolve().parents[2],
-                        )
-                        if refined is not None:
-                            pinned = output / "ctc-refine" / caption_ctc_refine.REFINED_NAME
-                            base_inputs[str(pinned.resolve())] = file_digest(pinned)
-                            all_inputs[str(pinned.resolve())] = file_digest(pinned)
+                        # Refinement needs the tempo audio. A prepared directory without it is a
+                        # lost producer output, not an aligner that found nothing: handing refine()
+                        # an absent path only declines, and the native over-budget token then fails
+                        # the segment with no hint of the real cause.
+                        if not audio.is_file() and (output / "prepared").is_dir():
+                            raise ReplayError(
+                                "The paging tempo audio is missing from the prepared inputs "
+                                f"({audio}); re-run the cut-tempo-audio producer, then paging"
+                            ) from None
+                        if audio.is_file():
+                            refined = caption_ctc_refine.refine(
+                                directory,
+                                entries,
+                                rate,
+                                audio,
+                                output / "ctc-refine",
+                                checkout=Path(__file__).resolve().parents[2],
+                            )
+                            if refined is not None:
+                                pinned = output / "ctc-refine" / caption_ctc_refine.REFINED_NAME
+                                base_inputs[str(pinned.resolve())] = file_digest(pinned)
+                                all_inputs[str(pinned.resolve())] = file_digest(pinned)
                     finer = None if refined is None else refined.get(number)
                     if finer is not None:
                         # A refined character the aligner could only place across a pause is a

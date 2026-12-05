@@ -612,6 +612,43 @@ def test_sustained_token_display_is_capped_and_recorded(exact: NativeCaptionLayo
     assert "".join(cue.text for cue in cues).replace("\n", "") == "あるよ"
 
 
+def test_missing_stage_audio_is_reported_not_silently_degraded(
+    tmp_path: Path, exact: NativeCaptionLayout, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A prepared directory without its tempo audio is a lost producer output.
+
+    Handing refine() an absent path only declines, and the native over-budget token then fails
+    the whole segment with no hint of the real cause, so the run must name the producer instead.
+    """
+    media = fixture_index(tmp_path)
+    (tmp_path / "segments.json").write_text(
+        json.dumps(
+            {"rate": 30, "segments": [{"segment": 0, "offsetFrame": 0, "frames": 150, "jobs": [0]}]}
+        )
+    )
+
+    def paged(tokens: tuple[SpokenToken, ...], **kwargs: object) -> object:
+        raise ValueError(
+            "Native token exceeds display budget; finer alignment is required: 'ab' at 0.1..0.5"
+        )
+
+    monkeypatch.setattr(paging, "NativeCaptionLayout", lambda **kwargs: exact)
+    monkeypatch.setattr(paging, "paged_cues", paged)
+    # The stage's prepared inputs exist, but the tempo audio they declare does not.
+    (tmp_path / "paged" / "prepared").mkdir(parents=True)
+    with pytest.raises(ReplayError, match="cut-tempo-audio"):
+        paging.run(
+            tmp_path,
+            tmp_path / "paged",
+            executable=exact.executable,
+            style=exact.style,
+            point_size=10,
+            width=24,
+            evidence=(),
+            source_media=media,
+        )
+
+
 def test_refined_stream_is_duration_limited_like_native(
     tmp_path: Path, exact: NativeCaptionLayout, monkeypatch: pytest.MonkeyPatch
 ) -> None:
