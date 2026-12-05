@@ -1276,6 +1276,7 @@ def caption_plan_step(pipeline: Pipeline, run: Runner) -> dict[str, object]:
     edits = completion.carried_edits(movie, drawn)
     sidecar = completion.write_sidecar(movie, drawn, edits)
     return {"plan": pin(written[0]), "faces": pin(faces), "srt": pin(sidecar),
+            "preset": None if preset is None else pin(preset),
             "bgm": None if bed is None else pin(bed),
             "titles": len(record_list(plan["titles"])), "burned": plan["burned"]}  # fmt: skip
 
