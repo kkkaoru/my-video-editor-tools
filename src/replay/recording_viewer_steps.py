@@ -54,6 +54,7 @@ SUMMARY_CLI = CHECKOUT / "TranscriptViewer" / ".build" / "release" / "transcript
 WEB_VIEWER = CHECKOUT / "web-viewer"
 GATE_KEPT = "summarize-gate.json"
 NICE = "/usr/bin/nice"
+TASK_POLICY = "/usr/sbin/taskpolicy"
 HLS_NICENESS = "15"
 DATA_SWAP_RETRIES = 5
 DATA_SWAP_WAIT_SECONDS = 2.0
