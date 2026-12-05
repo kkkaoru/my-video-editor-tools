@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import TranscriptCore
 
 /// The 動画 window: two ways to bring videos in, and the background jobs they start.
 ///
@@ -104,6 +105,42 @@ final class VideoIntakeModel {
         }
     }
 
+    /// The portrait pattern a wide YouTube source is composed with: what fills the canvas behind
+    /// the character, and where she sits. ``bust`` is the older centre crop; ``screen`` keeps the
+    /// measured game screen whole, between bars, with her cut-out over the bottom (user,
+    /// 2026-12-05). The choice persists, so the next stream of the same kind opens on it.
+    enum Layout: String, CaseIterable, Identifiable {
+        case none
+        case bust
+        case screen
+
+        var id: String { rawValue }
+        var label: String {
+            switch self {
+            case .none: "切り出しのみ"
+            case .bust: "中央＋立ち絵"
+            case .screen: "ゲーム画面＋上下バー"
+            }
+        }
+        /// The intake's ``--display`` value, nil for the crop the display menu already chose.
+        var display: String? {
+            switch self {
+            case .none: nil
+            case .bust: "bust"
+            case .screen: "screen"
+            }
+        }
+        var note: String {
+            switch self {
+            case .none: "9:16の切り出しだけを縦動画にします。"
+            case .bust: "中央の9:16を残し、背景を消したキャラクターを下に重ねます。"
+            case .screen:
+                "ゲーム画面の矩形だけを切り出して横幅いっぱいに置き、上下をバーで埋めます。"
+                    + "背景を消したキャラクターは最前面の下に重ねます。"
+            }
+        }
+    }
+
     var source: Source = .tiktok
     /// YouTube URLs, one per line; the only retrieval that takes typed input.
     var urls = ""
@@ -131,15 +168,34 @@ final class VideoIntakeModel {
 
     /// A portrait source keeps its frame, so the display menu does not apply to it.
     var displayApplies: Bool { aspect != .portrait }
-    /// The checkbox beside the display menu: a wide YouTube source keeps its centre as the
-    /// picture and the character is cut out of her own corner and placed over the bottom of it
-    /// (``--display bust``, ``replay.source_bust``). Only the YouTube intake measures the
-    /// character's window, so the TikTok retrieval does not offer it.
-    var bustLayout: Bool {
-        didSet { defaults?.set(bustLayout, forKey: Self.bustLayoutKey) }
+    /// The pattern menu beside the display: a wide YouTube source keeps its centre, or the whole
+    /// measured screen between bars, and the character is cut out of her own corner and placed
+    /// over the bottom (``--display bust`` / ``screen``, ``replay.source_bust``). Only the YouTube
+    /// intake measures the character's window, so the TikTok retrieval does not offer it.
+    var layout: Layout {
+        didSet { defaults?.set(layout.rawValue, forKey: Self.layoutKey) }
     }
-    /// Whether the checkbox is offered at all: a wide source the YouTube intake takes.
-    var bustApplies: Bool { source == .youtube && displayApplies }
+    /// The subtitle combination the Viewer draws, carried into the recording so the delivery's
+    /// caption plan uses it too (``--caption-preset``). Nil keeps the plan's own style 20.
+    var captionPreset: String? {
+        didSet { defaults?.set(captionPreset, forKey: Self.captionPresetKey) }
+    }
+    /// Whether the pattern menu is offered at all: a wide source the YouTube intake takes.
+    var layoutApplies: Bool { source == .youtube && displayApplies }
+    /// The combinations a recording can be started with: the registered presets of that kind.
+    var combinations: [SubtitlePreset] { SubtitlePresets.entries(of: .combination) }
+    /// The stored selection for ``captionPreset``, as the intake's ``--caption-preset`` argument.
+    var captionPresetJSON: String? {
+        guard let captionPreset, let preset = SubtitlePresets.preset(captionPreset) else {
+            return nil
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(SubtitlePresetSelection(preset)),
+            let text = String(data: data, encoding: .utf8)
+        else { return nil }
+        return text
+    }
     private(set) var jobs: [Job] = []
     private(set) var status = "まだ取り込んでいません。"
     private(set) var debugText = ""
@@ -163,7 +219,10 @@ final class VideoIntakeModel {
     nonisolated static let subtitlesKey = "TranscriptViewer.intakeRemoveSubtitles"
     nonisolated static let bgmKey = "TranscriptViewer.intakeRemoveBGM"
     nonisolated static let silenceCutKey = "TranscriptViewer.intakeSilenceCut"
+    nonisolated static let layoutKey = "TranscriptViewer.intakeLayout"
+    /// The older checkbox this window had before the pattern menu replaced it.
     nonisolated static let bustLayoutKey = "TranscriptViewer.intakeBustLayout"
+    nonisolated static let captionPresetKey = "TranscriptViewer.intakeCaptionPreset"
 
     init(checkout: URL? = VideoIntakeModel.checkoutOfApp(), defaults: UserDefaults? = .standard) {
         self.checkout = checkout
@@ -172,8 +231,12 @@ final class VideoIntakeModel {
         self.removeSubtitles = defaults?.object(forKey: Self.subtitlesKey) as? Bool ?? true
         self.removeBGM = defaults?.object(forKey: Self.bgmKey) as? Bool ?? true
         self.silenceCut = defaults?.object(forKey: Self.silenceCutKey) as? Bool ?? true
-        // The cut-out changes the framing, so it is off until someone asks for it.
-        self.bustLayout = defaults?.object(forKey: Self.bustLayoutKey) as? Bool ?? false
+        // The cut-out changes the framing, so it is off until someone asks for it; a window that
+        // still holds the old checkbox opens on what that checkbox asked for.
+        let stored = defaults?.string(forKey: Self.layoutKey)
+        let asked = defaults?.object(forKey: Self.bustLayoutKey) as? Bool ?? false
+        self.layout = stored.flatMap { Layout(rawValue: $0) } ?? (asked ? .bust : .none)
+        self.captionPreset = defaults?.string(forKey: Self.captionPresetKey)
     }
 
     /// The checkout this app was built from: the bundle sits at `<checkout>/TranscriptViewer/dist`.
@@ -215,10 +278,13 @@ final class VideoIntakeModel {
     /// The flags the YouTube intake reads (``replay.youtube_intake``), the session choices included.
     var options: String {
         var parts = ["--speakers \(speakers)", "--aspect \(aspect.rawValue)"]
-        if bustApplies && bustLayout {
-            parts.append("--display bust")
+        if layoutApplies, let chosen = layout.display {
+            parts.append("--display \(chosen)")
         } else if displayApplies {
             parts.append("--display \(display.rawValue)")
+        }
+        if let preset = captionPresetJSON {
+            parts.append("--caption-preset \(Self.quoted(preset))")
         }
         if let speechCorrection {
             parts.append("--speech-correction \(speechCorrection ? "on" : "off")")

@@ -58,7 +58,12 @@ LAYOUT = {
 # What the intake asks before a video is queued: the source's own aspect (auto detects it), how a
 # wide source is shown on the portrait canvas, and the three edits every recording must decide.
 ASPECTS = ("auto", "landscape", "portrait")
-DISPLAYS = ("fixed", "character", "bust")
+# The subtitle preset a Viewer chose for this kind of video, kept beside the recording's settings
+# and copied beside the delivery before its caption plan is built (``replay.caption_plan``).
+PRESET = "caption-preset.json"
+# The wide source's display: a fixed crop, one that follows the character, the bust over the
+# source's centre, or the screen kept whole between bars with the bust over its bottom.
+DISPLAYS = ("fixed", "character", "bust", "screen")
 SWITCHES = ("on", "off")
 
 
@@ -166,10 +171,12 @@ def measured_config(
         orientation = {"aspect": [9, 16], "follow": display}
         if display == "character":
             orientation = {**orientation, "upscale": True}
-        elif display == "bust":
+        elif display in ("bust", "screen"):
             if inset is None:
                 raise ReplayError("a bust display needs the measured character window")
-            orientation = {**orientation, "inset": list(inset())}
+            orientation = {**orientation, "follow": "bust", "inset": list(inset())}
+            if display == "screen":
+                orientation = {**orientation, "picture": "screen"}
     channel = json.loads((original.parent / "channel.json").read_text(encoding="utf-8"))
     # ``bgm`` stays accepted (the Viewer's command line) but no longer bakes the mix in: the
     # movie is always voice-only and the separated bed beside it restores the music.
@@ -232,6 +239,7 @@ def intake(
     speech_correction: bool = True,
     subtitles: bool = False,
     bgm: bool = False,
+    caption_preset: str | None = None,
     sleep: Callable[[float], None] = time.sleep,
     captures: Path | None = None,
 ) -> str:
@@ -255,7 +263,7 @@ def intake(
     finally:
         if progress is not None:
             progress.unlink(missing_ok=True)
-    if display == "bust" and inset is None:
+    if display in ("bust", "screen") and inset is None:
         if defaults is None:
             raise ReplayError("a bust display needs the pipeline's detector defaults")
         inset = bust_window(
@@ -263,6 +271,15 @@ def intake(
         )
     edit_root = checkout / "edits" / recording
     edit_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if caption_preset is not None:
+        chosen = json.loads(caption_preset)
+        if not isinstance(chosen, dict) or chosen.get("version") != 1:
+            raise ReplayError("--caption-preset is a version-1 subtitle preset selection")
+        if not isinstance(chosen.get("preset"), str) or not isinstance(chosen.get("style"), dict):
+            raise ReplayError("--caption-preset names its preset and carries its style")
+        (edit_root / PRESET).write_text(
+            json.dumps(chosen, ensure_ascii=False, indent=1) + "\n", encoding="utf-8"
+        )
     settings = edit_root / "video-config.json"
     if not settings.exists():
         config = measured_config(
@@ -303,6 +320,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     # The pipeline's own defaults (the pinned detector), read only for a measured bust window.
     parser.add_argument("--defaults", type=Path)
     parser.add_argument("--speakers", type=int, default=1)
+    # The Viewer's chosen subtitle combination, as its own stored selection (JSON).
+    parser.add_argument("--caption-preset")
     parser.add_argument("--caption-removal", choices=SWITCHES, default="on")
     parser.add_argument("--silence-cut", choices=SWITCHES, default="on")
     parser.add_argument("--speech-correction", choices=SWITCHES, default="on")
@@ -320,8 +339,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ReplayError as refused:
         parser.error(str(refused))
     checkout = Path.cwd().resolve()
-    if args.display == "bust" and args.defaults is None:
-        parser.error("--display bust needs --defaults (the pipeline's detector settings)")
+    if args.display in ("bust", "screen") and args.defaults is None:
+        parser.error(
+            f"--display {args.display} needs --defaults (the pipeline's detector settings)"
+        )
     captures = args.jobs / "captures" if args.jobs is not None else None
     with ThreadPoolExecutor(max_workers=len(urls)) as pool:
         jobs = {
@@ -341,6 +362,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 silence_cut=args.silence_cut == "on",
                 speech_correction=args.speech_correction == "on",
                 subtitles=args.subtitles == "on",
+                caption_preset=args.caption_preset,
                 captures=captures,
             )
             for url in urls

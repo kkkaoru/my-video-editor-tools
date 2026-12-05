@@ -951,3 +951,16 @@ def test_a_subtitle_preset_needs_its_name_and_a_whole_style(tmp_path: Path) -> N
     )
     with pytest.raises(ReplayError, match="A caption style has exactly"):
         caption_plan.preset_style(movie)
+
+
+def test_a_viewers_preset_with_its_optional_edge_colours_is_accepted(tmp_path: Path) -> None:
+    """The Viewer's style may carry two edge colours a plan has no key for; they are dropped."""
+    movie = tmp_path / "a-review.mp4"
+    movie.write_bytes(b"")
+    chosen = {**STYLE, "whiteBorderColor": "#FFFFFF", "rimColor": "#000000"}
+    put(
+        tmp_path / "a-review.subtitle-preset.json",
+        {"version": 1, "preset": "wide-gold", "name": "太フチ×ゴールド", "style": chosen,
+         "colours": {"gradient": True, "top": "#FFD9A0", "bottom": "#FF6B3D"}},
+    )  # fmt: skip
+    assert caption_plan.preset_style(movie) == STYLE

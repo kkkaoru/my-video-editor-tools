@@ -465,3 +465,100 @@ def test_a_download_in_progress_is_listed_as_downloading(
     )
     assert seen == [["youtube-abcdefghijk.json"]]
     assert list(captures.glob("*.json")) == []
+
+
+def test_a_screen_intake_keeps_the_whole_picture_between_bars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``--display screen`` is the bust layout with the measured screen kept whole."""
+    movie = original(tmp_path / "root", provisional=False)
+    (movie.parent / "channel.json").write_text(json.dumps({"channel": "label"}), encoding="utf-8")
+    queue = tmp_path / "queue.json"
+    queue.write_text(
+        json.dumps({"version": 1, "slots": 2, "paused": False, "recordings": []}),
+        encoding="utf-8",
+    )
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    wide = json.dumps({"streams": [{"width": 1920, "height": 1080}]})
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: SimpleNamespace(stdout=wide))
+    monkeypatch.setattr(edit_completion, "create_youtube_config", lambda root, **_k: root)
+    defaults = tmp_path / "DEFAULTS.json"
+    defaults.write_text(
+        json.dumps({"yolo": {"weights": "w.pt", "sha256": "0", "configDirectory": "c"}}),
+        encoding="utf-8",
+    )  # noqa: E501
+    youtube_intake.intake(
+        URL,
+        root=tmp_path / "root",
+        ffmpeg_directory=tmp_path,
+        queue=queue,
+        checkout=checkout,
+        display="screen",
+        defaults=defaults,
+        inset=lambda: (1400, 540, 520, 520),
+    )
+    settings = json.loads(
+        (checkout / "edits" / "youtube-abcdefghijk" / "video-config.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert settings["orientation"] == {
+        "aspect": [9, 16],
+        "follow": "bust",
+        "inset": [1400, 540, 520, 520],
+        "picture": "screen",
+    }
+    video_config.validated(settings)
+
+
+def intake_into(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    display: str | None = None,
+    caption_preset: str | None = None,
+) -> Path:
+    """One wide-source intake into a scratch checkout, returning the recording's edit root."""
+    movie = original(tmp_path / "root", provisional=False)
+    (movie.parent / "channel.json").write_text(json.dumps({"channel": "label"}), encoding="utf-8")
+    queue = tmp_path / "queue.json"
+    queue.write_text(
+        json.dumps({"version": 1, "slots": 2, "paused": False, "recordings": []}),
+        encoding="utf-8",
+    )
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    wide = json.dumps({"streams": [{"width": 1920, "height": 1080}]})
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: SimpleNamespace(stdout=wide))
+    monkeypatch.setattr(edit_completion, "create_youtube_config", lambda root, **_k: root)
+    youtube_intake.intake(
+        URL,
+        root=tmp_path / "root",
+        ffmpeg_directory=tmp_path,
+        queue=queue,
+        checkout=checkout,
+        display=display,
+        caption_preset=caption_preset,
+    )
+    return checkout / "edits" / "youtube-abcdefghijk"
+
+
+def test_the_viewers_subtitle_combination_is_kept_beside_the_recording(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The combination the Viewer chose is stored, so the caption plan can draw it later."""
+    chosen = {"version": 1, "preset": "large-sunset", "name": "大きめ×夕焼け",
+              "style": {"fontName": "HiraginoSans-W6", "fontSize": 100},
+              "colours": {"top": "#FFD166", "bottom": "#EF476F", "shadow": "#000000"}}  # fmt: skip
+    root = intake_into(tmp_path, monkeypatch, display="fixed", caption_preset=json.dumps(chosen))
+    stored = json.loads((root / youtube_intake.PRESET).read_text(encoding="utf-8"))
+    assert stored == chosen
+
+
+def test_a_combination_that_is_not_a_selection_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for refused in ('{"version": 2}', '{"version": 1, "preset": "x"}', "[]"):
+        with pytest.raises(ReplayError, match="caption-preset"):
+            intake_into(tmp_path / str(len(refused)), monkeypatch, caption_preset=refused)

@@ -22,6 +22,15 @@ struct VideoIntakeTests {
         return model
     }
 
+    /// A model whose session choices live in ``defaults``, for the ones that persist.
+    static func model(
+        defaults: UserDefaults, _ answer: @escaping (String) async -> (Int32, String)
+    ) -> VideoIntakeModel {
+        let model = VideoIntakeModel(checkout: URL(fileURLWithPath: "/checkout"), defaults: defaults)
+        model.run = { command in await answer(command) }
+        return model
+    }
+
     /// The remaining mandatory edit answered, so a test can reach the button.
     static func choose(_ model: VideoIntakeModel) {
         model.speechCorrection = true
@@ -221,27 +230,63 @@ struct VideoIntakeTests {
         #expect(model.options.contains("--speakers 3"))
     }
 
-    @Test func theBustCheckboxReplacesTheDisplayChoiceAndIsYouTubeOnly() {
+    @Test func thePatternMenuReplacesTheDisplayChoiceAndIsYouTubeOnly() {
         let model = Self.model { _ in (0, "") }
         model.aspect = .landscape
         model.display = .character
-        // The cut-out is off until someone asks for it, so the menu still decides.
-        #expect(model.bustApplies == false)
+        // The pattern is off until someone asks for it, so the menu still decides.
+        #expect(model.layoutApplies == false)
         model.source = .youtube
-        #expect(model.bustApplies)
+        #expect(model.layoutApplies)
         #expect(model.options.contains("--display character"))
-        model.bustLayout = true
+        model.layout = .bust
         #expect(model.options.contains("--display bust"))
         #expect(!model.options.contains("--display character"))
+        // The new pattern keeps the game screen whole between bars.
+        model.layout = .screen
+        #expect(model.options.contains("--display screen"))
+        #expect(!model.options.contains("--display bust"))
         // The TikTok retrieval does not measure a window, so it keeps the menu.
         model.source = .tiktok
-        #expect(!model.bustApplies)
+        #expect(!model.layoutApplies)
         #expect(model.options.contains("--display character"))
-        // A portrait source keeps its frame: no menu and no cut-out.
+        // A portrait source keeps its frame: no menu and no pattern.
         model.source = .youtube
         model.aspect = .portrait
-        #expect(!model.bustApplies)
+        #expect(!model.layoutApplies)
         #expect(!model.options.contains("--display"))
+    }
+
+    @Test func theChosenSubtitleCombinationIsCarriedIntoTheRecording() {
+        let model = Self.model { _ in (0, "") }
+        model.source = .youtube
+        model.urls = "https://www.youtube.com/watch?v=EbOJTPjMUsA"
+        model.aspect = .landscape
+        model.layout = .screen
+        // A combination is a preset that pairs a style with colours; it is passed whole, so the
+        // pipeline draws it without needing the Viewer's catalog.
+        #expect(model.combinations.allSatisfy { $0.kind == .combination })
+        #expect(model.captionPresetJSON == nil)
+        model.captionPreset = "large-sunset"
+        let carried = model.captionPresetJSON
+        #expect(carried?.contains("\"preset\":\"large-sunset\"") == true)
+        #expect(carried?.contains("\"style\"") == true)
+        #expect(model.options.contains("--caption-preset '"))
+        #expect(model.options.contains("--display screen"))
+        // A preset the catalog no longer has is not passed.
+        model.captionPreset = "gone"
+        #expect(model.captionPresetJSON == nil)
+        #expect(!model.options.contains("--caption-preset"))
+    }
+
+    @Test func thePatternAndTheCombinationPersistBetweenWindows() throws {
+        let defaults = try #require(UserDefaults(suiteName: "intake-pattern-\(UUID())"))
+        let model = Self.model(defaults: defaults) { _ in (0, "") }
+        model.layout = .screen
+        model.captionPreset = "wide-gold"
+        let reopened = Self.model(defaults: defaults) { _ in (0, "") }
+        #expect(reopened.layout == .screen)
+        #expect(reopened.captionPreset == "wide-gold")
     }
 
     @Test func theTikTokButtonStartsTheIntakeScriptWithTheSessionChoices() async {

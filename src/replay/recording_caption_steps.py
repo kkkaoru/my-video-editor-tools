@@ -1229,9 +1229,24 @@ def speaker_plan(pipeline: Pipeline, run: Runner, plan: dict[str, object]) -> di
     return plan if recoloured is None else recoloured
 
 
+def chosen_preset(pipeline: Pipeline, movie: Path) -> Path | None:
+    """The subtitle combination the Viewer chose at intake, put beside the delivery.
+
+    ``caption_plan.build`` reads a ``.subtitle-preset.json`` beside the movie and draws it instead
+    of the recording's own style, so the choice has to be there before the plan is built. A
+    recording that names none keeps its own style."""
+    chosen = pipeline.path_of("editRoot") / "caption-preset.json"
+    if not chosen.is_file():
+        return None
+    beside = movie.with_name(f"{movie.stem}{caption_plan.PRESET_SUFFIX}")
+    beside.write_bytes(chosen.read_bytes())
+    return beside
+
+
 def caption_plan_step(pipeline: Pipeline, run: Runner) -> dict[str, object]:
     """The published delivery's caption plan and face track, written beside it once."""
     movie = Path(str(record(read_json(pipeline.steps / "publish.json")["outputs"])["delivery"]))
+    preset = chosen_preset(pipeline, movie)
     built, icon = caption_plan.build(pipeline.work, movie, reader=native_reader(pipeline))
     words = completion.transcript(pipeline.work / "placement-v1.json")
     # Music kept in the delivery would hide the speaker's silences and pass for voice onsets.

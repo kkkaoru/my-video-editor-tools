@@ -65,6 +65,7 @@ SAFE_KEYS = SAFE_SIDE_KEYS | SAFE_VERTICAL_KEYS
 # The caption logic that wrote the plan (``replay.caption_revision``); absent means 0.
 REVISION_KEY, REVISION = "captionRevision", 7
 PRESET_SUFFIX = ".subtitle-preset.json"  # a Viewer's subtitle preset, beside the movie
+PRESET_EXTRA_KEYS = frozenset({"whiteBorderColor", "rimColor"})
 WHITE, BLACK = "#FFFFFF", "#000000"
 SPEAKERS_VERSION = 2  # several speakers (``docs/caption-plan.md`` "Multiple speakers")
 SPEAKER_KEYS = frozenset({"id", "name", "colorTop", "colorBottom", "laneX"})
@@ -154,7 +155,12 @@ def preset_style(movie: Path) -> dict[str, object] | None:
         raise ReplayError(f"{path.name} is not a version-1 subtitle preset")
     if not isinstance(data.get("preset"), str) or not data["preset"]:
         raise ReplayError(f"{path.name} names no preset")
-    return style(data.get("style"))
+    chosen = data.get("style")
+    if isinstance(chosen, dict):
+        # The Viewer's style also carries two optional edge colours a plan has no key for; the
+        # preset is the person's choice, so they are dropped rather than refused.
+        chosen = {key: value for key, value in chosen.items() if key not in PRESET_EXTRA_KEYS}
+    return style(chosen)
 
 
 def title(value: object) -> dict[str, object]:

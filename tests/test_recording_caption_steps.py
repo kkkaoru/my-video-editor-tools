@@ -1804,6 +1804,7 @@ def test_the_caption_plan_step_writes_the_plan_and_faces_beside_the_delivery(
         "plan": steps.pin(delivery.with_name("d-review.captions.json")),
         "faces": steps.pin(delivery.with_name("d-review.faces.json")),
         "srt": steps.pin(delivery.with_name("d-review.srt")),
+        "preset": None,
         "bgm": None,
         "titles": 2, "burned": False,
     }  # fmt: skip
@@ -2146,3 +2147,43 @@ def test_a_caption_layout_change_never_re_renders_the_movie() -> None:
     """compose draws the movie from the cut plan and the clean source; no caption part is laid
     over the picture, so a paging change must not invalidate a multi-GB render."""
     assert "caption-parts" not in captions.DEPENDENCIES["compose"]
+
+
+def test_a_chosen_subtitle_combination_is_put_beside_the_delivery_before_the_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``caption_plan.build`` reads the preset beside the movie, so it has to be there first."""
+    pipeline = steps.load(configure(tmp_path))
+    delivery = tmp_path / "storage/delivery/d-review.mp4"
+    delivery.parent.mkdir(parents=True)
+    (tmp_path / "steps/publish.json").write_text(
+        json.dumps({"outputs": {"delivery": str(delivery)}}), encoding="utf-8"
+    )
+    edit_root = pipeline.path_of("editRoot")
+    edit_root.mkdir(parents=True, exist_ok=True)
+    chosen = {"version": 1, "preset": "large-sunset", "name": "大きめ×夕焼け",
+              "style": {"fontName": "HiraginoSans-W6", "fontSize": 100},
+              "colours": {"top": "#FFD166", "bottom": "#EF476F", "shadow": "#000000"}}  # fmt: skip
+    (edit_root / "caption-preset.json").write_text(json.dumps(chosen), encoding="utf-8")
+    seen: list[bool] = []
+
+    def build(work: Path, movie: Path, **_options: object) -> tuple[dict[str, object], None]:
+        seen.append(movie.with_name(f"{movie.stem}{caption_plan.PRESET_SUFFIX}").is_file())
+        return {"titles": [], "burned": False}, None
+
+    monkeypatch.setattr(pipeline_completion, "transcript", lambda candidate: [("a", 0, 1)])
+    monkeypatch.setattr(caption_revision, "silent_spans", lambda _ffmpeg, _movie, *_f: [])
+    monkeypatch.setattr(caption_revision, "speech_loudness", lambda _ffmpeg, _movie: -18.0)
+    monkeypatch.setattr(caption_revision, "upgraded", lambda plan, *_a, **_k: (plan, []))
+    monkeypatch.setattr(caption_plan, "build", build)
+    monkeypatch.setattr(caption_plan, "write", lambda plan, root, icon: tmp_path / "p.json")
+    monkeypatch.setattr(caption_faces, "build", lambda _work, _movie: {"samples": []})
+    faces = delivery.with_name("d-review.faces.json")
+    monkeypatch.setattr(caption_faces, "write", lambda _faces, _movie: faces)
+    faces.write_text("{}", encoding="utf-8")
+    (tmp_path / "p.json").write_text('{"titles": []}', encoding="utf-8")
+    receipt = captions.caption_plan_step(pipeline, lambda _c, _l: None)
+    assert seen == [True]
+    beside = delivery.with_name(f"d-review{caption_plan.PRESET_SUFFIX}")
+    assert json.loads(beside.read_text(encoding="utf-8")) == chosen
+    assert receipt["preset"] == steps.pin(beside)

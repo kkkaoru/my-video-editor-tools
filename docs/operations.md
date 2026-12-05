@@ -731,6 +731,18 @@ is refused). Example (a YouTube recording):
   checks the boxes again (`caption_absence.left_out`). To change the panels later, edit the file and
   run `recording_queue redo QUEUE ID --from cleanup-bootstrap`: only the picture is made again, and
   audio, recognition, cuts and captions are kept (`source_stack.relaid`).
+- `orientation.follow: "bust"` carries her as a cut-out over the game screen (`source_bust`):
+  `inset` is the window the intake measured on her face, and `foreground-matte` cuts her out of it
+  at 5 frames a second. The default keeps the largest 9:16 crop of the measured picture;
+  `"picture": "screen"` keeps the whole measured rectangle instead — the game screen itself, not a
+  centre crop — scaled to the canvas's width and centred, and fills the room above and below with
+  the picture enlarged and blurred, never a flat bar (user, 2026-12-05). Her panel is framed by the
+  canvas rather than the picture's scale, so she keeps the crop layout's size, and hangs past the
+  bottom edge. The rows the decorated page reaches into the measurement's bottom edge are measured
+  and taken off (`picture_bottom`); a copy whose receipt was made before the fill was blurred is
+  made again (`fill`). `--display bust|screen` on `youtube_intake` writes the intent, and
+  `--caption-preset` puts the Viewer's chosen subtitle combination beside the recording for its
+  caption plan.
 - `speakers`: one speaker (several use the multi-speaker flow); `name` and `icon` feed the nameplate.
 - `captions.fill`: the caption face in that one colour (`#RRGGBB`) instead of style 20's gradient,
   keeping its white and black edges and its shadow. Only the caption plan reads it, so the viewers

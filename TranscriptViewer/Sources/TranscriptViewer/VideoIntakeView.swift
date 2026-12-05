@@ -23,7 +23,7 @@ struct VideoIntakeView: View {
                 }
             }
             .pickerStyle(.segmented)
-            .disabled(!model.displayApplies || (model.bustApplies && model.bustLayout))
+            .disabled(!model.displayApplies || (model.layoutApplies && model.layout != .none))
             .accessibilityIdentifier("intake-display")
             Text(
                 model.displayApplies
@@ -32,16 +32,31 @@ struct VideoIntakeView: View {
             )
             .font(.caption)
             .foregroundStyle(.secondary)
-            if model.bustApplies {
-                Toggle("立ち絵を切り抜いて下に置く", isOn: $model.bustLayout)
-                    .accessibilityIdentifier("intake-bust-layout")
-                    .help(
-                        "横画面の中央を9:16で残し、右下のキャラクターを背景ごと切り抜いて下に重ねます。"
-                            + "選ぶと上の表示の選択は使いません。"
-                    )
-                Text("中央の映像の下に、背景を消したキャラクターを重ねます。")
+            if model.layoutApplies {
+                Picker("縦型の型", selection: $model.layout) {
+                    ForEach(VideoIntakeModel.Layout.allCases) { layout in
+                        Text(layout.label).tag(layout)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("intake-layout")
+                .help(
+                    "横画面のどこを縦動画に残すかと、キャラクターの置き方をまとめて選びます。"
+                        + "ゲーム画面＋上下バーは、ゲームの矩形だけを切り出して上下をバーで埋めます。"
+                )
+                Text(model.layout.note)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+            if model.source == .youtube {
+                Picker("字幕の組み合わせ", selection: $model.captionPreset) {
+                    Text("既定（スタイル20）").tag(String?.none)
+                    ForEach(model.combinations) { preset in
+                        Text(preset.name).tag(String?.some(preset.id))
+                    }
+                }
+                .accessibilityIdentifier("intake-caption-preset")
+                .help("選んだ組み合わせを、この動画の字幕プランにも使います。次回も同じ選択で開きます。")
             }
             requiredChoice(
                 "発話音声補正", selection: $model.speechCorrection, identifier: "intake-speech-correction"
