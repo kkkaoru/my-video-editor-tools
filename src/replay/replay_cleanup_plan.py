@@ -309,6 +309,12 @@ def code_current(output: Path) -> bool:
     return True
 
 
+def _frame_seconds(clock: FrameClock) -> float:
+    """One frame at the clock's coarsest spacing: the resolution a seek returns."""
+    gaps = [later - earlier for earlier, later in zip(clock.pts, clock.pts[1:], strict=False)]
+    return float(max(gaps or (clock.last_duration,)) * clock.time_base)
+
+
 def verify_profile(path: Path, output: Path) -> dict[str, object]:
     """Bind every original sampled result to actual PTS, canvas and producer."""
     job = load(path)
@@ -335,9 +341,15 @@ def verify_profile(path: Path, output: Path) -> dict[str, object]:
     frames, _ = cleanup.collector_frames(
         profile / "inputs.json", profile / "complete.json", job.data
     )
+    # A seek returns the frame covering the requested time, so a source whose frames sit a
+    # fraction of a frame off the requested grid samples up to one frame earlier.
+    resolution = _frame_seconds(job.clock)
     if (
         tuple(frame.requested_time for frame in frames) != job.times
-        or tuple(frame.actual_time for frame in frames) != job.times
+        or any(
+            abs(frame.actual_time - t) >= resolution
+            for frame, t in zip(frames, job.times, strict=False)
+        )
         or any((frame.width, frame.height) != (job.width, job.height) for frame in frames)
     ):
         raise ValueError("Sampled OCR clock/canvas differs from actual source")

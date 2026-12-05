@@ -365,7 +365,7 @@ def test_collector_provenance_required(cleanup_request: Path, observed: Path) ->
         plan.verify_profile(cleanup_request, observed)
 
 
-@pytest.mark.parametrize("field,value", [("actualTimeSeconds", 0.01), ("width", 1080)])
+@pytest.mark.parametrize("field,value", [("actualTimeSeconds", 0.05), ("width", 1080)])
 def test_wrong_actual_ocr_refused(
     cleanup_request: Path, observed: Path, field: str, value: float
 ) -> None:
@@ -379,6 +379,21 @@ def test_wrong_actual_ocr_refused(
     document(receipt, data)
     with pytest.raises(ValueError, match="clock/canvas"):
         plan.verify_profile(cleanup_request, observed)
+
+
+def test_a_frame_seek_inside_one_frame_is_the_same_sample(
+    cleanup_request: Path, observed: Path
+) -> None:
+    batch = observed / "profile" / "0000.result.json"
+    frames = json.loads(batch.read_text())
+    for frame in frames:
+        frame["actualTimeSeconds"] = max(0.0, frame["requestedTimeSeconds"] - 0.033)
+    changed = document(batch, frames)
+    receipt = observed / "profile" / "complete.json"
+    data = json.loads(receipt.read_text())
+    data["results"]["0000.result.json"] = changed["sha256"]
+    document(receipt, data)
+    assert plan.verify_profile(cleanup_request, observed)["observations"] == 10
 
 
 def test_sampling_one_and_different_geometry(cleanup_request: Path) -> None:
