@@ -24,7 +24,7 @@ from replay import source_bust as busted
 from replay import source_decodable as decodable
 from replay.core import ReplayError
 from replay.recordings import record
-from replay.source_lead_in import video_stream
+from replay.source_lead_in import video_pts, video_stream
 
 RECORD = "layers.json"
 
@@ -83,7 +83,15 @@ def build(
         path.unlink(missing_ok=True)
     subprocess.run(
         busted.layers_command(
-            source, layers, shape, stream, audio, ffmpeg=ffmpeg, masks=masks.directory, copy=None
+            source,
+            layers,
+            shape,
+            stream,
+            audio,
+            ffmpeg=ffmpeg,
+            masks=masks.directory,
+            copy=None,
+            frames=len(video_pts(source, ffprobe)),
         ),  # fmt: skip
         check=True,
     )

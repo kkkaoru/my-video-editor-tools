@@ -97,7 +97,10 @@ NAMEPLATE_KEYS = frozenset({"font", "fontSha256", "iconX", "iconY", "iconSize", 
 # bottom-right corner and placed over the source's centre (``replay.source_bust``).
 REFRAME = {"aspect": [9, 16], "follow": "character"}
 FIXED = {"aspect": [9, 16], "follow": "fixed"}
-REFRAME_KEYS = frozenset({"aspect", "follow", "upscale", "inset"})
+# ``picture: "screen"`` keeps the measured screen whole between bars instead of cropping it to
+# 9:16 (``replay.source_bust``); it only means something beside the bust's window.
+REFRAME_KEYS = frozenset({"aspect", "follow", "upscale", "inset", "picture"})
+SCREEN_PICTURE = "screen"
 BUST = "bust"
 STACK_KEYS = frozenset({"stack", "leftOut"})
 PANEL_KEYS = frozenset({"crop", "height", "width"})
@@ -342,6 +345,10 @@ def reframe(value: object) -> dict[str, object]:
     # other two crops are decided by the pipeline and refuse it.
     if value["follow"] == BUST:
         box(value.get("inset"), "orientation.inset")
+        if "picture" in value and value["picture"] != SCREEN_PICTURE:
+            raise ReplayError(f'{NAME}: orientation.picture is "{SCREEN_PICTURE}" or absent')
+    elif "picture" in value:
+        raise ReplayError(f"{NAME}: orientation.picture only means something beside the bust")
     elif "inset" in value:
         raise ReplayError(f"{NAME}: only a bust orientation takes an inset")
     return value

@@ -391,3 +391,20 @@ def test_a_speech_edit_names_words_respellings_and_spans_to_silence() -> None:
 def test_a_malformed_speech_edit_is_refused(value: object, message: str) -> None:
     with pytest.raises(ReplayError, match=message):
         video_config.validated({"version": 1, "speechEdit": value})
+
+
+def test_a_fitted_screen_is_a_bust_intent_with_the_whole_picture(tmp_path: Path) -> None:
+    """``picture: "screen"`` only means something beside the bust's measured window."""
+    fitted = {"aspect": [9, 16], "follow": "bust", "inset": [1400, 540, 520, 520],
+              "picture": "screen"}  # fmt: skip
+    checked = video_config.validated({"version": 1, "orientation": fitted})
+    assert checked["orientation"] == fitted
+    with pytest.raises(ReplayError, match="orientation.picture is"):
+        video_config.validated({"version": 1, "orientation": {**fitted, "picture": "whole"}})
+    with pytest.raises(ReplayError, match="only means something beside the bust"):
+        video_config.validated(
+            {
+                "version": 1,
+                "orientation": {"aspect": [9, 16], "follow": "fixed", "picture": "screen"},
+            }
+        )

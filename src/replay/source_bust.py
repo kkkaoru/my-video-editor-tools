@@ -59,7 +59,7 @@ LAYER_ALPHA = "character-alpha.mp4"
 # of the canvas the panel covers.
 PANEL_BITRATE_SHARE = 0.35
 IDENTITY = ("source", "sourceSize", "sourceSHA256", "window", "picture", "matte", "codeVersion",
-            "output")  # fmt: skip
+            "fitted", "fill", "output")  # fmt: skip
 # The panel's largest size on the canvas, as shares of its width and height.
 PANEL_SHARE = 0.62
 PANEL_HEIGHT_SHARE = 0.46
@@ -87,6 +87,14 @@ LINE_OFFSET = 12.0
 LINE_FLATNESS = 0.6
 MATTE = "foreground-matte"
 PICTURE = "source-picture"
+# What fills the canvas above and below the picture when it is fitted rather than cropped
+# (``picture: "screen"``): the picture itself, blurred. The fill is made at a quarter of the
+# canvas and scaled back up, which is where the blur comes from: a heavy Gaussian at full size
+# costs as much as the copy's own encode.
+BLUR_DIVISOR = 4
+BLUR_SIGMA = 12
+FILL = "blur"
+SCREEN = "screen"
 MASKS = "masks"
 MASKS_BOUNDS = "masks-bounds.json"
 # The shared model service stops answering after about ten thousand masks. A run that stops is
@@ -109,6 +117,23 @@ class Placement:
     inset: tuple[int, int, int, int]  # x, y, width, height of the framed character
     window: tuple[int, int, int, int]  # the measured window the character sits inside
     placed: tuple[int, int, int, int]  # x, y, width, height on the canvas
+    # Where the picture lands on the canvas and what is left above and below it: the bars a fitted
+    # picture sits between, all zero when the crop fills the canvas.
+    picture: tuple[int, int, int, int] = (0, 0, 0, 0)
+    bars: tuple[int, int] = (0, 0)
+
+
+def fits(edit_root: Path) -> bool:
+    """Whether the picture is fitted with bars above and below instead of cropped to 9:16.
+
+    The default keeps the largest 9:16 crop of the measured picture. ``"picture": "screen"`` keeps
+    the whole measured rectangle: the game screen itself, uncropped, at the canvas width, with
+    ``BARS`` filling the canvas above and below it.
+    """
+    present, orientation = video_config.setting(edit_root, "orientation")
+    if not present or not isinstance(orientation, dict):
+        return False
+    return orientation.get("picture") == SCREEN
 
 
 def intent(edit_root: Path) -> tuple[int, int, int, int] | None:
@@ -168,8 +193,15 @@ def placement(
     size: tuple[int, int],
     inset: tuple[int, int, int, int],
     box: tuple[int, int, int, int] | None = None,
+    *,
+    screen: bool = False,
 ) -> Placement:
     """The picture's 9:16 crop and the character's place on the canvas, from the source's size.
+
+    ``screen`` keeps the measured rectangle whole instead of cropping it to 9:16: it is fitted to
+    the canvas width and centred, and ``BARS`` fill the canvas above and below it. The character
+    is then framed by the canvas rather than by the picture's scale, so she keeps the size she has
+    in the crop layout whatever shape the game screen is.
 
     ``box`` is where her silhouette actually is inside ``inset``, measured from the masks. A window
     is measured from her face, so it carries margin on every side; framing the panel by the window
@@ -210,13 +242,19 @@ def placement(
         or picture[1] + picture[3] > height
     ):
         raise ReplayError("The measured picture is not inside the source frame")
-    crop = inside(picture, ASPECT)
-    # The excerpt's scale, held to the panel's largest share of the canvas.
+    crop = (
+        (even(picture[0]), even(picture[1]), even(picture[2]), even(picture[3]))
+        if screen
+        else inside(picture, ASPECT)
+    )
+    # The excerpt's scale, held to the panel's largest share of the canvas. A fitted picture is
+    # scaled to the canvas itself, so the character is framed by the canvas alone.
     scale = min(
-        CANVAS[0] / crop[2],
         PANEL_SHARE * CANVAS[0] / inset_width,
         PANEL_HEIGHT_SHARE * CANVAS[1] / inset_height,
     )
+    if not screen:
+        scale = min(scale, CANVAS[0] / crop[2])
     placed_width, placed_height = even(inset_width * scale), even(inset_height * scale)
     if placed_height > CANVAS[1] // 2:
         raise ReplayError("The bust window is too large for the bottom of the portrait canvas")
@@ -225,6 +263,7 @@ def placement(
     # window's last rows are the page she stands on, so the panel starts a little below the edge:
     # what hangs past the canvas is that page, not her.
     overhang = round(placed_height * OVERHANG)
+    fitted = fitted_picture(crop) if screen else (0, 0, CANVAS[0], CANVAS[1])
     return Placement(
         crop=crop,
         inset=(x, y, inset_width, inset_height),
@@ -235,15 +274,60 @@ def placement(
             placed_height,
         ),
         window=(window_x, window_y, window_width, window_height),
+        picture=fitted,
+        bars=(fitted[1], CANVAS[1] - fitted[1] - fitted[3]) if screen else (0, 0),
     )  # fmt: skip
 
 
-def graph(shape: Placement, fps: str) -> str:
+def fitted_picture(crop: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    """The canvas rectangle a whole measured picture fills: the canvas width, centred, or the
+    canvas height when the picture is taller than it is wide."""
+    _, _, crop_width, crop_height = crop
+    scale = min(CANVAS[0] / crop_width, CANVAS[1] / crop_height)
+    placed_width, placed_height = even(crop_width * scale), even(crop_height * scale)
+    return (
+        even((CANVAS[0] - placed_width) / 2),
+        even((CANVAS[1] - placed_height) / 2),
+        placed_width,
+        placed_height,
+    )
+
+
+def ending(frames: int | None) -> str:
+    """The trim that stops the resampled masks at the source's last frame, or nothing."""
+    return "" if frames is None else f"trim=end_frame={int(frames)},"
+
+
+def background(shape: Placement) -> str:
+    """The picture on the canvas: the crop filling it, or the whole screen over a blurred copy.
+
+    The room the fitted picture leaves above and below is the picture itself, enlarged to the
+    canvas and blurred, so the canvas is never a flat bar (user, 2026-12-05)."""
+    crop_x, crop_y, crop_w, crop_h = shape.crop
+    placed_x, placed_y, placed_w, placed_h = shape.picture
+    cropped = f"crop={crop_w}:{crop_h}:{crop_x}:{crop_y}"
+    if shape.bars == (0, 0) and shape.picture == (0, 0, CANVAS[0], CANVAS[1]):
+        return f"{cropped},scale={CANVAS[0]}:{CANVAS[1]}:flags=lanczos,setsar=1"
+    fill_w, fill_h = even(CANVAS[0] / BLUR_DIVISOR), even(CANVAS[1] / BLUR_DIVISOR)
+    return (
+        f"{cropped},split=2[sharp][fill];"
+        f"[fill]scale={fill_w}:{fill_h}:force_original_aspect_ratio=increase,"
+        f"crop={fill_w}:{fill_h},gblur=sigma={BLUR_SIGMA},"
+        f"scale={CANVAS[0]}:{CANVAS[1]}:flags=bicubic,setsar=1[blurred];"
+        f"[sharp]scale={placed_w}:{placed_h}:flags=lanczos,setsar=1[main];"
+        f"[blurred][main]overlay={placed_x}:{placed_y}"
+    )
+
+
+def graph(shape: Placement, fps: str, *, frames: int | None = None) -> str:
     """The filter graph: the centre crop as the picture, the cut-out character over its bottom.
 
     The masks arrive at ``MATTE_RATE`` per second and are resampled to the source's own ``fps``
     before they are merged as the window's alpha, so a mask is held until the next one rather than
-    drifting."""
+    drifting. ``frames`` is the source's own frame count: the masks' last frame covers the whole
+    of the source's final ``1/MATTE_RATE`` seconds, so resampled they can outlast it, and an
+    overlay whose second input is longer than the first repeats the first's last frame to the end
+    of the second — one or two frames the source never had."""
     crop_x, crop_y, crop_w, crop_h = shape.crop
     x, y, width, height = shape.inset
     placed_x, placed_y, placed_w, placed_h = shape.placed
@@ -251,19 +335,20 @@ def graph(shape: Placement, fps: str) -> str:
     mask_x, mask_y = x - shape.window[0], y - shape.window[1]
     return (
         f"[0:v]split=2[a][b];"
-        f"[a]crop={crop_w}:{crop_h}:{crop_x}:{crop_y},"
-        f"scale={CANVAS[0]}:{CANVAS[1]}:flags=lanczos,setsar=1[bg];"
+        f"[a]{background(shape)}[bg];"
         f"[b]crop={width}:{height}:{x}:{y},"
         f"scale={placed_w}:{placed_h}:flags=lanczos,setsar=1[window];"
         f"[1:v]format=gray,crop={width}:{height}:{mask_x}:{mask_y},"
         f"scale={placed_w}:{placed_h}:flags=bicubic,"
-        f"fps={fps},setpts=PTS-STARTPTS[mask];"
+        f"fps={fps},{ending(frames)}setpts=PTS-STARTPTS[mask];"
         f"[window][mask]alphamerge[cut];"
         f"[bg][cut]overlay={placed_x}:{placed_y}:eof_action=repeat,format=yuv420p[v]"
     )
 
 
-def layers_graph(shape: Placement, fps: str, *, composite: bool = True) -> str:
+def layers_graph(
+    shape: Placement, fps: str, *, composite: bool = True, frames: int | None = None
+) -> str:
     """The same composition as ``graph``, but with each part left on its own output.
 
     ``[bg]`` is the picture the canvas is filled with, ``[char]`` her cut-out over black at the
@@ -273,10 +358,7 @@ def layers_graph(shape: Placement, fps: str, *, composite: bool = True) -> str:
     x, y, width, height = shape.inset
     placed_x, placed_y, placed_w, placed_h = shape.placed
     mask_x, mask_y = x - shape.window[0], y - shape.window[1]
-    picture = (
-        f"[a]crop={crop_w}:{crop_h}:{crop_x}:{crop_y},"
-        f"scale={CANVAS[0]}:{CANVAS[1]}:flags=lanczos,setsar=1"
-    )
+    picture = f"[a]{background(shape)}"
     window = (
         f"[b]crop={width}:{height}:{x}:{y},"
         f"scale={placed_w}:{placed_h}:flags=lanczos,setsar=1[window];"
@@ -284,7 +366,7 @@ def layers_graph(shape: Placement, fps: str, *, composite: bool = True) -> str:
     mask = (
         f"[1:v]format=gray,crop={width}:{height}:{mask_x}:{mask_y},"
         f"scale={placed_w}:{placed_h}:flags=bicubic,"
-        f"fps={fps},setpts=PTS-STARTPTS,format=gray[mask];"
+        f"fps={fps},{ending(frames)}setpts=PTS-STARTPTS,format=gray[mask];"
     )
     if not composite:
         return (
@@ -319,6 +401,7 @@ def render_command(
     *,
     ffmpeg: str,
     masks: Path,
+    frames: int | None = None,
 ) -> list[str]:
     colour = [
         argument
@@ -334,7 +417,7 @@ def render_command(
     return [
         ffmpeg, "-v", "error", "-nostdin", "-i", str(source),
         "-framerate", str(MATTE_RATE), "-start_number", "0", "-i", str(masks / "mask-%05d.png"),
-        "-filter_complex", graph(shape, str(stream["r_frame_rate"])),
+        "-filter_complex", graph(shape, str(stream["r_frame_rate"]), frames=frames),
         "-map", "[v]", "-map", "0:a", "-fps_mode", "passthrough",
         "-enc_time_base", str(Fraction(str(stream["time_base"]))),
         "-c:v", "hevc_videotoolbox", "-b:v", BITRATE, "-tag:v", "hvc1", *colour, *audio_codec,
@@ -352,6 +435,7 @@ def layers_command(
     ffmpeg: str,
     masks: Path,
     copy: Path | None,
+    frames: int | None = None,
 ) -> list[str]:
     """The copy, its two layers and the mask, all from one decode of the source.
 
@@ -375,7 +459,7 @@ def layers_command(
     return [
         ffmpeg, "-v", "error", "-nostdin", "-i", str(source),
         "-framerate", str(MATTE_RATE), "-start_number", "0", "-i", str(masks / "mask-%05d.png"),
-        "-filter_complex", layers_graph(shape, rate, composite=copy is not None),
+        "-filter_complex", layers_graph(shape, rate, composite=copy is not None, frames=frames),
         *(
             ["-map", "[v]", "-map", "0:a", *timing,
              "-c:v", "hevc_videotoolbox", "-b:v", BITRATE, "-tag:v", "hvc1", *colour,
@@ -909,8 +993,13 @@ def prepared(
     ffmpeg: str,
     ffprobe: str,
     native: str,
+    fitted: bool = False,
 ) -> Path:
-    """The verified bust copy of ``source``, made once: a later window makes another copy."""
+    """The verified bust copy of ``source``, made once: a later window makes another copy.
+
+    ``fitted`` keeps the measured screen whole between bars instead of cropping it to 9:16, so a
+    recording whose intent changed that way needs another copy and the record says which one it
+    holds."""
     if directory.resolve() == source.resolve().parent:
         raise ReplayError("The bust copy needs a directory apart from its source")
     output, receipt = directory / source.name, directory / RECORD
@@ -938,6 +1027,8 @@ def prepared(
         "picture": picture,
         "matte": {"rate": MATTE_RATE, "tool": MATTE},
         "codeVersion": CODE_VERSION,
+        "fitted": fitted,
+        "fill": FILL if fitted else None,
         "output": str(output),
     }
     if receipt.exists():
@@ -966,7 +1057,7 @@ def prepared(
     # Her silhouette, not the window, frames the panel: a window is measured from her face and
     # carries margin on every side, which would leave her small in the middle of the canvas. The
     # reading window is the one the masks were measured in, so her box is inside it.
-    shape = placement(measured, found, reading, box=masks.bounds)
+    shape = placement(measured, found, reading, box=masks.bounds, screen=fitted)
     layers = directory / LAYERS
     layers.mkdir(mode=0o700, exist_ok=True)
     partial = directory / f"partial-{output.name}"
@@ -981,6 +1072,7 @@ def prepared(
             ffmpeg=ffmpeg,
             masks=masks.directory,
             copy=partial,
+            frames=len(pts),
         ),  # fmt: skip
         check=True,
     )
@@ -1024,6 +1116,7 @@ def relaid(
     ffmpeg: str,
     ffprobe: str,
     native: str,
+    fitted: bool = False,
 ) -> Path:
     """The picture to compose the recording from: ``source``, or a copy carrying ``inset``'s
     window when it changed after ``directory``'s copy was prepared."""
@@ -1034,7 +1127,9 @@ def relaid(
     # already carries one window, and re-cutting it would compound the crop.
     # shortcut: the copy is named by its window, not its filters; after changing graph, remove
     # the layout directories made with the old filters, or they are reused.
-    digest = hashlib.sha256(json.dumps(list(inset)).encode()).hexdigest()[:12]
+    digest = hashlib.sha256(
+        json.dumps([list(inset), fitted, FILL if fitted else None]).encode()
+    ).hexdigest()[:12]
     return prepared(
         Path(str(original["source"])),
         directory / f"layout-{digest}",
@@ -1042,4 +1137,5 @@ def relaid(
         ffmpeg=ffmpeg,
         ffprobe=ffprobe,
         native=native,
+        fitted=fitted,
     )

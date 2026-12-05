@@ -776,3 +776,129 @@ def test_the_copy_carries_the_sources_colour_and_its_own_audio_codec() -> None:
         ffmpeg="ffmpeg", masks=Path("masks"),
     )  # fmt: skip
     assert other[other.index("-c:a") + 1] == "alac"
+
+
+def test_a_fitted_picture_keeps_the_whole_screen_between_two_bars() -> None:
+    """``picture: "screen"`` keeps the measured game whole instead of cropping it to 9:16."""
+    shape = busted.placement(PICTURE, WIDE, INSET, screen=True)
+    assert shape.crop == PICTURE
+    # A 1600x832 screen at the canvas width: 1080 wide, 562 high, centred with equal bars.
+    assert shape.picture[2] == 1080
+    assert shape.picture[3] % 2 == 0
+    assert shape.picture[1] == (1920 - shape.picture[3]) // 2
+    assert shape.bars == (shape.picture[1], 1920 - shape.picture[1] - shape.picture[3])
+    assert shape.bars[0] == shape.bars[1]
+    assert shape.bars[0] > 0
+
+
+def test_a_fitted_picture_leaves_the_character_framed_by_the_canvas() -> None:
+    """She keeps the crop layout's size whatever shape the screen is."""
+    fitted = busted.placement(PICTURE, WIDE, INSET, screen=True)
+    cropped = busted.placement(PICTURE, WIDE, INSET)
+    assert fitted.placed[2] == cropped.placed[2]
+    assert fitted.placed[3] == cropped.placed[3]
+    assert fitted.placed[1] == cropped.placed[1]
+
+
+def test_a_fitted_picture_fills_the_canvas_with_a_blurred_copy() -> None:
+    shape = busted.placement(PICTURE, WIDE, INSET, screen=True)
+    graph = busted.graph(shape, "30/1")
+    placed_x, _, placed_w, placed_h = shape.picture
+    assert f"crop={PICTURE[2]}:{PICTURE[3]}:{PICTURE[0]}:{PICTURE[1]}" in graph
+    assert f"scale={placed_w}:{placed_h}" in graph
+    # the room above and below is the picture itself, blurred, never a flat bar
+    assert f"gblur=sigma={busted.BLUR_SIGMA}" in graph
+    assert f"overlay={placed_x}:" in graph
+    assert "pad=" not in graph
+
+
+def test_a_fitted_copy_records_the_blurred_fill_it_was_made_with() -> None:
+    """A copy made before the fill was blurred is not the copy this code makes now."""
+    assert busted.FILL == "blur"
+    assert "fill" in busted.IDENTITY
+
+
+def test_the_masks_stop_at_the_sources_last_frame(tmp_path: Path) -> None:
+    """Masks that outlast the source add frames to the copy that the source never had."""
+    import shutil
+
+    ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
+    assert ffmpeg is not None
+    assert ffprobe is not None
+    source = tmp_path / "source.mp4"
+    subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=480x270:rate=30:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=stereo",
+            "-shortest",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(source),
+        ],  # fmt: skip
+        check=True,
+        capture_output=True,
+        timeout=120,
+    )
+    masks = tmp_path / "masks"
+    masks.mkdir()
+    one = masks / "mask-00000.png"
+    subprocess.run(
+        [ffmpeg, "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=480x480:d=1",
+         "-vf", "drawbox=x=120:y=120:w=240:h=240:c=white:t=fill", "-frames:v", "1", str(one)],
+        check=True, capture_output=True, timeout=120,
+    )  # fmt: skip
+    # Twelve masks at MATTE_RATE cover 2.4 s: their last one runs past the source's last frame.
+    for index in range(1, 12):
+        (masks / f"mask-{index:05d}.png").write_bytes(one.read_bytes())
+    shape = busted.placement(
+        (0, 0, 480, 270), (480, 270), (300, 60, 160, 200), box=(0, 0, 160, 200)
+    )
+    stream = {"time_base": "1/15360", "r_frame_rate": "30/1"}
+    pts = video_pts(source, ffprobe)
+    copy = tmp_path / "copy.mp4"
+    command = busted.render_command(
+        source, copy, shape, stream, {"codec_name": "aac"}, ffmpeg=ffmpeg, masks=masks,
+        frames=len(pts),
+    )  # fmt: skip
+    command[command.index("-enc_time_base") + 1] = "1/15360"
+    subprocess.run(command, check=True, capture_output=True, timeout=300)
+    assert len(video_pts(copy, ffprobe)) == len(pts)
+    assert video_pts(copy, ffprobe) == pts
+
+
+def test_a_cropped_picture_is_still_stretched_to_the_canvas() -> None:
+    graph = busted.graph(busted.placement(PICTURE, WIDE, INSET), "30/1")
+    assert "pad=" not in graph
+    assert "scale=1080:1920" in graph
+
+
+def test_the_fitted_intent_is_read_from_the_orientation(tmp_path: Path) -> None:
+    root = configured(
+        tmp_path / "recording",
+        {"aspect": [9, 16], "follow": "bust", "inset": list(INSET), "picture": "screen"},
+    )
+    assert busted.fits(root) is True
+    assert busted.intent(root) == INSET
+    assert (
+        busted.fits(
+            configured(
+                tmp_path / "plain", {"aspect": [9, 16], "follow": "bust", "inset": list(INSET)}
+            )
+        )
+        is False
+    )
+    assert busted.fits(tmp_path / "unconfigured") is False

@@ -606,6 +606,7 @@ def laid_out(pipeline: Pipeline) -> Path:
         ffmpeg=pipeline.text("ffmpeg"),
         ffprobe=pipeline.text("ffprobe"),
         native=pipeline.text("native"),
+        fitted=busted.fits(edit_root),
     )
 
 
