@@ -500,6 +500,23 @@ def test_a_refused_composition_is_retried_once_with_clips_ending_two_ticks_early
     assert (requests / "g000.failed-response.json").read_text() == '{"error": "exited 1"}'
 
 
+def test_a_timed_out_group_is_not_resubmitted(tmp_path: Path) -> None:
+    requests = planned(tmp_path)
+    calls: list[str] = []
+
+    def call(arguments: Path, response: Path) -> None:
+        calls.append(arguments.name)
+        response.write_text(
+            json.dumps({"result": {"structuredContent": {"retrySafe": False}}}), encoding="utf-8"
+        )
+        raise subprocess.CalledProcessError(1, ["media_edit"])
+
+    with pytest.raises(subprocess.CalledProcessError):
+        compose.render(requests, call, workers=1, packets=size)
+    assert calls == ["g000.json"]
+    assert (requests / "g000.failed-response.json").exists()
+
+
 def test_a_retry_cuts_caption_layers_at_the_shorter_timeline(tmp_path: Path) -> None:
     requests = tmp_path / "requests"
     requests.mkdir()

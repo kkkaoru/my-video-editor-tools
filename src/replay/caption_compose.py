@@ -487,6 +487,20 @@ def group_output(directory: Path, name: str) -> list[Path]:
     return sorted(directory.glob(f"edit-*/{name}.mp4"))
 
 
+def resubmittable(path: Path) -> bool:
+    """Whether a failed render may be attempted again.
+
+    The native server answers a timed-out ``media_edit`` with ``retrySafe: false`` and says not to
+    resubmit blindly; only a refused read is retried on the trimmed timeline.
+    """
+    try:
+        body = record(json.loads(path.read_text(encoding="utf-8")))
+        structured = record(record(body.get("result")).get("structuredContent"))
+    except (OSError, ValueError, ReplayError):
+        return True
+    return structured.get("retrySafe") is not False
+
+
 def render_group(row: dict[str, object], requests: Path, call: Call, packets: Packets) -> str:
     """Reuse a finished group, otherwise clear its partial output and render it."""
     name, frames = str(row["name"]), int(str(row["frames"]))
@@ -505,8 +519,12 @@ def render_group(row: dict[str, object], requests: Path, call: Call, packets: Pa
         # AVFoundation can refuse to read a composition whose clip ends on certain exact
         # boundaries ("Cannot start reading the composed video"; youtube-Eg9 g013 at 3520.05 s);
         # ending each clip TRIM_TICKS earlier reads, and the planned frame count is still checked.
+        # A timeout is not that: its effect may be partial, so the stage fails with the evidence.
         if response.exists():
-            response.rename(requests / f"{name}.failed-response.json")
+            failed = requests / f"{name}.failed-response.json"
+            response.rename(failed)
+            if not resubmittable(failed):
+                raise
         shutil.rmtree(directory)
         directory.mkdir(mode=0o700, parents=True)
         call(trimmed(requests, name), response)
