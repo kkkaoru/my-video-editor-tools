@@ -800,11 +800,7 @@ def run(
             "historicalProducerEvidence": historical,
             "inputs": all_inputs,
             "captions": captions,
-            "emptyRecognitionSpans": [
-                record(part.get("coverage")) | record(part["emptyRecognition"])
-                for part in parts
-                if "emptyRecognition" in part
-            ],
+            "emptyRecognitionSpans": empty_recognition_spans(tuple(parts), captions),
             "coverage": {"start": float(coverage_start), "end": float(coverage_end)},
             "layout": {
                 "version": 1,
