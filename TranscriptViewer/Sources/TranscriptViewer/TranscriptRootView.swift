@@ -302,6 +302,8 @@ struct TranscriptRootView: View {
     @AppStorage("TranscriptViewer.playerHeight") var playerHeight = Double(Chrome.playerHeight)
     /// The video list's order, kept across launches.
     @AppStorage("TranscriptViewer.videoOrder") var videoOrder = VideoOrder.Key.broadcast
+    /// The live captures sheet: registering a stream and watching its chunks arrive.
+    @State private var showsLiveCapture = false
     @AppStorage("TranscriptViewer.videoNewestFirst") var videoNewestFirst = true
     @State var seamlessLoopMovie: SeamlessLoopMovie?
     /// The preset picker over the player, so a preset is chosen without the sidebar
@@ -613,6 +615,12 @@ struct TranscriptRootView: View {
                 .keyboardShortcut("f", modifiers: [.command])
                 .accessibilityLabel("検索画面を開く")
                 .accessibilityHint("字幕を検索して発話の先頭から再生します")
+                Button("配信中") {
+                    showsLiveCapture = true
+                }
+                .frame(minHeight: Chrome.hit)
+                .accessibilityLabel("配信中のYouTubeを取得")
+                .accessibilityHint("配信中のチャンク取得と処理を始め、切り抜きを作ります")
             }
             .navigationSplitViewColumnWidth(
                 min: Chrome.sidebarWidths.min, ideal: Chrome.sidebarWidths.ideal,
@@ -842,6 +850,9 @@ struct TranscriptRootView: View {
         )
         .sheet(isPresented: $session.showsSearch) {
             SearchScreen(session: session)
+        }
+        .sheet(isPresented: $showsLiveCapture) {
+            LiveCaptureView()
         }
         .alert("読み込みエラー", isPresented: $session.showsError) {
             Button("OK", role: .cancel) {}
