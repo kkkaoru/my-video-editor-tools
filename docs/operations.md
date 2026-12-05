@@ -740,7 +740,14 @@ is refused). Example (a YouTube recording):
   canvas rather than the picture's scale, so she keeps the crop layout's size, and hangs past the
   bottom edge. The rows the decorated page reaches into the measurement's bottom edge are measured
   and taken off (`picture_bottom`); a copy whose receipt was made before the fill was blurred is
-  made again (`fill`). `--display bust|screen` on `youtube_intake` writes the intent, and
+  made again (`fill`). A cut-out read on another host (`scripts/matte_remote_worker.py`, driven
+  over ssh to `my-win` or `colab-replay`) is denser — 15 a second — and `masks.json` carries the
+  rate, so the copy is cut at the rate its masks were read at; a sequence whose rate differs is
+  thrown away rather than replayed (`masks_for`). That worker must be given the window the copy
+  itself measures (`headroom`, e.g. 1406,446,490,612 — taller than the intake `inset`) and the
+  whole frame as `--context`: asked about the bust window alone, the model returns her pale
+  backdrop as foreground (74 % of the window against her 37 %), and `--black 0.35 --white 0.65`
+  then makes the edge crisp. `--display bust|screen` on `youtube_intake` writes the intent, and
   `--caption-preset` puts the Viewer's chosen subtitle combination beside the recording for its
   caption plan.
 - `speakers`: one speaker (several use the multi-speaker flow); `name` and `icon` feed the nameplate.

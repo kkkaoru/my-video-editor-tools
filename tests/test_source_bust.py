@@ -902,3 +902,97 @@ def test_the_fitted_intent_is_read_from_the_orientation(tmp_path: Path) -> None:
         is False
     )
     assert busted.fits(tmp_path / "unconfigured") is False
+
+
+def test_a_denser_matte_is_reused_and_cut_at_its_own_rate(tmp_path: Path) -> None:
+    """A matte read on another host is denser than the model service's five a second.
+
+    The copy has to be cut at the rate the masks were read at, or ffmpeg would play 87,000 masks
+    as if they were 29,000 and her silhouette would run ahead of the picture.
+    """
+    directory = tmp_path / "copy"
+    masks = directory / busted.MASKS
+    masks.mkdir(parents=True)
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"not really a movie")
+    for index in range(30):
+        (masks / f"mask-{index:05d}.png").write_bytes(b"x")
+    (directory / busted.MASKS_RECORD).write_text(
+        json.dumps(
+            {
+                "window": [0, 0, 490, 490],
+                "rate": 15,
+                "sourceSize": source.stat().st_size,
+                "seconds": 2.0,
+                "count": 30,
+                "bounds": [1, 2, 3, 4],
+            }
+        ),
+        encoding="utf-8",
+    )
+    found = busted.masks_for(source, directory, (0, 0, 490, 490), matte="true", ffprobe="ffprobe")
+    assert found.rate == 15
+    assert found.bounds == (1, 2, 3, 4)
+    command = busted.layers_command(
+        source,
+        tmp_path / "layers",
+        busted.Placement(
+            crop=(0, 0, 1080, 1920),
+            inset=(0, 0, 490, 490),
+            window=(0, 0, 490, 490),
+            placed=(204, 1168, 670, 836),
+        ),
+        {"r_frame_rate": "30/1", "time_base": "1/30"},
+        {},
+        ffmpeg="ffmpeg",
+        masks=found.directory,
+        copy=None,
+        rate=found.rate,
+    )
+    at = command.index(str(found.directory / "mask-%05d.png"))
+    assert command[at - 5 : at - 3] == ["-framerate", "15"]
+
+
+def test_a_mat_that_missed_the_window_is_remade_not_replayed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A matte read at fifteen a second must not be replayed as the five-a-second one.
+
+    The window it covered is measured by the copy, so a set made for another window is not this
+    sequence: it is thrown away and read again rather than cut at the wrong rate.
+    """
+    directory = tmp_path / "copy"
+    masks = directory / busted.MASKS
+    masks.mkdir(parents=True)
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"not really a movie")
+    for index in range(30):
+        (masks / f"mask-{index:05d}.png").write_bytes(b"x")
+    (masks / busted.MASKS_BOUNDS).write_text(
+        json.dumps({"width": 490, "height": 612, "bounds": [0, 0, 490, 612]}), encoding="utf-8"
+    )
+    (directory / busted.MASKS_RECORD).write_text(
+        json.dumps(
+            {
+                "window": [1406, 568, 490, 490],
+                "rate": 15,
+                "sourceSize": source.stat().st_size,
+                "seconds": 2.0,
+                "count": 30,
+                "bounds": [0, 0, 490, 612],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(busted, "seconds_of", lambda *_a, **_k: 2.0)
+    seen: list[Path] = []
+
+    def watched(_matte: str, _source: Path, where: Path, *_rest: object, **_keys: object) -> None:
+        seen.append(where)
+        assert not list(where.glob("mask-*.png")), "the stale masks were kept"
+
+    monkeypatch.setattr(busted, "read_spans", watched)
+    with pytest.raises(ReplayError):
+        busted.masks_for(source, directory, (1406, 446, 490, 612), matte="true")
+    assert seen == [masks]
+    assert not list(masks.glob("mask-*.png"))

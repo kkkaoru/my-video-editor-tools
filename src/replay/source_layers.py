@@ -91,6 +91,7 @@ def build(
             ffmpeg=ffmpeg,
             masks=masks.directory,
             copy=None,
+            rate=masks.rate,
             frames=len(video_pts(source, ffprobe)),
         ),  # fmt: skip
         check=True,

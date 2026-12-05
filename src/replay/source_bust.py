@@ -401,6 +401,7 @@ def render_command(
     *,
     ffmpeg: str,
     masks: Path,
+    rate: int = MATTE_RATE,
     frames: int | None = None,
 ) -> list[str]:
     colour = [
@@ -416,7 +417,7 @@ def render_command(
     )
     return [
         ffmpeg, "-v", "error", "-nostdin", "-i", str(source),
-        "-framerate", str(MATTE_RATE), "-start_number", "0", "-i", str(masks / "mask-%05d.png"),
+        "-framerate", str(rate), "-start_number", "0", "-i", str(masks / "mask-%05d.png"),
         "-filter_complex", graph(shape, str(stream["r_frame_rate"]), frames=frames),
         "-map", "[v]", "-map", "0:a", "-fps_mode", "passthrough",
         "-enc_time_base", str(Fraction(str(stream["time_base"]))),
@@ -435,6 +436,7 @@ def layers_command(
     ffmpeg: str,
     masks: Path,
     copy: Path | None,
+    rate: int = MATTE_RATE,
     frames: int | None = None,
 ) -> list[str]:
     """The copy, its two layers and the mask, all from one decode of the source.
@@ -452,14 +454,15 @@ def layers_command(
         if audio.get("codec_name") in decodable.AUDIO_CODECS
         else ["-c:a", "alac", "-sample_fmt", "s32p"]
     )
-    rate = str(stream["r_frame_rate"])
+    frame_rate = str(stream["r_frame_rate"])
     time_base = str(Fraction(str(stream["time_base"])))
     timing = ["-fps_mode", "passthrough", "-enc_time_base", time_base]
     panel = f"{int(BITRATE) * PANEL_BITRATE_SHARE:.0f}k" if BITRATE.endswith("k") else BITRATE
     return [
         ffmpeg, "-v", "error", "-nostdin", "-i", str(source),
-        "-framerate", str(MATTE_RATE), "-start_number", "0", "-i", str(masks / "mask-%05d.png"),
-        "-filter_complex", layers_graph(shape, rate, composite=copy is not None, frames=frames),
+        "-framerate", str(rate), "-start_number", "0", "-i", str(masks / "mask-%05d.png"),
+        "-filter_complex",
+        layers_graph(shape, frame_rate, composite=copy is not None, frames=frames),
         *(
             ["-map", "[v]", "-map", "0:a", *timing,
              "-c:v", "hevc_videotoolbox", "-b:v", BITRATE, "-tag:v", "hvc1", *colour,
@@ -750,6 +753,7 @@ class Masks:
 
     directory: Path
     bounds: tuple[int, int, int, int]  # x, y, width, height in window pixels
+    rate: int = MATTE_RATE  # masks per second; a remote matte reads them denser
 
     @property
     def cut(self) -> bool:
@@ -921,19 +925,30 @@ def masks_for(
         recorded = record(json.loads(receipt.read_text(encoding="utf-8")))
         made = len(list(masks.glob("mask-*.png")))
         bounds = recorded.get("bounds")
+        held = recorded.get("rate")
+        rate = held if isinstance(held, int) and held >= 1 else MATTE_RATE
         if (
             recorded.get("window") == list(inset)
-            and recorded.get("rate") == MATTE_RATE
+            and isinstance(held, int)
+            and rate == held
             and recorded.get("sourceSize") == source.stat().st_size
             and recorded.get("count") == made
             and isinstance(recorded.get("seconds"), float)
-            and made >= int(float(str(recorded["seconds"])) * MATTE_RATE) - 1
+            and made >= int(float(str(recorded["seconds"])) * rate) - 1
             and isinstance(bounds, list)
             and len(bounds) == 4
         ):
             box = [int(str(value)) for value in bounds]
-            return Masks(masks, (box[0], box[1], box[2], box[3]))
+            return Masks(masks, (box[0], box[1], box[2], box[3]), rate)
     masks.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # A sequence read at another density is not this one: the copy would play it at the wrong
+    # speed, and her silhouette would run ahead of the picture. It is thrown away, not reused.
+    if receipt.is_file():
+        held = record(json.loads(receipt.read_text(encoding="utf-8"))).get("rate")
+        if held != MATTE_RATE:
+            for old in list(masks.glob("mask-*.png")) + list(masks.glob("masks-bounds*.json")):
+                old.unlink()
+            receipt.unlink()
     duration = seconds_of(source, ffprobe)
     total = int(round(duration * MATTE_RATE))
     if total < 1:
@@ -1003,6 +1018,14 @@ def prepared(
     if directory.resolve() == source.resolve().parent:
         raise ReplayError("The bust copy needs a directory apart from its source")
     output, receipt = directory / source.name, directory / RECORD
+    # The masks say how densely they were read, and the copy is cut at that rate: a matte read on
+    # another host is denser than the model service's own five a second.
+    rate = MATTE_RATE
+    recorded_masks = directory / MASKS_RECORD
+    if recorded_masks.is_file():
+        found_rate = record(json.loads(recorded_masks.read_text(encoding="utf-8"))).get("rate")
+        if isinstance(found_rate, int) and not isinstance(found_rate, bool) and found_rate >= 1:
+            rate = found_rate
     if receipt.exists():
         recorded = record(json.loads(receipt.read_text(encoding="utf-8")))
         picture = recorded.get("picture")
@@ -1025,7 +1048,7 @@ def prepared(
         "sourceSHA256": sha256(source),
         "window": list(inset),
         "picture": picture,
-        "matte": {"rate": MATTE_RATE, "tool": MATTE},
+        "matte": {"rate": rate, "tool": MATTE},
         "codeVersion": CODE_VERSION,
         "fitted": fitted,
         "fill": FILL if fitted else None,
@@ -1039,7 +1062,7 @@ def prepared(
         seconds, wrote = recorded.get("seconds"), recorded.get("masks")
         if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
             seconds = seconds_of(source, ffprobe)
-        if not isinstance(wrote, int) or wrote < int(seconds * MATTE_RATE) - 1:
+        if not isinstance(wrote, int) or wrote < int(seconds * rate) - 1:
             raise ReplayError("The bust copy no longer matches its record; remove it to redo")
         return output
     stream = video_stream(source, ffprobe)
@@ -1072,6 +1095,7 @@ def prepared(
             ffmpeg=ffmpeg,
             masks=masks.directory,
             copy=partial,
+            rate=masks.rate,
             frames=len(pts),
         ),  # fmt: skip
         check=True,
