@@ -9,13 +9,21 @@ import type { Messages, PresetColor } from "../i18n/messages.ts";
 import { useMessages } from "../i18n/use-messages.ts";
 import { contrastRatio } from "../styling/contrast.ts";
 
-export interface ColorPickerProps {
+interface ColorPickerBase {
   label: string;
   /** Null is transparent. */
   value: string | null;
-  allowTransparent: boolean;
-  onChange: (value: string | null) => void;
 }
+
+/**
+ * A picker that forbids transparency can never hand back null, so its handler takes a colour and the
+ * callers that only draw a plate need no null check of their own.
+ */
+export type ColorPickerProps = ColorPickerBase &
+  (
+    | { allowTransparent: false; onChange: (value: string) => void }
+    | { allowTransparent?: true; onChange: (value: string | null) => void }
+  );
 
 interface Preset {
   name: PresetColor;
@@ -54,19 +62,29 @@ const markColor = (hex: string): string =>
 const swatchStyle = (value: string | null): { backgroundColor: string } | undefined =>
   value === null ? undefined : { backgroundColor: value };
 
-export function ColorPicker({ label, value, allowTransparent, onChange }: ColorPickerProps): VNode {
+export function ColorPicker(props: ColorPickerProps): VNode {
+  const { label, value, allowTransparent } = props;
   const messages: Messages = useMessages();
   const [open, setOpen] = useState<boolean>(false);
   // Null shows the colour itself; what is being typed stays until it leaves the field.
   const [typed, setTyped] = useState<string | null>(null);
+  // Only the transparent square passes null, and it is drawn only where transparency is allowed.
+  const pick: (value: string | null) => void =
+    props.allowTransparent === false
+      ? (next: string | null): void => {
+          if (next !== null) {
+            props.onChange(next);
+          }
+        }
+      : props.onChange;
   const choose = (next: string | null): void => {
-    onChange(next);
+    pick(next);
     setOpen(false);
   };
   const type = (text: string): void => {
     setTyped(text);
     if (HEX_COLOR.test(text)) {
-      onChange(text.toUpperCase());
+      pick(text.toUpperCase());
     }
   };
   return (
@@ -122,7 +140,7 @@ export function ColorPicker({ label, value, allowTransparent, onChange }: ColorP
               style={{ backgroundColor: value ?? CUSTOM_START }}
               aria-label={messages.colorCustom}
               value={value ?? CUSTOM_START}
-              onInput={({ currentTarget }): void => onChange(currentTarget.value.toUpperCase())}
+              onInput={({ currentTarget }): void => pick(currentTarget.value.toUpperCase())}
             />
             <Input
               className="w-28"

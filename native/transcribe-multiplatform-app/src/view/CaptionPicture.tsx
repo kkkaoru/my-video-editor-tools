@@ -1,8 +1,9 @@
 // Runs with bun: one frame of video as the settings would caption it, at whatever size the caller draws it.
 import type { VNode } from "preact";
-import type { Settings, SpeakerColor } from "../backend/types.ts";
+import type { Backing, Settings, SpeakerColor } from "../backend/types.ts";
 import {
   type FrameSize,
+  measureLine,
   type PreviewLayout,
   type PreviewRow,
   previewRows,
@@ -31,6 +32,45 @@ interface SafeZoneBandProps {
 const SAFE_ZONE_FILL: string = "rgb(0 0 0 / 0.3)";
 const SAFE_ZONE_LINE_RATIO: number = 0.005;
 const SAFE_ZONE_DASH_RATIO: number = 0.02;
+/** The backend's own plate padding and line height, so the preview and the export agree. */
+const BACKING_PADDING_EM: number = 0.22;
+const EM_LINE_HEIGHT: number = 150.0 / 82.95580110497238;
+
+/** The widest layer's reach in pixels: the plate covers the strokes, as `block_width` does. */
+const reachPx = (color: SpeakerColor, fontPx: number): number =>
+  (color.fill_width + color.outline_width + (color.rim === null ? 0 : color.rim_width)) * fontPx;
+
+interface PlateProps {
+  lines: string[];
+  x: number;
+  y: number;
+  fontPx: number;
+  lineHeightPx: number;
+  backing: Backing;
+  reach: number;
+}
+
+/** The zabuton behind one caption, drawn from the same numbers `backing_rect` uses. */
+const Plate = ({ lines, x, y, fontPx, lineHeightPx, backing, reach }: PlateProps): VNode | null => {
+  if (!backing.enabled || backing.opacity <= 0) {
+    return null;
+  }
+  const pad: number = BACKING_PADDING_EM * fontPx;
+  const widest: number = Math.max(0, ...lines.map((line) => measureLine(line, { fontPx, scale: 1 })));
+  const width: number = widest + 2 * pad + 2 * reach;
+  const height: number = fontPx * EM_LINE_HEIGHT + (lines.length - 1) * lineHeightPx + 2 * pad + 2 * reach;
+  return (
+    <rect
+      data-slot="backing"
+      x={x - width / 2}
+      y={y - height / 2}
+      width={width}
+      height={height}
+      fill={backing.color}
+      fillOpacity={backing.opacity}
+    />
+  );
+};
 
 /** One edge's strip and the line at its inner side; a zone of no width draws nothing. */
 const SafeZoneBand = ({ band, edge, size }: SafeZoneBandProps): VNode | null => {
@@ -74,35 +114,56 @@ export const CaptionPicture = ({
         size={frame}
       />
       {settings.speaker_count === 1 ? (
-        <LayeredText
-          lines={layout.lines}
-          x={layout.x}
-          y={layout.y}
-          fontFamily={settings.font_family}
-          fontPx={layout.renderedFontPx}
-          lineHeightPx={layout.lineHeightPx}
-          color={color}
-          strokeUnitPx={layout.strokeUnitPx}
-          frame={frame}
-        />
+        <>
+          <Plate
+            lines={layout.lines}
+            x={layout.x}
+            y={layout.y}
+            fontPx={layout.renderedFontPx}
+            lineHeightPx={layout.lineHeightPx}
+            backing={color.backing ?? settings.backing}
+            reach={reachPx(color, layout.renderedFontPx)}
+          />
+          <LayeredText
+            lines={layout.lines}
+            x={layout.x}
+            y={layout.y}
+            fontFamily={settings.font_family}
+            fontPx={layout.renderedFontPx}
+            lineHeightPx={layout.lineHeightPx}
+            color={color}
+            strokeUnitPx={layout.strokeUnitPx}
+            frame={frame}
+          />
+        </>
       ) : (
-        previewRows(layout, frame, settings).map(
-          ({ line, x, y }: PreviewRow, index: number): VNode => (
-            <LayeredText
-              key={line}
-              lines={[line]}
-              x={x}
-              y={y}
-              fontFamily={settings.font_family}
-              fontPx={layout.renderedFontPx}
-              lineHeightPx={layout.lineHeightPx}
-              // The first row is whoever is being edited.
-              color={index === 0 ? color : (settings.palette[index] ?? color)}
-              strokeUnitPx={layout.strokeUnitPx}
-              frame={frame}
-            />
-          ),
-        )
+        previewRows(layout, frame, settings).map(({ line, x, y }: PreviewRow, index: number): VNode => {
+          const rowColor: SpeakerColor = index === 0 ? color : (settings.palette[index] ?? color);
+          return (
+            <g key={line}>
+              <Plate
+                lines={[line]}
+                x={x}
+                y={y}
+                fontPx={layout.renderedFontPx}
+                lineHeightPx={layout.lineHeightPx}
+                backing={rowColor.backing ?? settings.backing}
+                reach={reachPx(rowColor, layout.renderedFontPx)}
+              />
+              <LayeredText
+                lines={[line]}
+                x={x}
+                y={y}
+                fontFamily={settings.font_family}
+                fontPx={layout.renderedFontPx}
+                lineHeightPx={layout.lineHeightPx}
+                color={rowColor}
+                strokeUnitPx={layout.strokeUnitPx}
+                frame={frame}
+              />
+            </g>
+          );
+        })
       )}
     </svg>
   );

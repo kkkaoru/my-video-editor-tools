@@ -27,6 +27,20 @@ export interface SpeakerColor {
   shadow_x: number;
   shadow_y: number;
   shadow_blur: number;
+  /** Null follows the look's own font family. */
+  font_family: string | null;
+  /** Null follows the look's own font size; a ratio of the short edge. */
+  font_ratio: number | null;
+  /** Null follows the look's own plate. */
+  backing: Backing | null;
+}
+
+/** A filled plate behind a caption ("zabuton"), drawn under the text. */
+export interface Backing {
+  enabled: boolean;
+  color: string;
+  /** 0 is invisible, 1 is solid. */
+  opacity: number;
 }
 
 export interface Placement {
@@ -40,6 +54,7 @@ export interface CaptionLook {
   palette: SpeakerColor[];
   font_family: string;
   font_ratio: number;
+  backing: Backing;
   line_height: number;
   row_spacing: number;
   rows_share_left: boolean;

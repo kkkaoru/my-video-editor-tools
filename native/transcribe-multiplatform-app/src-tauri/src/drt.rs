@@ -2,7 +2,7 @@
 //! Resolve keeps every colour, thickness and shadow. The templates come from a Resolve export with its
 //! machine id, paths and thumbnail removed; `{{...}}` slots take this video's values.
 
-use crate::captions::{Cue, Metrics};
+use crate::captions::{backing_rect, backing_rgba, Cue, Metrics};
 use crate::engines::{AudioInfo, VideoInfo};
 use crate::error::{AppError, AppResult};
 use crate::export::{escape_xml, frame_span, frame_tracks, title_layers, LayerKind, Transcript};
@@ -185,7 +185,11 @@ fn stroke_inputs(
 }
 
 /// The speaker's values as Text+ elements: 1 fill, 2 outline, 3 shadow, 4 rim, 5 thickened fill.
-fn look_inputs(color: &SpeakerColor, metrics: &Metrics) -> Vec<(String, LuaValue)> {
+fn look_inputs(
+    color: &SpeakerColor,
+    metrics: &Metrics,
+    font_scale: f64,
+) -> Vec<(String, LuaValue)> {
     let font_px = metrics.font_px;
     let em = font_px * metrics.rendered_scale;
     let mut inputs = color_inputs(1, &color.fill);
@@ -194,9 +198,9 @@ fn look_inputs(color: &SpeakerColor, metrics: &Metrics) -> Vec<(String, LuaValue
         let Some((stroke_color, per_side)) = &layer.stroke else {
             continue;
         };
-        // `title_layers` gives ratio x font size per side.
+        // `title_layers` gives ratio x font size per side, so a larger font strokes proportionally wider.
         let drawn_px = per_side / font_px * STROKE_PX_PER_RATIO;
-        let thickness = drawn_px / em / STROKE_PER_THICKNESS;
+        let thickness = drawn_px / em / STROKE_PER_THICKNESS * font_scale;
         outermost = outermost.max(thickness);
         inputs.extend(match layer.kind {
             LayerKind::Rim => stroke_inputs(4, true, stroke_color, thickness),
@@ -245,13 +249,14 @@ fn cue_inputs(
         ),
         (
             "Font".to_owned(),
-            LuaValue::Text(settings.font_family.clone()),
+            LuaValue::Text(settings.font_family_for(cue.speaker).to_owned()),
         ),
         ("Style".to_owned(), LuaValue::Text(FONT_STYLE.to_owned())),
         (
             "Size".to_owned(),
             LuaValue::Number(
-                metrics.font_px * metrics.rendered_scale * cue.scale / (EM_PER_SIZE * width),
+                metrics.font_px * cue.font_scale * metrics.rendered_scale * cue.scale
+                    / (EM_PER_SIZE * width),
             ),
         ),
         (
@@ -272,7 +277,11 @@ fn cue_inputs(
             LuaValue::Point(cue.x / width, 1.0 - cue.y / height),
         ),
     ];
-    inputs.extend(look_inputs(settings.color_for(cue.speaker), metrics));
+    inputs.extend(look_inputs(
+        settings.color_for(cue.speaker),
+        metrics,
+        cue.font_scale,
+    ));
     inputs
 }
 
@@ -305,12 +314,64 @@ fn composition_value(kind: u32, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A one-tool Fusion composition: a Text+ with `inputs` feeding the title's output.
-fn composition(inputs: &[(String, LuaValue)], frames: u64, info: &VideoInfo) -> AppResult<String> {
+/// A caption's plate in Fusion's normalized coordinates: its centre and size.
+struct Plate {
+    center: (f64, f64),
+    width: f64,
+    height: f64,
+    rgba: (u8, u8, u8, f64),
+}
+
+fn plate_of(cue: &Cue, transcript: &Transcript, settings: &Settings) -> Option<Plate> {
+    let info = &transcript.info;
+    let rect = backing_rect(cue, &transcript.metrics, settings)?;
+    let (red, green, blue, alpha) = backing_rgba(&settings.backing_for(cue.speaker));
+    Some(Plate {
+        center: (
+            rect.x / f64::from(info.width),
+            1.0 - rect.y / f64::from(info.height),
+        ),
+        width: rect.width / f64::from(info.width),
+        height: rect.height / f64::from(info.height),
+        rgba: (red, green, blue, alpha),
+    })
+}
+
+/// A Fusion composition: a Text+ with `inputs`, over a plate when the caption has one, feeding the
+/// title's output.
+fn composition(
+    inputs: &[(String, LuaValue)],
+    frames: u64,
+    info: &VideoInfo,
+    plate: Option<&Plate>,
+) -> AppResult<String> {
     let last = frames.saturating_sub(1);
-    let tools = format!(
-        "{{ Template = TextPlus {{ CtrlWZoom = false, Inputs = {{ {} }}, ViewInfo = OperatorInfo {{ Pos = {{ 220, 49.5 }} }}, Version = 1 }}, MediaOut1 = MediaOut {{ Inputs = {{ Index = Input {{ Value = \"0\", }}, Input = Input {{ SourceOp = \"Template\", Source = \"Output\", }} }}, ViewInfo = OperatorInfo {{ Pos = {{ 440, 49.5 }} }}, }} }} ",
+    let title = format!(
+        "TextPlus {{ CtrlWZoom = false, Inputs = {{ {} }}, ViewInfo = OperatorInfo {{ Pos = {{ 220, 49.5 }} }}, Version = 1 }}",
         lua_inputs(inputs)
+    );
+    // A Text+ has no plate of its own: a masked Background under it is the only one Fusion draws.
+    let (body, last_op) = plate.map_or_else(
+        || (format!("Template = {title}"), "Template"),
+        |plate| {
+            let (red, green, blue, alpha) = plate.rgba;
+            let (x, y) = plate.center;
+            (
+                format!(
+                    "Background1 = Background {{ Inputs = {{ Red = Input {{ Value = {:.5}, }}, Green = Input {{ Value = {:.5}, }}, Blue = Input {{ Value = {:.5}, }}, Alpha = Input {{ Value = {:.5}, }}, EffectMask = Input {{ SourceOp = \"Rectangle1\", Source = \"Mask\", }} }}, ViewInfo = OperatorInfo {{ Pos = {{ 0, 49.5 }} }}, }}, Rectangle1 = Rectangle {{ Inputs = {{ Center = Input {{ Value = {{ {x:.5}, {y:.5} }}, }}, Width = Input {{ Value = {:.5}, }}, Height = Input {{ Value = {:.5}, }}, }} , ViewInfo = OperatorInfo {{ Pos = {{ 110, 49.5 }} }}, }}, Template = {title}, Merge1 = Merge {{ Inputs = {{ Background = Input {{ SourceOp = \"Background1\", Source = \"Output\", }}, Foreground = Input {{ SourceOp = \"Template\", Source = \"Output\", }} }}, ViewInfo = OperatorInfo {{ Pos = {{ 330, 49.5 }} }}, }} ",
+                    f64::from(red) / 255.0,
+                    f64::from(green) / 255.0,
+                    f64::from(blue) / 255.0,
+                    alpha,
+                    plate.width,
+                    plate.height,
+                ),
+                "Merge1",
+            )
+        },
+    );
+    let tools = format!(
+        "{{ {body}, MediaOut1 = MediaOut {{ Inputs = {{ Index = Input {{ Value = \"0\", }}, Input = Input {{ SourceOp = \"{last_op}\", Source = \"Output\", }} }}, ViewInfo = OperatorInfo {{ Pos = {{ 440, 49.5 }} }}, }} }} ",
     );
     let head = format!(
         "Composition {{ CurrentTime = 0, RenderRange = {{ 0, {last} }}, GlobalRange = {{ 0, {last} }}, CurrentID = 3, HiQ = true, PlaybackUpdateMode = 0, StereoMode = false, Version = \"{RESOLVE_VERSION}\", SavedOutputs = 0, HeldTools = 0, DisabledTools = 0, LockedTools = 0, AudioOffset = 0, Resumable = true, OutputClips = {{ }}, CustomData = {{ TEMPLATE_ID = \"Text+\" }}, Frames = {{ }}, Prefs = {{ Comp = {{ FrameFormat = {{ Width = {width}, Height = {height}, DepthFull = 3, DepthPreview = 3, DepthInteractive = 3, }}, Unsorted = {{ GlobalEnd = {last} }}, }} }}, Compressed = true, }}",
@@ -544,6 +605,7 @@ fn title_xml(
     let info = &transcript.info;
     let (start, frames) = frame_span(cue.start, cue.end, info);
     let inputs = cue_inputs(cue, transcript, settings, frames);
+    let plate = plate_of(cue, transcript, settings);
     let values = [
         ("title_id", ids.uuid(&format!("title-{index}"))),
         ("comp_id", ids.uuid(&format!("comp-{index}"))),
@@ -551,7 +613,10 @@ fn title_xml(
         ("title_fields", title_fields(start)),
         ("start", start.to_string()),
         ("duration", frames.to_string()),
-        ("composition", composition(&inputs, frames, info)?),
+        (
+            "composition",
+            composition(&inputs, frames, info, plate.as_ref())?,
+        ),
         (
             "title_timemap",
             timemap_hex(frames.saturating_sub(1) as f64 / fps(info)),
@@ -729,6 +794,7 @@ mod tests {
             x: 360.0,
             y: 960.0,
             scale: 1.0,
+            font_scale: 1.0,
         }
     }
 
@@ -934,6 +1000,9 @@ mod tests {
             shadow_x: 0.02,
             shadow_y: -0.03,
             shadow_blur: 5.0,
+            font_family: None,
+            font_ratio: None,
+            backing: None,
         };
         let bytes = render(
             &transcript(VERTICAL, vec![cue(1.0, 2.0, Some(1), &["はい"])]),

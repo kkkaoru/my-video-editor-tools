@@ -736,7 +736,7 @@ fn a_job_without_a_whisper_model_names_it() {
         )
         .unwrap_err()
         .to_string(),
-        "model whisper-large-v3-turbo is not installed"
+        "model parakeet-ja-dialogue is not installed"
     );
 }
 
@@ -1819,6 +1819,7 @@ fn statuses_describe_every_entry_for_this_hardware() {
     assert_eq!(
         rows.iter().map(|row| row.id).collect::<Vec<_>>(),
         vec![
+            "parakeet-ja-dialogue",
             "whisper-large-v3-turbo",
             "nemotron-3.5-speaker",
             "mossformer2-ss-16k",
@@ -1857,7 +1858,8 @@ fn statuses_describe_every_entry_for_this_hardware() {
             .collect::<Vec<_>>(),
         Vec::<&str>::new()
     );
-    assert_eq!(rows[0].download_bytes, 1_617_824_864);
+    // The default model comes first, and the test checks the size the catalog would download.
+    assert_eq!(rows[0].download_bytes, 661_012_608);
 }
 
 #[test]

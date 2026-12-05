@@ -12,7 +12,7 @@ out="$local_dir/dist-local"
 cross="$local_dir/cross"
 windows_target=x86_64-pc-windows-msvc
 cargo_xwin_version=0.23.1
-export CARGO_TARGET_DIR="$local_dir/target"
+export CARGO_TARGET_DIR="$local_dir/target-$choice"
 export RUNTIME_WORK_DIR="$local_dir/runtime-work"
 mkdir -p "$out"
 
@@ -33,6 +33,9 @@ resources_config() { # distribution
 
 build_macos() {
   fetch_runtime macos
+  # Warm the target dir from the lock first: tauri's own cargo run re-resolves and then trips over
+  # the `time` proc-macro (E0463); an already-built graph is reused instead.
+  (cd "$app_dir/src-tauri" && cargo build --release --locked)
   (cd "$app_dir" && bunx tauri build --bundles app --config "$(resources_config macos)")
   # --norsrc: other unzip tools would otherwise leave ._ files that break the bundle's signature.
   ditto -c -k --norsrc --keepParent "$CARGO_TARGET_DIR/release/bundle/macos/Transcribe Captions.app" "$out/Transcribe-Captions-macos-arm64.zip"

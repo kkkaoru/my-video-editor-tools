@@ -110,6 +110,8 @@ pub struct Tools {
     /// Always the CPU build: Silero needs no GPU, and it takes a fraction of a percent of the audio's length.
     pub voice_detector: PathBuf,
     pub nemo: PathBuf,
+    /// `speech.cpp`, which runs the Parakeet GGUF models; absent in builds that do not bundle it.
+    pub speech: Option<PathBuf>,
     /// The build `nemo` and `whisper` actually came from.
     pub backend: Backend,
     /// Run Whisper on the CPU whichever build it is: its model does not fit the GPU's memory.
@@ -197,6 +199,11 @@ impl Tools {
             whisper: whisper.map_or_else(|| plain("whisper", "whisper-cli"), Ok)?,
             voice_detector: plain("whisper", "whisper-vad-speech-segments")?,
             nemo: nemo.map_or_else(|| plain("nemo", "nemo-speech"), Ok)?,
+            speech: find_tool(
+                &bundled.join("speech"),
+                &exe_name("speech"),
+                TOOL_SEARCH_DEPTH,
+            ),
         })
     }
 }
@@ -731,6 +738,12 @@ pub fn transcribe(
     cancel: &CancelToken,
     progress: &mut dyn FnMut(f64),
 ) -> AppResult<Vec<Word>> {
+    if model
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("gguf"))
+    {
+        return transcribe_parakeet(tools, model, wav, cancel, progress);
+    }
     let run = WhisperRun {
         model,
         language,
@@ -758,6 +771,54 @@ pub fn transcribe(
         progress(FIRST_PASS_PROGRESS + fraction * (1.0 - FIRST_PASS_PROGRESS));
     });
     with_redone_ranges(words, &ranges, redone)
+}
+
+/// Runs speech.cpp for a Parakeet GGUF: one file in, every word with its time out.
+fn transcribe_parakeet(
+    tools: &Tools,
+    model: &Path,
+    wav: &Path,
+    cancel: &CancelToken,
+    progress: &mut dyn FnMut(f64),
+) -> AppResult<Vec<Word>> {
+    let program = tools.speech.as_ref().ok_or_else(|| {
+        AppError::Invalid("speech.cpp is missing from the runtime; reinstall the app".to_owned())
+    })?;
+    cancel.check()?;
+    progress(0.0);
+    let mut command = background_command(program);
+    command
+        .arg("asr")
+        .arg(model)
+        .args(["--format", "json", "--timestamps"])
+        .arg(wav);
+    let json = run_capture(command, "speech")?;
+    progress(1.0);
+    parakeet_words(&json)
+}
+
+/// The words speech.cpp timed; the tokens it writes without text carry nothing.
+fn parakeet_words(json: &[u8]) -> AppResult<Vec<Word>> {
+    let value: Value = serde_json::from_slice(json)
+        .map_err(|error| AppError::Invalid(format!("speech.cpp wrote no JSON: {error}")))?;
+    let tokens = value["tokens"].as_array();
+    Ok(tokens.map_or_else(Vec::new, |tokens| {
+        tokens
+            .iter()
+            .filter_map(|token| {
+                let text = token["text"].as_str()?;
+                if text.trim().is_empty() {
+                    return None;
+                }
+                Some(Word {
+                    start: token["start"].as_f64()?,
+                    end: token["end"].as_f64()?,
+                    text: text.to_owned(),
+                    speaker: None,
+                })
+            })
+            .collect()
+    }))
 }
 
 /// Each range on its own, without the text before it.
@@ -1299,6 +1360,7 @@ mod tests {
             whisper_cpu: whisper_cpu.map(Into::into),
             voice_detector: "d".into(),
             nemo: "n".into(),
+            speech: None,
             whisper_without_gpu: false,
             backend: Backend::Vulkan,
         }
@@ -1309,6 +1371,25 @@ mod tests {
             tool: "whisper-cli".to_owned(),
             detail: "exit code: 0xc000001d".to_owned(),
         }
+    }
+
+    #[test]
+    fn speech_cpp_tokens_become_words_and_empty_ones_are_dropped() {
+        let json = br#"{"text":"ab","stop":"complete","tokens":[
+            {"start":0,"end":0.16,"text":""},
+            {"start":0.16,"end":0.4,"text":"a"},
+            {"start":0.4,"end":0.64,"text":"b"}]}"#;
+        let words = parakeet_words(json).unwrap();
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0].text, "a");
+        assert!((words[0].start - 0.16).abs() < 1e-9);
+        assert!((words[1].end - 0.64).abs() < 1e-9);
+        assert_eq!(words[0].speaker, None);
+    }
+
+    #[test]
+    fn speech_cpp_output_that_is_not_json_is_an_error() {
+        assert!(parakeet_words(b"not json").is_err());
     }
 
     #[test]
@@ -1587,6 +1668,7 @@ mod tests {
             whisper_cpu: None,
             voice_detector: "d".into(),
             nemo: "n".into(),
+            speech: None,
             whisper_without_gpu: false,
             backend: Backend::Default,
         };
@@ -1632,6 +1714,7 @@ mod tests {
             whisper_cpu: None,
             voice_detector: "d".into(),
             nemo: "n".into(),
+            speech: None,
             whisper_without_gpu: false,
             backend: Backend::Default,
         };

@@ -7,7 +7,7 @@ import { Alert } from "@/components/ui/alert.tsx";
 import { Button } from "@/components/ui/button.tsx";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card.tsx";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible.tsx";
-import type { SpeakerColor, SubtitleFormat } from "../backend/types.ts";
+import type { Backing, SpeakerColor, SubtitleFormat } from "../backend/types.ts";
 import { format, type Messages } from "../i18n/messages.ts";
 import { useMessages } from "../i18n/use-messages.ts";
 import type { FrameSize } from "../layout/preview-layout.ts";
@@ -25,6 +25,171 @@ export interface SpeakerColorsProps {
   openSlot: number | null;
   onOpenSlotChange: (slot: number | null) => void;
   onChange: (palette: SpeakerColor[]) => void;
+}
+
+const BACKING_ON: string = "on";
+const BACKING_OFF: string = "off";
+const FOLLOW: string = "follow";
+
+/// The choice a plate's setting stands for; a speaker that follows the look has no plate of its own.
+function backingChoice(backing: Backing | null): string {
+  if (backing === null) {
+    return FOLLOW;
+  }
+  return backing.enabled ? BACKING_ON : BACKING_OFF;
+}
+const OWN: string = "own";
+const FONT_RATIO_MAX: number = 12;
+const FONT_RATIO_STEP: number = 0.2;
+const DEFAULT_FONT_RATIO: number = 0.04;
+const DEFAULT_BACKING: Backing = { enabled: false, color: "#000000", opacity: 0.5 };
+
+interface ChoiceRowProps {
+  label: string;
+  value: string;
+  choices: { value: string; label: string }[];
+  onChange: (value: string) => void;
+}
+
+/** One labelled set of buttons, for the per-speaker follow/own choices. */
+function ChoiceRow({ label, value, choices, onChange }: ChoiceRowProps): VNode {
+  return (
+    <div className="grid grid-cols-[8rem_minmax(0,1fr)] items-center gap-2">
+      <span className="text-sm font-medium">{label}</span>
+      <div className="flex gap-1">
+        {choices.map((choice) => (
+          <Button
+            key={choice.value}
+            variant={choice.value === value ? "default" : "outline"}
+            aria-pressed={choice.value === value}
+            onClick={(): void => onChange(choice.value)}
+          >
+            {choice.label}
+          </Button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+interface TypeSectionProps {
+  name: string;
+  color: SpeakerColor;
+  onChange: (color: SpeakerColor) => void;
+}
+
+/** A speaker's own font family and size, and their own plate, each able to follow the look instead. */
+function TypeSection({ name, color, onChange }: TypeSectionProps): VNode {
+  const messages: Messages = useMessages();
+  const backing: Backing | null = color.backing;
+  const plate: Backing = backing ?? DEFAULT_BACKING;
+  return (
+    <div className="-mx-2 grid gap-2 rounded-lg p-2 ring-1 ring-border">
+      <ChoiceRow
+        label={messages.fontFamily}
+        value={color.font_family === null ? FOLLOW : OWN}
+        choices={[
+          { value: FOLLOW, label: messages.followLook },
+          { value: OWN, label: messages.fontFamily },
+        ]}
+        onChange={(choice: string): void =>
+          onChange({ ...color, font_family: choice === FOLLOW ? null : (color.font_family ?? "") })
+        }
+      />
+      {color.font_family === null ? null : (
+        <input
+          type="text"
+          aria-label={`${name}: ${messages.fontFamily}`}
+          className="h-9 rounded-md border border-input bg-transparent px-3 text-sm"
+          value={color.font_family}
+          onChange={(event: Event): void =>
+            onChange({ ...color, font_family: (event.target as HTMLInputElement).value })
+          }
+        />
+      )}
+      <ChoiceRow
+        label={messages.fontSize}
+        value={color.font_ratio === null ? FOLLOW : OWN}
+        choices={[
+          { value: FOLLOW, label: messages.followLook },
+          { value: OWN, label: messages.fontSize },
+        ]}
+        onChange={(choice: string): void =>
+          onChange({
+            ...color,
+            font_ratio: choice === FOLLOW ? null : (color.font_ratio ?? DEFAULT_FONT_RATIO),
+          })
+        }
+      />
+      {color.font_ratio === null ? null : (
+        <LayerAdjust
+          wide
+          label={`${name}: ${messages.fontSize}`}
+          value={color.font_ratio * LAYER_WIDTH_SCALE * LAYER_WIDTH_SCALE}
+          min={1}
+          max={FONT_RATIO_MAX * LAYER_WIDTH_SCALE}
+          scale={1}
+          step={FONT_RATIO_STEP * LAYER_WIDTH_SCALE}
+          unit={PERCENT_SIGN}
+          disabled={false}
+          onChange={(percent: number): void =>
+            onChange({ ...color, font_ratio: percent / LAYER_WIDTH_SCALE / LAYER_WIDTH_SCALE })
+          }
+        />
+      )}
+      <ChoiceRow
+        label={messages.backingHeading}
+        value={backingChoice(backing)}
+        choices={[
+          { value: FOLLOW, label: messages.followLook },
+          { value: BACKING_ON, label: messages.backingOn },
+          { value: BACKING_OFF, label: messages.backingOff },
+        ]}
+        onChange={(choice: string): void =>
+          onChange({
+            ...color,
+            backing: choice === FOLLOW ? null : { ...plate, enabled: choice === BACKING_ON },
+          })
+        }
+      />
+      {backing === null ? null : (
+        <>
+          <LayerRow
+            label={messages.backingColor}
+            picker={
+              <ColorPicker
+                label={`${name}: ${messages.backingColor}`}
+                value={backing.color}
+                allowTransparent={false}
+                onChange={(next: string): void =>
+                  onChange({ ...color, backing: { ...backing, color: next } })
+                }
+              />
+            }
+          />
+          <LayerRow
+            label={messages.backingOpacity}
+            adjust={
+              <LayerAdjust
+                wide
+                label={`${name}: ${messages.backingOpacity}`}
+                value={backing.opacity * LAYER_WIDTH_SCALE}
+                min={0}
+                max={LAYER_WIDTH_SCALE}
+                scale={1}
+                step={1}
+                unit={PERCENT_SIGN}
+                disabled={!backing.enabled}
+                onChange={(percent: number): void =>
+                  onChange({ ...color, backing: { ...backing, opacity: percent / LAYER_WIDTH_SCALE } })
+                }
+              />
+            }
+          />
+        </>
+      )}
+    </div>
+  );
 }
 
 interface SlotProps {
@@ -74,6 +239,9 @@ const FIRST_SPEAKER: SpeakerColor = {
   rim: null,
   rim_width: 3 / 88,
   ...NO_SHADOW,
+  font_family: null,
+  font_ratio: null,
+  backing: null,
 };
 /** What a speaker after the first starts from: a white outline, and the outer edge transparent. */
 const LATER_SPEAKER: Omit<SpeakerColor, "fill"> = {
@@ -83,6 +251,9 @@ const LATER_SPEAKER: Omit<SpeakerColor, "fill"> = {
   rim: null,
   rim_width: 3 / 88,
   ...NO_SHADOW,
+  font_family: null,
+  font_ratio: null,
+  backing: null,
 };
 const NEW_SLOT_FILL: string = "#FFFFFF";
 const FIRST_COLOURS: string[] = ["#005A9C", "#6A1FA8", "#0B672C", "#A3123A", "#8A4500", "#7A1D7A", "#006262"];
@@ -315,6 +486,7 @@ function SpeakerSlot({ slot, color, name, fontFamily, onChange }: SlotProps): VN
             />
           </CollapsibleContent>
         </Collapsible>
+        <TypeSection name={name} color={color} onChange={onChange} />
       </AccordionPanel>
       {meetsAa(ratio) ? null : (
         <Alert className="mb-4">{format(messages.contrastWarning, { name, ratio: ratio.toFixed(1) })}</Alert>

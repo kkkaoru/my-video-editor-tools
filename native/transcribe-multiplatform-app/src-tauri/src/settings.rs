@@ -31,6 +31,8 @@ const OTHER_FILLS: [&str; MAX_SPEAKER_COLORS - 1] = [
 const FONT_FAMILY: &str = "Noto Sans JP";
 /// 52 px at 1080p: the repository's single-speaker caption size.
 const DEFAULT_FONT_RATIO: f64 = 0.048;
+/// A caption plate is half see-through until the user says otherwise.
+const DEFAULT_BACKING_OPACITY: f64 = 0.5;
 /// Style 20's white band is about 11% of the font size on each side.
 const DEFAULT_OUTLINE_RATIO: f64 = 0.16;
 /// The defaults until version 3: a thin glyph in a thin band, hard to read at several rows.
@@ -83,6 +85,35 @@ pub struct SpeakerColor {
     pub shadow_y: f64,
     #[serde(default = "default_shadow_blur")]
     pub shadow_blur: f64,
+    /// `None` follows the global font family.
+    #[serde(default)]
+    pub font_family: Option<String>,
+    /// `None` follows the global font size.
+    #[serde(default)]
+    pub font_ratio: Option<f64>,
+    /// `None` follows the global backing plate.
+    #[serde(default)]
+    pub backing: Option<Backing>,
+}
+
+/// A filled plate behind a caption ("zabuton"), drawn under the text of every line.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Backing {
+    pub enabled: bool,
+    pub color: String,
+    /// 0 is invisible, 1 is solid.
+    pub opacity: f64,
+}
+
+impl Default for Backing {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            color: BLACK.to_owned(),
+            opacity: DEFAULT_BACKING_OPACITY,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -177,6 +208,9 @@ pub struct Settings {
     pub font_family: String,
     /// Font size as a fraction of the frame's short edge.
     pub font_ratio: f64,
+    /// The plate every caption sits on unless its speaker sets one.
+    #[serde(default)]
+    pub backing: Backing,
     /// Distance between caption lines as a multiple of the font size.
     pub line_height: f64,
     /// Distance between the rows of voices at once, as a multiple of the font size.
@@ -226,11 +260,15 @@ impl Default for Settings {
                 shadow_x: DEFAULT_SHADOW_OFFSET,
                 shadow_y: -DEFAULT_SHADOW_OFFSET,
                 shadow_blur: DEFAULT_SHADOW_BLUR,
+                font_family: None,
+                font_ratio: None,
+                backing: None,
             })
             .chain(OTHER_FILLS.iter().map(|fill| white_outlined(fill)))
             .collect(),
             font_family: FONT_FAMILY.to_owned(),
             font_ratio: DEFAULT_FONT_RATIO,
+            backing: Backing::default(),
             line_height: DEFAULT_LINE_HEIGHT,
             row_spacing: DEFAULT_ROW_SPACING,
             rows_share_left: true,
@@ -289,6 +327,9 @@ fn white_outlined(fill: &str) -> SpeakerColor {
         shadow_x: DEFAULT_SHADOW_OFFSET,
         shadow_y: -DEFAULT_SHADOW_OFFSET,
         shadow_blur: DEFAULT_SHADOW_BLUR,
+        font_family: None,
+        font_ratio: None,
+        backing: None,
     }
 }
 
@@ -341,7 +382,30 @@ fn validate_color(color: &SpeakerColor) -> AppResult<()> {
         )?;
         validate_ratio("shadow_blur", color.shadow_blur, 0.0, MAX_SHADOW_BLUR)?;
     }
+    if let Some(family) = color.font_family.as_deref() {
+        if family.trim().is_empty() || family.contains(FONT_FAMILY_FORBIDDEN) {
+            return Err(AppError::Invalid(
+                "a speaker's font family is empty or has markup characters".into(),
+            ));
+        }
+    }
+    if let Some(ratio) = color.font_ratio {
+        validate_ratio("a speaker's font_ratio", ratio, 0.01, 0.3)?;
+    }
+    if let Some(backing) = color.backing.as_ref() {
+        validate_backing(backing)?;
+    }
     Ok(())
+}
+
+fn validate_backing(backing: &Backing) -> AppResult<()> {
+    if !is_hex_color(&backing.color) {
+        return Err(AppError::Invalid(format!(
+            "a caption plate colour must be #RRGGBB, got {}",
+            backing.color
+        )));
+    }
+    validate_ratio("caption plate opacity", backing.opacity, 0.0, 1.0)
 }
 
 /// Moves `outline_ratio` and `rim_ratio`, which applied to every speaker in earlier versions, into each
@@ -476,6 +540,7 @@ impl Settings {
             ));
         }
         self.palette.iter().try_for_each(validate_color)?;
+        validate_backing(&self.backing)?;
         validate_ratio("font_ratio", self.font_ratio, 0.01, 0.3)?;
         validate_ratio("line_height", self.line_height, 1.0, 3.0)?;
         validate_ratio("row_spacing", self.row_spacing, 1.0, 3.0)?;
@@ -543,6 +608,41 @@ impl Settings {
         let number = speaker.unwrap_or(1).max(1);
         let slot = (number as usize - 1) % self.palette.len().min(MAX_SPEAKER_COLORS);
         &self.palette[slot]
+    }
+
+    /// The font family for a speaker: their own when set, the global one otherwise.
+    #[must_use]
+    pub fn font_family_for(&self, speaker: Option<u32>) -> &str {
+        self.color_for(speaker)
+            .font_family
+            .as_deref()
+            .unwrap_or(&self.font_family)
+    }
+
+    /// The font size for a speaker as a fraction of the short edge.
+    #[must_use]
+    pub fn font_ratio_for(&self, speaker: Option<u32>) -> f64 {
+        self.color_for(speaker)
+            .font_ratio
+            .unwrap_or(self.font_ratio)
+    }
+
+    /// The caption plate for a speaker: their own when set, the global one otherwise.
+    #[must_use]
+    pub fn backing_for(&self, speaker: Option<u32>) -> Backing {
+        self.color_for(speaker)
+            .backing
+            .clone()
+            .unwrap_or_else(|| self.backing.clone())
+    }
+
+    /// The largest font any speaker uses, so a row is laid out to fit whoever ends up speaking it.
+    #[must_use]
+    pub fn widest_font_ratio(&self) -> f64 {
+        self.palette
+            .iter()
+            .filter_map(|color| color.font_ratio)
+            .fold(self.font_ratio, f64::max)
     }
 
     pub fn load(path: &Path) -> AppResult<Self> {
@@ -1182,6 +1282,9 @@ mod tests {
                 shadow_x: DEFAULT_SHADOW_OFFSET,
                 shadow_y: -DEFAULT_SHADOW_OFFSET,
                 shadow_blur: DEFAULT_SHADOW_BLUR,
+                font_family: None,
+                font_ratio: None,
+                backing: None,
             }
         );
         assert_eq!(settings.palette[1].outline, "#FFFFFF");
@@ -1259,6 +1362,9 @@ mod tests {
                 shadow_x: DEFAULT_SHADOW_OFFSET,
                 shadow_y: -DEFAULT_SHADOW_OFFSET,
                 shadow_blur: DEFAULT_SHADOW_BLUR,
+                font_family: None,
+                font_ratio: None,
+                backing: None,
             }
         );
         assert_eq!(
@@ -1274,6 +1380,9 @@ mod tests {
                 shadow_x: DEFAULT_SHADOW_OFFSET,
                 shadow_y: -DEFAULT_SHADOW_OFFSET,
                 shadow_blur: DEFAULT_SHADOW_BLUR,
+                font_family: None,
+                font_ratio: None,
+                backing: None,
             }
         );
     }
@@ -1339,6 +1448,9 @@ mod tests {
                 shadow_x: DEFAULT_SHADOW_OFFSET,
                 shadow_y: -DEFAULT_SHADOW_OFFSET,
                 shadow_blur: DEFAULT_SHADOW_BLUR,
+                font_family: None,
+                font_ratio: None,
+                backing: None,
             }
         );
     }

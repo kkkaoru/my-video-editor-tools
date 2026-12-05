@@ -23,10 +23,14 @@ const settingsWith = (anchor: Anchor, offsetX: number, offsetY: number): Setting
       shadow_x: 0.03,
       shadow_y: -0.03,
       shadow_blur: 5,
+      font_family: null,
+      font_ratio: null,
+      backing: null,
     },
   ],
   font_family: "Sans",
   font_ratio: 0.05,
+  backing: { enabled: false, color: "#000000", opacity: 0.5 },
   width_ratio: 0.8,
   safe_left_percent: 0,
   safe_right_percent: 0,
@@ -372,6 +376,9 @@ it("takes every drawn layer of the first speaker off the line width", () => {
         shadow_x: 0.03,
         shadow_y: -0.03,
         shadow_blur: 5,
+        font_family: null,
+        font_ratio: null,
+        backing: null,
       },
     ],
   };
@@ -393,6 +400,9 @@ it("does not count a transparent outer edge", () => {
         shadow_x: 0.03,
         shadow_y: -0.03,
         shadow_blur: 5,
+        font_family: null,
+        font_ratio: null,
+        backing: null,
       },
     ],
   };
@@ -411,6 +421,9 @@ it("takes the widest edge of all speakers off the line width", () => {
     shadow_x: 0.03,
     shadow_y: -0.03,
     shadow_blur: 5,
+    font_family: null,
+    font_ratio: null,
+    backing: null,
   };
   const base: Settings = settingsWith("video_top", 0, 0);
   expect(

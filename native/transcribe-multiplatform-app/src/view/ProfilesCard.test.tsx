@@ -21,10 +21,14 @@ const SETTINGS: Settings = {
       shadow_x: 0.03,
       shadow_y: -0.03,
       shadow_blur: 5,
+      font_family: null,
+      font_ratio: null,
+      backing: null,
     },
   ],
   font_family: "Sans",
   font_ratio: 0.05,
+  backing: { enabled: false, color: "#000000", opacity: 0.5 },
   row_spacing: 1.45,
   rows_share_left: true,
   line_height: 1.4,
@@ -71,6 +75,7 @@ const PROFILE: Profile = {
     safe_left_percent: SETTINGS.safe_left_percent,
     safe_right_percent: SETTINGS.safe_right_percent,
     placement: SETTINGS.placement,
+    backing: SETTINGS.backing,
   },
 };
 

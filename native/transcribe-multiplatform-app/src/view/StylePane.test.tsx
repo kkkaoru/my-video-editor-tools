@@ -1,7 +1,7 @@
 // Runs with bun: every style control reports its change, and the preview follows the settings.
 import { invoke } from "@tauri-apps/api/core";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/preact";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, type Mock, vi } from "vitest";
 import type { Settings, Snapshot } from "../backend/types.ts";
 import { initialState } from "../state/app-state.ts";
 import type { AppStore } from "../state/use-app-store.ts";
@@ -23,6 +23,9 @@ const SETTINGS: Settings = {
       shadow_x: 0.03,
       shadow_y: -0.03,
       shadow_blur: 5,
+      font_family: null,
+      font_ratio: null,
+      backing: null,
     },
     {
       fill: "#333333",
@@ -35,10 +38,14 @@ const SETTINGS: Settings = {
       shadow_x: 0.03,
       shadow_y: -0.03,
       shadow_blur: 5,
+      font_family: null,
+      font_ratio: null,
+      backing: null,
     },
   ],
   font_family: "Sans",
   font_ratio: 0.05,
+  backing: { enabled: false, color: "#000000", opacity: 0.5 },
   row_spacing: 1.45,
   rows_share_left: true,
   width_ratio: 0.8,
@@ -264,7 +271,7 @@ it("draws the sample with the first speaker's colours at its place in the frame"
   const { container } = render(
     <StylePane store={storeOf()} settings={SETTINGS} profiles={[]} faceOptions={[]} />,
   );
-  expect(container.querySelector("g g:last-child")?.getAttribute("fill")).toBe("#111111");
+  expect(container.querySelector('[data-slot="caption-fill"]')?.getAttribute("fill")).toBe("#111111");
   expect(Number.parseFloat(container.querySelector("text")?.getAttribute("x") ?? "")).toBeCloseTo(979.2);
 });
 
@@ -407,7 +414,7 @@ it("previews the speaker being edited", () => {
     <StylePane store={storeOf()} settings={SETTINGS} profiles={[]} faceOptions={[]} />,
   );
   const previewFill = (): string | null | undefined =>
-    container.querySelector('[data-slot="caption-preview"] g g:last-child')?.getAttribute("fill");
+    container.querySelector('[data-slot="caption-preview"] [data-slot="caption-fill"]')?.getAttribute("fill");
   expect(previewFill()).toBe("#111111");
   fireEvent.click(screen.getByRole("button", { name: "Speaker 2" }));
   expect(previewFill()).toBe("#333333");
@@ -440,7 +447,51 @@ it("previews speaker 1 when the row open has gone", () => {
       faceOptions={[]}
     />,
   );
-  expect(container.querySelector('[data-slot="caption-preview"] g g:last-child')?.getAttribute("fill")).toBe(
-    SETTINGS.palette[0]?.fill,
+  expect(
+    container.querySelector('[data-slot="caption-preview"] [data-slot="caption-fill"]')?.getAttribute("fill"),
+  ).toBe(SETTINGS.palette[0]?.fill);
+});
+
+it("sets the plate's colour and opacity for the whole video", () => {
+  const store: AppStore = show(SETTINGS);
+  fireEvent.click(screen.getByRole("button", { name: /^Plate colour: / }));
+  fireEvent.click(screen.getByRole("button", { name: "White" }));
+  expect(store.updateSettings).toHaveBeenLastCalledWith({
+    ...SETTINGS,
+    backing: { ...SETTINGS.backing, color: "#FFFFFF" },
+  });
+  // Both the slider and the number box carry the label; the number box is the one that takes a typed value.
+  const opacity: HTMLElement | undefined = screen
+    .getAllByLabelText("Plate opacity")
+    .find((field: HTMLElement): boolean => field.getAttribute("type") === "number");
+  fireEvent.input(opacity as HTMLElement, { target: { value: "70" } });
+  expect(store.updateSettings).toHaveBeenLastCalledWith({
+    ...SETTINGS,
+    backing: { ...SETTINGS.backing, opacity: 0.7 },
+  });
+});
+
+it("draws the plate behind the sample once the plate is on", () => {
+  const { container } = render(
+    <StylePane
+      store={storeOf()}
+      settings={{ ...SETTINGS, backing: { enabled: true, color: "#000000", opacity: 0.5 } }}
+      profiles={[]}
+      faceOptions={[]}
+    />,
   );
+  expect(container.querySelector('[data-slot="backing"]')?.getAttribute("fill")).toBe("#000000");
+});
+
+it("turns the whole video's plate on and off", () => {
+  const store: AppStore = show(SETTINGS);
+  // The speaker rows offer the same words, so click until the video-wide plate is the one that changed.
+  const updates: Mock = vi.mocked(store.updateSettings);
+  for (const button of screen.getAllByRole("button", { name: "On" })) {
+    fireEvent.click(button);
+    if (updates.mock.lastCall?.[0]?.backing?.enabled === true) {
+      break;
+    }
+  }
+  expect(updates.mock.lastCall?.[0]?.backing?.enabled).toBe(true);
 });

@@ -15,6 +15,7 @@ const SNAPSHOT: Snapshot = {
     palette: [],
     font_family: "Sans",
     font_ratio: 0.05,
+    backing: { enabled: false, color: "#000000", opacity: 0.5 },
     row_spacing: 1.45,
     rows_share_left: true,
     width_ratio: 0.8,

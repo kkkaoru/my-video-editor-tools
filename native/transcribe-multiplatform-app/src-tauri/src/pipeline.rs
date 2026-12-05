@@ -79,12 +79,19 @@ fn selected_entry(
 }
 
 fn whisper_model(paths: &AppPaths, settings: &Settings, report: Report<'_>) -> AppResult<PathBuf> {
+    // Parakeet is the default: it transcribes Japanese dialogue better, and speech.cpp runs it on the GPU.
+    let parakeet = catalog::find_entry(catalog::PARAKEET_ID)
+        .and_then(|entry| catalog::locate(entry, paths, &settings.model_dirs));
+    if let Some(ready) = parakeet {
+        return Ok(ready);
+    }
     if let Some(ready) = catalog::locate_whisper_ggml(paths, &settings.model_dirs) {
         return Ok(ready);
     }
+    // Neither model is here: name the default, so the app offers the one a new install wants.
     let source = catalog::locate_whisper_source(paths, &settings.model_dirs).ok_or_else(|| {
         UserError::ModelMissing {
-            model: catalog::WHISPER_ID.to_owned(),
+            model: catalog::PARAKEET_ID.to_owned(),
         }
     })?;
     let folder = paths.models_dir().join(catalog::WHISPER_ID);

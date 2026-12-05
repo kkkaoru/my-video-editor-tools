@@ -215,6 +215,7 @@ const lookFields = ({
   safe_left_percent,
   safe_right_percent,
   placement,
+  backing,
 }: CaptionLook): CaptionLook => ({
   palette,
   font_family,
@@ -226,6 +227,7 @@ const lookFields = ({
   safe_left_percent,
   safe_right_percent,
   placement,
+  backing,
 });
 
 /** Whether the look on screen differs from what the profile saved. */

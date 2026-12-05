@@ -109,8 +109,14 @@ export const LayeredText = ({
     style={{ filter: shadowFilter(color, { fontPx, frame }) }}
   >
     {captionLayers(color, strokeUnitPx).map(
-      ({ fill, stroke, strokeWidth }: Layer, layer: number): VNode => (
-        <g key={String(layer)} fill={fill} stroke={stroke} strokeWidth={strokeWidth}>
+      ({ fill, stroke, strokeWidth }: Layer, layer: number, layers: Layer[]): VNode => (
+        <g
+          key={String(layer)}
+          data-slot={layer === layers.length - 1 ? "caption-fill" : undefined}
+          fill={fill}
+          stroke={stroke}
+          strokeWidth={strokeWidth}
+        >
           {lines.map(
             (line: string, index: number): VNode => (
               <text

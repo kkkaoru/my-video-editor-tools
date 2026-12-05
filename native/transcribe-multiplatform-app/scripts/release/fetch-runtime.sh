@@ -10,6 +10,10 @@ runtime="${RUNTIME_DIR:-$app_dir/src-tauri/runtime}"
 work="${RUNTIME_WORK_DIR:-$app_dir/src-tauri/target-runtime}"
 NEMO_VERSION=0.3.0
 NEMO_COMMIT=20999cc921d2b14aa58708f61756a8b2e787ba20
+# speech.cpp runs the Parakeet GGUF models; its release archives hold the binary and its libraries.
+SPEECH_VERSION=0.12.0
+SPEECH_MAC_SHA256=ad996ece16f77800b832db1dd54c87c0d8309db1cca357aeec5d9f81ed954879
+SPEECH_WIN_SHA256=5270153c3ba690953a29469188c537fe3e801330ba52cae02dd525e298b2b5a9
 WHISPER_TAG=v1.9.5
 WHISPER_COMMIT=d1be6fde11ac6e0407606b4e42fe72d34add8037
 VOICE_MODEL=ggml-silero-v6.2.0.bin
@@ -18,7 +22,11 @@ MY_FFMPEG_TAG=n8.0.1-2
 MY_FFMPEG_MAC_SHA256=b4896f6bc6a2f1e8aa4e86c60066bfeda880d0e6abdc2edd0ddbc24072b3c896
 MY_FFMPEG_WIN_SHA256=3e6b6cb550204a0b765c7b7f7261f7fe15e16907f69787295304791c12c7158b
 ONNXRUNTIME_VERSION=1.31.1
-ONNXRUNTIME_MAC_SHA256=2e1344a1926ee50eb25b38153cb6992c3567515aef0e677a1a520a1798896d6f
+# microsoft/onnxruntime serves no release assets any more (the repo itself answers 404), so the macOS
+# library comes from the pinned PyPI wheel, which ships the same dylib, licence and third-party notices.
+ONNXRUNTIME_MAC_VERSION=1.32.0
+ONNXRUNTIME_MAC_WHEEL_URL=https://files.pythonhosted.org/packages/6f/a4/480cd367bc135dd9951c89d461cc6af6be9302cd2ce91e231f6cb0e7ee1b/onnxruntime-1.32.0-cp312-cp312-macosx_14_0_arm64.whl
+ONNXRUNTIME_MAC_WHEEL_SHA256=d52510bbbcc880c13b826f7d75cdf33ac5cf0bb864d960000fc29ce73f0cb83e
 ONNXRUNTIME_WIN_SHA256=5869e26bb25314375f2d5ef1877e3ea06b1543d6c710e6e4a1ec2f7177ab4b2c
 VULKAN_LOADER_DEF_TAG="vulkan-sdk-1.4.335.0"
 VULKAN_LOADER_DEF_SHA256=9ba339b7f5ee2df28487698a6840ecf095fac58b415c2c89ad9f161e9d316378
@@ -205,6 +213,11 @@ windows_whisper_vulkan_from_mac() {
   rm -rf "$short"
 }
 
+speech_zip() { # sha256 asset
+  fetch "https://github.com/nyosegawa/speech.cpp/releases/download/v$SPEECH_VERSION/$2" "$1" "$work/speech.zip"
+  rm -rf "${runtime:?}/speech" && mkdir -p "$runtime/speech" && unzip -q -o "$work/speech.zip" -d "$runtime/speech"
+}
+
 nemo_zip() { # sha256 asset folder
   fetch "$(nemo_url "$2")" "$1" "$work/$3.zip"
   rm -rf "${runtime:?}/${3:?}" && mkdir -p "$runtime/$3" && unzip -q -o "$work/$3.zip" -d "$runtime/$3"
@@ -223,19 +236,20 @@ onnxruntime_url() { # asset
 
 # ONNX Runtime for MossFormer2, on the CPU; the app loads the library at run time.
 mac_onnxruntime() {
-  local name="onnxruntime-osx-arm64-$ONNXRUNTIME_VERSION"
-  fetch "$(onnxruntime_url "$name.tgz")" "$ONNXRUNTIME_MAC_SHA256" "$work/onnxruntime.tgz"
+  fetch "$ONNXRUNTIME_MAC_WHEEL_URL" "$ONNXRUNTIME_MAC_WHEEL_SHA256" "$work/onnxruntime.whl"
   rm -rf "$runtime/onnxruntime" "$work/onnxruntime" && mkdir -p "$runtime/onnxruntime" "$work/onnxruntime"
-  tar -xzf "$work/onnxruntime.tgz" -C "$work/onnxruntime"
-  cp "$work/onnxruntime/$name/lib/libonnxruntime.$ONNXRUNTIME_VERSION.dylib" "$runtime/onnxruntime/libonnxruntime.dylib"
-  cp "$work/onnxruntime/$name/LICENSE" "$work/onnxruntime/$name/ThirdPartyNotices.txt" "$runtime/onnxruntime/"
+  unzip -q -o "$work/onnxruntime.whl" -d "$work/onnxruntime"
+  cp "$work/onnxruntime/onnxruntime/capi/libonnxruntime.$ONNXRUNTIME_MAC_VERSION.dylib" "$runtime/onnxruntime/libonnxruntime.dylib"
+  cp "$work/onnxruntime/onnxruntime/LICENSE" "$work/onnxruntime/onnxruntime/ThirdPartyNotices.txt" "$runtime/onnxruntime/"
 }
 
 # MossFormer2 on Core ML: the app's own runner, signed ad hoc like the other tools.
 mac_separate_coreml() {
-  swift build -c release --arch arm64 --package-path "$app_dir/separate-coreml" --scratch-path "$work/separate-coreml"
+  # The product lands under out/Products/Release, not arm64-apple-macosx/release: ask SwiftPM where.
+  local bin
+  bin="$(swift build -c release --arch arm64 --package-path "$app_dir/separate-coreml" --scratch-path "$work/separate-coreml" --show-bin-path)"
   rm -rf "$runtime/separate-coreml" && mkdir -p "$runtime/separate-coreml"
-  cp "$work/separate-coreml/arm64-apple-macosx/release/separate-coreml" "$runtime/separate-coreml/"
+  cp "$bin/separate-coreml" "$runtime/separate-coreml/"
   codesign --force --sign - "$runtime/separate-coreml/separate-coreml"
 }
 
@@ -314,10 +328,10 @@ windows_common() {
 }
 
 case "$distribution" in
-  macos) mac_nemo; mac_whisper; mac_ffmpeg; mac_onnxruntime; mac_separate_coreml ;;
+  macos) mac_nemo; mac_whisper; mac_ffmpeg; mac_onnxruntime; mac_separate_coreml; speech_zip "$SPEECH_MAC_SHA256" "speech-$SPEECH_VERSION-macos-arm64-metal.zip" ;;
   # A GeForce runs nemo-speech on the CUDA runtime the app downloads, so no Vulkan nemo-speech ships.
-  windows-geforce) windows_common; rm -rf "$runtime/nemo-vulkan" ;;
-  windows-radeon) windows_common; nemo_zip 72b3b8b41bfe2be0320eff4e9d310594e4f99deefcde4a157799a039656963ce windows-x86_64-vulkan.zip nemo-vulkan; windows_nemo_build vulkan-server nemo-vulkan ;;
+  windows-geforce) windows_common; speech_zip "$SPEECH_WIN_SHA256" "speech-$SPEECH_VERSION-windows-x64-vulkan.zip"; rm -rf "$runtime/nemo-vulkan" ;;
+  windows-radeon) windows_common; speech_zip "$SPEECH_WIN_SHA256" "speech-$SPEECH_VERSION-windows-x64-vulkan.zip"; nemo_zip 72b3b8b41bfe2be0320eff4e9d310594e4f99deefcde4a157799a039656963ce windows-x86_64-vulkan.zip nemo-vulkan; windows_nemo_build vulkan-server nemo-vulkan ;;
   *) echo "unknown distribution: $distribution" >&2; exit 2 ;;
 esac
 du -sh "$runtime"/*

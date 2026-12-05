@@ -256,6 +256,13 @@ export interface Messages {
   helpSearchNone: string;
   helpSearchFound: string;
   captionRowSpacing: string;
+  backingHeading: string;
+  backingHint: string;
+  backingOn: string;
+  backingOff: string;
+  backingColor: string;
+  backingOpacity: string;
+  followLook: string;
   captionRowsLeft: string;
   captionRowsLeftOn: string;
   captionRowsLeftOff: string;

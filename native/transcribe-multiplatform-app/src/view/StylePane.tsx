@@ -10,6 +10,7 @@ import { type FrameSize, type PreviewLayout, previewLayout } from "../layout/pre
 import { type AppStore, reportFailure } from "../state/use-app-store.ts";
 import { ActualSizeDialog } from "./ActualSizeDialog.tsx";
 import { CaptionPicture } from "./CaptionPicture.tsx";
+import { ColorPicker } from "./ColorPicker.tsx";
 import { FontField } from "./FontField.tsx";
 import { AdjustField, SelectField, type SelectOption } from "./fields.tsx";
 import { ProfilesCard } from "./ProfilesCard.tsx";
@@ -62,6 +63,9 @@ const LINE_HEIGHT_STEP: number = 0.001;
 const ROW_SPACING_STEP: number = 0.05;
 const ROWS_LEFT: string = "left";
 const ROWS_CENTRED: string = "centred";
+const BACKING_ON: string = "on";
+const BACKING_OFF: string = "off";
+const BACKING_OPACITY_SCALE: number = 100;
 const SPEECH_LANGUAGES: ToggleChoice<string>[] = [
   { value: "ja", label: "日本語" },
   { value: "en", label: "English" },
@@ -318,6 +322,44 @@ export function StylePane({ store, settings, profiles, faceOptions }: StylePaneP
                   { value: ROWS_CENTRED, label: messages.captionRowsLeftOff },
                 ]}
                 onChange={(choice: string): void => update({ rows_share_left: choice === ROWS_LEFT })}
+              />
+            </CardContent>
+          </Card>
+          <Card>
+            <CardHeader>
+              <CardTitle>{messages.backingHeading}</CardTitle>
+              <CardDescription>{messages.backingHint}</CardDescription>
+            </CardHeader>
+            <CardContent className="grid grid-cols-1 gap-4">
+              <ChoiceGroup
+                label={messages.backingHeading}
+                value={settings.backing.enabled ? BACKING_ON : BACKING_OFF}
+                choices={[
+                  { value: BACKING_ON, label: messages.backingOn },
+                  { value: BACKING_OFF, label: messages.backingOff },
+                ]}
+                onChange={(choice: string): void =>
+                  update({ backing: { ...settings.backing, enabled: choice === BACKING_ON } })
+                }
+              />
+              <div className="grid grid-cols-[8rem_minmax(0,1fr)] items-center gap-2">
+                <span className="text-sm font-medium">{messages.backingColor}</span>
+                <ColorPicker
+                  label={messages.backingColor}
+                  value={settings.backing.color}
+                  allowTransparent={false}
+                  onChange={(color: string): void => update({ backing: { ...settings.backing, color } })}
+                />
+              </div>
+              <AdjustField
+                label={messages.backingOpacity}
+                value={Math.round(settings.backing.opacity * BACKING_OPACITY_SCALE)}
+                min={0}
+                max={BACKING_OPACITY_SCALE}
+                step={1}
+                onChange={(percent: number): void =>
+                  update({ backing: { ...settings.backing, opacity: percent / BACKING_OPACITY_SCALE } })
+                }
               />
             </CardContent>
           </Card>

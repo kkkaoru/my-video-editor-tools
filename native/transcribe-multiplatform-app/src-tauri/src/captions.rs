@@ -11,7 +11,7 @@
 use crate::engines::VideoInfo;
 use crate::error::AppResult;
 use crate::face::FaceSample;
-use crate::fonts::GlyphWidths;
+use crate::fonts::{bold_widths, GlyphWidths};
 use crate::morphology::{
     grapheme_ends, is_japanese, is_kana, is_katakana_run, is_latin_or_number, Boundaries,
     BreakClass, PhraseEnd, Segmenter, DEPENDENT_KANA,
@@ -220,6 +220,8 @@ struct Page {
     lines: Vec<String>,
     /// The narrowest natural two lines, for when only a narrow place beside a face is free.
     narrow: Vec<String>,
+    /// This speaker's font family and size, which laid the lines out.
+    metrics: Metrics,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -249,6 +251,18 @@ pub struct Cue {
     /// Below 1 only when more rows are shown together than fit the frame at full size.
     #[serde(default = "unscaled", skip_serializing_if = "is_unscaled")]
     pub scale: f64,
+    /// This speaker's own font size as a multiple of the video's; 1 follows the video.
+    #[serde(default = "unscaled", skip_serializing_if = "is_unscaled")]
+    pub font_scale: f64,
+}
+
+/// A caption's plate in video pixels, centred on its text block.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BackingRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
 }
 
 fn is_unscaled(scale: &f64) -> bool {
@@ -274,6 +288,9 @@ const fn unscaled() -> f64 {
     1.0
 }
 
+/// A plate reaches this far past the text, in font sizes.
+const BACKING_PADDING_EM: f64 = 0.22;
+
 fn fcpxml_title_scale(info: &VideoInfo) -> f64 {
     f64::from(info.height) / FCPXML_REFERENCE_HEIGHT * FCPXML_ADVANCE_RATIO
 }
@@ -281,8 +298,52 @@ fn fcpxml_title_scale(info: &VideoInfo) -> f64 {
 /// Font and caption width scale with the video, so vertical and 4K need no extra settings.
 #[must_use]
 pub fn metrics_for(info: &VideoInfo, settings: &Settings) -> Metrics {
+    metrics_at_ratio(info, settings, settings.font_ratio)
+}
+
+/// The caller's look at one speaker's own font family and size, keeping what it measured.
+fn metrics_for_speaker(metrics: Metrics, settings: &Settings, speaker: Option<u32>) -> Metrics {
+    let scaled = metrics.scaled_to(
+        metrics.font_px * settings.font_ratio_for(speaker)
+            / settings.font_ratio.max(f64::MIN_POSITIVE),
+    );
+    // Only a speaker with a family of its own replaces the widths the caller measured.
+    if settings.color_for(speaker).font_family.is_some() {
+        return Metrics {
+            glyphs: bold_widths(settings.font_family_for(speaker)),
+            ..scaled
+        };
+    }
+    scaled
+}
+
+impl Metrics {
+    /// The same look at another font size: a speaker's own, or a row shrunk to fit.
+    fn scaled_to(self, font_px: f64) -> Self {
+        Self {
+            font_px,
+            outline_px: self.outline_px * font_px / self.font_px,
+            ..self
+        }
+    }
+
+    /// This cue's own look: its speaker's font, then any row shrinking.
+    fn of(self, settings: &Settings, cue: &Cue) -> Self {
+        let scaled = self.scaled_to(self.font_px * cue.font_scale);
+        // Only a speaker with a family of its own replaces the widths already measured for it.
+        if settings.color_for(cue.speaker).font_family.is_some() {
+            return Self {
+                glyphs: bold_widths(settings.font_family_for(cue.speaker)),
+                ..scaled
+            };
+        }
+        scaled
+    }
+}
+
+fn metrics_at_ratio(info: &VideoInfo, settings: &Settings, ratio: f64) -> Metrics {
     let short_edge = f64::from(info.width.min(info.height));
-    let font_px = (short_edge * settings.font_ratio).round().max(1.0);
+    let font_px = (short_edge * ratio).round().max(1.0);
     let outline_px = (font_px * settings.widest_edge_ratio()).max(1.0);
     let frame_w = f64::from(info.width);
     let safe_share = 1.0 - (settings.safe_left_percent + settings.safe_right_percent) / PERCENT;
@@ -1225,6 +1286,7 @@ impl<'a> Run<'a> {
                     end: self.times[end - 1].1,
                     speaker: self.speaker,
                     lines,
+                    metrics: *self.metrics,
                 }
             })
             .collect()
@@ -1285,6 +1347,36 @@ fn block_width(lines: &[String], metrics: &Metrics, settings: &Settings) -> f64 
         .map(|line| line.chars().map(|c| glyph_width(c, metrics)).sum::<f64>())
         .fold(0.0, f64::max);
     widest + 2.0 * block_edge(metrics.font_px, metrics.outline_px, settings)
+}
+
+/// A caption's plate in video pixels, when its speaker shows one.
+#[must_use]
+pub fn backing_rect(cue: &Cue, metrics: &Metrics, settings: &Settings) -> Option<BackingRect> {
+    let backing = settings.backing_for(cue.speaker);
+    if !backing.enabled || backing.opacity <= 0.0 {
+        return None;
+    }
+    let own = metrics.of(settings, cue);
+    let pad = BACKING_PADDING_EM * own.font_px * own.rendered_scale;
+    Some(BackingRect {
+        x: cue.x,
+        y: cue.y,
+        width: block_width(&cue.lines, &own, settings) * cue.scale + 2.0 * pad,
+        height: block_height(cue.lines.len(), &own, settings) * cue.scale + 2.0 * pad,
+    })
+}
+
+/// A plate's colour as 8-bit channels, with its opacity as alpha.
+#[must_use]
+pub fn backing_rgba(backing: &crate::settings::Backing) -> (u8, u8, u8, f64) {
+    let channel = |start: usize| {
+        backing
+            .color
+            .get(start..start + 2)
+            .and_then(|digits| u8::from_str_radix(digits, 16).ok())
+            .unwrap_or(0)
+    };
+    (channel(1), channel(3), channel(5), backing.opacity)
 }
 
 fn median(mut values: Vec<f64>) -> Option<f64> {
@@ -1908,7 +2000,7 @@ fn stack_rows(
     let margin = MARGIN_PX * short_edge;
     // `row_spacing` runs from one row's middle to the next; the rows' heights already hold the line box.
     let gap = (settings.row_spacing - EM_LINE_HEIGHT) * metrics.font_px * metrics.rendered_scale;
-    let height_of = |cue: &Cue| block_height(cue.lines.len(), metrics, settings);
+    let height_of = |cue: &Cue| block_height(cue.lines.len(), &metrics.of(settings, cue), settings);
     let mut speakers: Vec<Option<u32>> = cues.iter().map(|cue| cue.speaker).collect();
     speakers.sort_unstable();
     speakers.dedup();
@@ -1995,7 +2087,8 @@ fn share_left_edge(cues: &mut [Cue], metrics: &Metrics, settings: &Settings) {
     if !settings.rows_share_left || one_speaker {
         return;
     }
-    let half_width = |cue: &Cue| block_width(&cue.lines, metrics, settings) * cue.scale / 2.0;
+    let half_width =
+        |cue: &Cue| block_width(&cue.lines, &metrics.of(settings, cue), settings) * cue.scale / 2.0;
     let left = cues
         .iter()
         .map(|cue| cue.x - half_width(cue))
@@ -2056,7 +2149,9 @@ pub fn build_cues(
         } else {
             silence
         };
-        pages.extend(Run::new(group, following_gap, metrics, segmenter)?.pages());
+        let speaker = group.iter().find_map(|word| word.speaker);
+        let laid_out = metrics_for_speaker(*metrics, settings, speaker);
+        pages.extend(Run::new(group, following_gap, &laid_out, segmenter)?.pages());
     }
     if talk_at_once {
         pages.sort_by(|left, right| left.start.total_cmp(&right.start));
@@ -2081,18 +2176,19 @@ pub fn build_cues(
         let shortest = page.start.max(previous_end) + MIN_DISPLAY;
         let end = held_end(page, following, rate).max(shortest.min(info.duration));
         let (start, end) = on_frames(page.start, end, previous_end, rate);
+        let own = &page.metrics;
         let size = |lines: &[String]| {
             (
-                block_width(lines, metrics, settings),
-                block_height(lines.len(), metrics, settings),
+                block_width(lines, own, settings),
+                block_height(lines.len(), own, settings),
             )
         };
         let rewrap = wants_face
             && !placer.has_room(start, end, size(&page.lines))
             && placer.has_room(start, end, size(&page.narrow));
         let lines = if rewrap { &page.narrow } else { &page.lines }.clone();
-        let height = block_height(lines.len(), metrics, settings);
-        let width = block_width(&lines, metrics, settings);
+        let height = block_height(lines.len(), own, settings);
+        let width = block_width(&lines, own, settings);
         let at_face = wants_face
             .then(|| placer.center(start, end, (width, height)))
             .flatten();
@@ -2129,6 +2225,7 @@ pub fn build_cues(
             x,
             y,
             scale: 1.0,
+            font_scale: page.metrics.font_px / metrics.font_px,
         });
     }
     stack_simultaneous(&mut cues, &grows_down, info, metrics, settings);
@@ -2279,6 +2376,7 @@ mod tests {
             x,
             y: 0.0,
             scale: 1.0,
+            font_scale: 1.0,
         }
     }
 
@@ -3488,6 +3586,7 @@ mod tests {
             speaker: None,
             lines: vec!["あ".to_owned()],
             narrow: vec!["あ".to_owned()],
+            metrics: metrics_for(&FULL_HD, &Settings::default()),
         }
     }
 
@@ -4931,6 +5030,7 @@ mod tests {
             speaker: None,
             lines: vec!["はい".to_owned()],
             narrow: Vec::new(),
+            metrics: metrics_for(&FULL_HD, &Settings::default()),
         };
         assert_eq!(held_end(&page, 100.0, 30.0), 11.12);
         assert_eq!(held_end(&page, 11.2, 30.0), 11.12);
@@ -4949,6 +5049,7 @@ mod tests {
                 "さしすせそたちつてと".to_owned(),
             ],
             narrow: Vec::new(),
+            metrics: metrics_for(&FULL_HD, &Settings::default()),
         };
         assert_eq!((required_seconds(20, 0.0, 0.5) * 1000.0).round(), 1667.0);
         assert_eq!((held_end(&page, 100.0, 30.0) * 1000.0).round(), 1667.0);

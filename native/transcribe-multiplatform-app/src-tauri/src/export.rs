@@ -1,12 +1,12 @@
 //! Writes one transcript as the subtitle formats DaVinci Resolve reads. No Resolve API is involved:
 //! the JSON is the source of truth (report §7.1), the others are generated from it.
 
-use crate::captions::{Cue, Metrics, VoiceSpan, Word};
+use crate::captions::{backing_rect, backing_rgba, Cue, Metrics, VoiceSpan, Word};
 use crate::engines::VideoInfo;
 use crate::error::{AppError, AppResult, UserError};
 use crate::face::FaceSample;
 use crate::paths::write_atomic;
-use crate::settings::{Settings, SpeakerColor, SubtitleFormat};
+use crate::settings::{Backing, Settings, SpeakerColor, SubtitleFormat};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -238,13 +238,27 @@ fn ttml_outline(color: &SpeakerColor, font_px: f64) -> String {
     }
 }
 
-fn ttml_span(line: &str, color: &SpeakerColor, font_px: f64) -> String {
+fn ttml_span(line: &str, color: &SpeakerColor, font_px: f64, backing: Option<&str>) -> String {
+    let plate = backing.map_or_else(String::new, |plate| {
+        format!(" tts:backgroundColor=\"{plate}\"")
+    });
     format!(
-        "<span tts:color=\"{fill}\" tts:textOutline=\"{outline}\">{text}</span>",
+        "<span tts:color=\"{fill}\"{plate} tts:textOutline=\"{outline}\">{text}</span>",
         fill = color.fill,
         outline = ttml_outline(color, font_px),
         text = escape_xml(line),
     )
+}
+
+/// A plate as TTML's `rgba()`, which keeps the opacity the caption's own colour cannot.
+fn ttml_backing(backing: &Backing) -> String {
+    let (red, green, blue, alpha) = backing_rgba(backing);
+    format!("rgba({red},{green},{blue},{alpha:.2})")
+}
+
+/// A cue's font size in video pixels: its speaker's own, then any row shrinking.
+fn cue_font_px(cue: &Cue, metrics: &Metrics) -> f64 {
+    metrics.font_px * cue.font_scale * cue.scale
 }
 
 fn percent(value: f64, frame: u32) -> f64 {
@@ -287,12 +301,19 @@ pub fn render_ttml(
             .iter()
             .flat_map(|cue| {
                 let color = settings.color_for(cue.speaker);
+                let cue_px = cue_font_px(cue, metrics);
+                let plate = backing_rect(cue, metrics, settings)
+                    .map(|_| ttml_backing(&settings.backing_for(cue.speaker)));
                 cue.lines
                     .iter()
-                    .map(move |line| ttml_span(line, color, font_px))
+                    .map(move |line| ttml_span(line, color, cue_px, plate.as_deref()))
             })
             .collect();
-        let sized = if scale < 1.0 {
+        let own_font = shown
+            .cues
+            .iter()
+            .any(|cue| (cue.font_scale - 1.0).abs() > f64::EPSILON);
+        let sized = if scale < 1.0 || own_font {
             format!(" tts:fontSize=\"{font_px:.1}px\" tts:lineHeight=\"{line_px:.1}px\"")
         } else {
             String::new()
@@ -511,23 +532,26 @@ fn fcp_title(
         y: (frame_height / 2.0 - cue.y) / frame_height * PERCENT,
         text: &text,
         font: &settings.font_family,
-        size: metrics.font_px * cue.scale,
+        size: cue_font_px(cue, metrics),
         line_height: settings.line_height,
         metrics,
         scale: cue.scale,
     };
-    title_layers(settings.color_for(cue.speaker), metrics.font_px)
-        .iter()
-        .enumerate()
-        .map(|(layer_index, layer)| {
-            fcp_layer(
-                &format!("ts{index}-{layer_index}"),
-                track * MAX_TITLE_LAYERS + layer_index + 1,
-                layer,
-                &markup,
-            )
-        })
-        .collect()
+    title_layers(
+        settings.color_for(cue.speaker),
+        metrics.font_px * cue.font_scale,
+    )
+    .iter()
+    .enumerate()
+    .map(|(layer_index, layer)| {
+        fcp_layer(
+            &format!("ts{index}-{layer_index}"),
+            track * MAX_TITLE_LAYERS + layer_index + 1,
+            layer,
+            &markup,
+        )
+    })
+    .collect()
 }
 
 /// A timeline with the video and one title per cue, which carries colour, outline and position.
@@ -787,6 +811,7 @@ mod tests {
             lines: vec![text.to_owned()],
             x: 960.0,
             y: 980.0,
+            font_scale: 1.0,
         }
     }
 
@@ -1058,6 +1083,9 @@ mod tests {
             shadow_x: 0.0,
             shadow_y: 0.0,
             shadow_blur: 0.0,
+            font_family: None,
+            font_ratio: None,
+            backing: None,
         }
     }
 

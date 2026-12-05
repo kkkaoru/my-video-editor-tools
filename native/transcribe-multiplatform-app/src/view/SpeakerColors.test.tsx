@@ -15,6 +15,9 @@ const SPEAKER_ONE: SpeakerColor = {
   shadow_x: 0.03,
   shadow_y: -0.03,
   shadow_blur: 5,
+  font_family: null,
+  font_ratio: null,
+  backing: null,
 };
 const SPEAKER_TWO: SpeakerColor = { ...SPEAKER_ONE, fill: "#333333", rim: null, shadow: null };
 
@@ -67,6 +70,9 @@ it("starts speaker 1 white on black and the others in colour on white, all with 
     shadow_x: 0.03,
     shadow_y: -0.03,
     shadow_blur: 5,
+    font_family: null,
+    font_ratio: null,
+    backing: null,
   });
   expect(defaultPalette()).toStrictEqual([
     {
@@ -80,6 +86,9 @@ it("starts speaker 1 white on black and the others in colour on white, all with 
       shadow_x: 0.03,
       shadow_y: -0.03,
       shadow_blur: 5,
+      font_family: null,
+      font_ratio: null,
+      backing: null,
     },
     later("#005A9C"),
     later("#6A1FA8"),
@@ -246,6 +255,9 @@ it("adds a speaker with a transparent outer edge", () => {
     shadow_x: 0.03,
     shadow_y: -0.03,
     shadow_blur: 5,
+    font_family: null,
+    font_ratio: null,
+    backing: null,
   });
 });
 
@@ -354,4 +366,75 @@ it("heads the columns, saying the number is a thickness relative to the text", (
       ({ textContent }: Element) => textContent,
     ),
   ).toStrictEqual(["", "Colour", "Thickness (percent of the text size)"]);
+});
+
+it("gives one speaker a plate of its own", () => {
+  // The plate's own controls only exist once the speaker has one, so the row starts with the plate on.
+  const { onChange } = show({
+    palette: [{ ...SPEAKER_ONE, backing: { enabled: true, color: "#000000", opacity: 0.5 } }, SPEAKER_TWO],
+    openSlot: 0,
+    subtitleFormat: "drt",
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Off" }));
+  expect(onChange.mock.lastCall?.[0][0]?.backing).toMatchObject({ enabled: false });
+  fireEvent.click(screen.getByRole("button", { name: /^Speaker 1: Plate colour: / }));
+  fireEvent.click(screen.getByRole("button", { name: "White" }));
+  expect(onChange.mock.lastCall?.[0][0]?.backing).toMatchObject({ color: "#FFFFFF" });
+  typeInto("Speaker 1: Plate opacity", "70");
+  expect(onChange.mock.lastCall?.[0][0]?.backing).toMatchObject({ opacity: 0.7 });
+  // A speaker that followed the look takes the default size the first time it is given its own.
+  fireEvent.click(screen.getByRole("button", { name: "Text size (percent of the short edge)" }));
+  expect(onChange.mock.lastCall?.[0][0]?.font_ratio).not.toBe(null);
+  // The same for its own font, which starts from an empty family.
+  fireEvent.click(screen.getByRole("button", { name: "Font family" }));
+  expect(onChange.mock.lastCall?.[0][0]?.font_family).toBe("");
+});
+
+it("gives one speaker its own font and size, and shows a plate that is off", () => {
+  const { onChange } = show({
+    palette: [
+      {
+        ...SPEAKER_ONE,
+        font_family: "Serif",
+        font_ratio: 0.05,
+        backing: { enabled: false, color: "#000000", opacity: 0.5 },
+      },
+      SPEAKER_TWO,
+    ],
+    openSlot: 0,
+    subtitleFormat: "drt",
+  });
+  expect(screen.getByRole("button", { name: "Off" }).getAttribute("aria-pressed")).toBe("true");
+  fireEvent.input(screen.getByRole("textbox", { name: "Speaker 1: Font family" }), {
+    target: { value: "Mono" },
+  });
+  expect(onChange.mock.lastCall?.[0][0]?.font_family).toBe("Mono");
+  typeInto("Speaker 1: Text size (percent of the short edge)", "7");
+  expect(onChange.mock.lastCall?.[0][0]?.font_ratio).not.toBe(0.05);
+});
+
+it("puts one speaker's size and plate back on the look", () => {
+  const { onChange } = show({
+    palette: [
+      { ...SPEAKER_ONE, font_ratio: 0.05, backing: { enabled: true, color: "#000000", opacity: 0.5 } },
+      SPEAKER_TWO,
+    ],
+    openSlot: 0,
+    subtitleFormat: "drt",
+  });
+  // Three rows offer the look; click them until the size and then the plate have gone back to it.
+  for (const button of screen.getAllByRole("button", { name: "Follow the look" })) {
+    fireEvent.click(button);
+    if (onChange.mock.lastCall?.[0][0]?.font_ratio === null) {
+      break;
+    }
+  }
+  expect(onChange.mock.lastCall?.[0][0]?.font_ratio).toBe(null);
+  for (const button of screen.getAllByRole("button", { name: "Follow the look" })) {
+    fireEvent.click(button);
+    if (onChange.mock.lastCall?.[0][0]?.backing === null) {
+      break;
+    }
+  }
+  expect(onChange.mock.lastCall?.[0][0]?.backing).toBe(null);
 });

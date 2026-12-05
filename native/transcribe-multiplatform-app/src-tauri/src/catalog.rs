@@ -243,8 +243,37 @@ const GEFORCE_FILES: [FileSpec; 1] = [FileSpec {
     sha256: "7fdc76789d34aae64f8f843f140a1e7a6fd673ba1bc6b79379e95d4d9296c9f8",
 }];
 
+/// Japanese dialogue-tuned Parakeet, converted to the `speech.cpp` layout: the app runs it, not NeMo.
+pub const PARAKEET_ID: &str = "parakeet-ja-dialogue";
+/// Where the model is described and its weights published.
+const PARAKEET_SOURCE: &str = "https://huggingface.co/dena-ai/parakeet-tdt_ctc-0.6b-ja-dialogue";
+const PARAKEET_REPO: &str = "RumaStack/parakeet-tdt_ctc-0.6b-ja-dialogue-GGUF";
+const PARAKEET_REVISION: &str = "a4c1e8b913380eb467653f250705db5d6d6083f6";
+/// A 0.6B model: the same order as Whisper large-v3-turbo, well under it.
+const PARAKEET_RAM_GIB: u64 = 2;
+const PARAKEET_GPU_MEMORY_GIB: u64 = 2;
+const PARAKEET_FILES: [FileSpec; 1] = [FileSpec {
+    url_kind: UrlKind::HuggingFace {
+        repo: PARAKEET_REPO,
+        revision: PARAKEET_REVISION,
+    },
+    path: "parakeet-tdt_ctc-0.6B-ja-dialogue-Q8_0.gguf",
+    size: 661_012_608,
+    sha256: "d0239343a9148010e54e55e24b703395a356a06d50980494b3f2d15ac26d3ab3",
+}];
+
 /// Every model and runtime the app knows.
-pub const CATALOG: [ModelEntry; 7] = [
+pub const CATALOG: [ModelEntry; 8] = [
+    ModelEntry {
+        id: PARAKEET_ID,
+        role: Role::Transcribe,
+        label: "Parakeet TDT-CTC 0.6B (Japanese dialogue)",
+        source_url: PARAKEET_SOURCE,
+        files: &PARAKEET_FILES,
+        min_ram_gib: PARAKEET_RAM_GIB,
+        min_gpu_memory_gib: PARAKEET_GPU_MEMORY_GIB,
+        min_ram_with_gpu_gib: PARAKEET_GPU_MEMORY_GIB,
+    },
     ModelEntry {
         id: WHISPER_ID,
         role: Role::Transcribe,

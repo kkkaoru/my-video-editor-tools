@@ -141,7 +141,7 @@ const glyphEm = (glyph: string): number => {
 
 const glyphWidth = (glyph: string, { fontPx, scale }: GlyphSizing): number => fontPx * glyphEm(glyph) * scale;
 
-const measureLine = (line: string, sizing: GlyphSizing): number => {
+export const measureLine = (line: string, sizing: GlyphSizing): number => {
   const [first, ...rest] = Array.from(line);
   return first === undefined ? 0 : glyphWidth(first, sizing) + measureLine(rest.join(""), sizing);
 };
