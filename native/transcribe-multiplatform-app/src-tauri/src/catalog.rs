@@ -745,7 +745,8 @@ pub fn statuses(hardware: &Hardware, paths: &AppPaths, extra: &[PathBuf]) -> Vec
             download_bytes: entry.files.iter().map(|file| file.size).sum(),
             found_at: locate(entry, paths, extra),
             blocked: blocked_reason(entry, hardware),
-            recommended: entry.id == WHISPER_ID
+            recommended: entry.id == PARAKEET_ID
+                || entry.id == WHISPER_ID
                 || entry.id == YUNET_ID
                 || entry.id == NEMOTRON35_SPEAKER_ID
                 || entry.id == MOSSFORMER2_ID,
@@ -1168,6 +1169,7 @@ mod tests {
         assert_eq!(
             recommended,
             vec![
+                "parakeet-ja-dialogue",
                 "whisper-large-v3-turbo",
                 "nemotron-3.5-speaker",
                 "mossformer2-ss-16k",
@@ -1477,6 +1479,7 @@ mod tests {
         assert_eq!(
             recommended,
             vec![
+                "parakeet-ja-dialogue",
                 "whisper-large-v3-turbo",
                 "nemotron-3.5-speaker",
                 "mossformer2-ss-16k",

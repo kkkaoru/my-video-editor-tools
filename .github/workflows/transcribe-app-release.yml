@@ -116,7 +116,7 @@ jobs:
     permissions:
       contents: write
     env:
-      RELEASE_NOTES: "macOS (Apple silicon), Windows x64 for GeForce, and Windows x64 for Radeon. On Windows pick the installer for your GPU; a PC with neither can use either one on the CPU. Models are downloaded separately in the app."
+      RELEASE_NOTES: "Japanese transcription now runs on Parakeet TDT-CTC 0.6B (Japanese dialogue) instead of Whisper large-v3-turbo. Download it in Models; the file is parakeet-tdt_ctc-0.6B-ja-dialogue-Q8_0.gguf from https://huggingface.co/dena-ai/parakeet-tdt_ctc-0.6b-ja-dialogue. Captions also take a font family, a size and a plate per speaker, and Windows builds bundle speech.cpp for GeForce and Radeon. macOS (Apple silicon), Windows x64 for GeForce, and Windows x64 for Radeon. On Windows pick the installer for your GPU; a PC with neither can use either one on the CPU. Models are downloaded separately in the app."
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:

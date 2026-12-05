@@ -1834,6 +1834,7 @@ fn statuses_describe_every_entry_for_this_hardware() {
             .map(|row| row.id)
             .collect::<Vec<_>>(),
         vec![
+            "parakeet-ja-dialogue",
             "whisper-large-v3-turbo",
             "nemotron-3.5-speaker",
             "mossformer2-ss-16k",
