@@ -810,7 +810,6 @@ def assemble(recording: Recording) -> Path:
     preparation_directory = output / "assembly-preparation"
     preparation_directory.mkdir(mode=0o700)
     manifest = preparation.prepare(plan, preparation_directory)
-    destination = recording.media / "assembly"
     destination.mkdir(mode=0o700, parents=True)
     assembly_runner.assemble_parallel(
         manifest,
