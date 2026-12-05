@@ -3,8 +3,9 @@
 import fcntl
 import json
 import os
+import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -116,3 +117,35 @@ def delivery_lock(replay_root: Path) -> Iterator[None]:
             yield
         finally:
             fcntl.flock(stream, fcntl.LOCK_UN)
+
+
+def duplicate_deliveries(storage: Path) -> dict[str, tuple[Path, ...]]:
+    """Recordings this store delivers more than once, keyed by delivery name.
+
+    A re-render registers another revision, so a change that only touches captions can leave
+    the same recording delivered twice; this reports that instead of leaving it to inspection.
+    """
+    found: dict[str, list[Path]] = {}
+    for delivery in sorted(storage.glob("revisions/*/delivery/*.mp4")):
+        if not is_superseded(storage, delivery):
+            found.setdefault(delivery.name, []).append(delivery)
+    return {name: tuple(paths) for name, paths in found.items() if len(paths) > 1}
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    arguments = sys.argv[1:] if argv is None else list(argv)
+    if len(arguments) != 1:
+        raise SystemExit("usage: python -m replay.delivery STORAGE_ROOT")
+    duplicates = duplicate_deliveries(Path(arguments[0]))
+    print(
+        json.dumps(
+            {name: [str(path) for path in paths] for name, paths in duplicates.items()},
+            indent=1,
+            sort_keys=True,
+        )
+    )
+    return 1 if duplicates else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

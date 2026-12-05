@@ -656,6 +656,16 @@ def supersede_replaced(root: Path, published: Path) -> list[Path]:
     return recorded
 
 
+def duplicate_deliveries(root: Path) -> list[Path]:
+    """Current deliveries that share one name, so neither the Viewer library nor the web
+    catalog can pick one (10-29/12-05: two revisions of one recording both current)."""
+    live = [delivery for delivery in _deliveries(root) if not is_superseded(root, delivery)]
+    counted: dict[str, int] = {}
+    for delivery in live:
+        counted[delivery.name] = counted.get(delivery.name, 0) + 1
+    return sorted(delivery for delivery in live if counted[delivery.name] > 1)
+
+
 def supersede_incomplete(
     root: Path, assessed: dict[str, dict[str, str]] | None = None
 ) -> list[Path]:
@@ -834,7 +844,7 @@ def main(argv: list[str] | None = None) -> int:
     youtube.add_argument("--publication", type=Path, required=True)
     youtube.add_argument("--engine", type=Path, required=True)
     youtube.add_argument("--executor-scope", type=Path, required=True)
-    for name in ("check", "supersede", "source", "scope"):
+    for name in ("check", "duplicates", "supersede", "source", "scope"):
         commands.add_parser(name).add_argument("root", type=Path)
     regenerate = commands.add_parser(
         "regenerate", help="Supersede complete deliveries an explicit request asks to rebuild"
@@ -884,6 +894,11 @@ def main(argv: list[str] | None = None) -> int:
             for path in supersede_incomplete(root):
                 print(f"SUPERSEDED {delivery_label(root, path)}")
             return 0
+        if args.command == "duplicates":
+            found = duplicate_deliveries(root)
+            for path in found:
+                print(f"DUPLICATE {delivery_label(root, path)}")
+            return 2 if found else 0
         report = completion_report(root)
         print(json.dumps(report, indent=2, ensure_ascii=False))
         return 0 if report["complete"] else 2

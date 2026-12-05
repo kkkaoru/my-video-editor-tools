@@ -11,6 +11,8 @@ from replay.core import ReplayError
 from replay.delivery import (
     delivery_lock,
     delivery_stem,
+    duplicate_deliveries,
+    main,
     require_new_delivery,
     retire_processed_source,
 )
@@ -193,3 +195,32 @@ def test_retirement_keeps_a_superseded_selection_marker(tmp_path: Path) -> None:
         f"{hashlib.sha256(b'verified output').hexdigest()[:16]}.json"
     )
     assert json.loads(marker.read_text(encoding="utf-8"))["status"] == "selected-verified-successor"
+
+
+def test_duplicate_deliveries_reports_one_recording_delivered_twice(tmp_path: Path) -> None:
+    """A re-render registers another revision; the store must report it, and a recorded
+    supersession must silence the report."""
+    storage = tmp_path / "storage"
+    name = "2024-01-01_09-00-00_JST_replay-123-review.mp4"
+    first = storage / "revisions" / "pipeline-a" / "delivery" / name
+    second = storage / "revisions" / "pipeline-b" / "delivery" / name
+    for path, content in ((first, b"first render"), (second, b"second render")):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(content)
+    assert duplicate_deliveries(storage) == {name: (first, second)}
+    assert main([str(storage)]) == 1
+    record = storage / "evidence" / "superseded"
+    record = record / f"{hashlib.sha256(b'first render').hexdigest()[:12]}.json"
+    record.parent.mkdir(parents=True)
+    record.write_text(
+        json.dumps(
+            {
+                "delivery": str(first.relative_to(storage)),
+                "sha256": hashlib.sha256(b"first render").hexdigest(),
+                "size": len(b"first render"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert duplicate_deliveries(storage) == {}
+    assert main([str(storage)]) == 0

@@ -584,6 +584,27 @@ def test_a_new_publication_supersedes_the_older_revisions_it_replaces(tmp_path: 
     assert (root / f"evidence/reinstated/{digest[:16]}.json").is_file()
 
 
+def test_two_current_revisions_of_one_delivery_are_reported_as_duplicates(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = recording(tmp_path)
+    older = root / f"revisions/a/delivery/{STEM}-review.mp4"
+    newer = root / f"revisions/b/delivery/{STEM}-review.mp4"
+    other = root / f"revisions/c/delivery/{STEM}-other.mp4"
+    for path, body in ((older, b"a"), (newer, b"b"), (other, b"c")):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(body)
+    assert main(["duplicates", str(root)]) == 2
+    assert capsys.readouterr().out == (
+        f"DUPLICATE revisions/a/delivery/{STEM}-review.mp4\n"
+        f"DUPLICATE revisions/b/delivery/{STEM}-review.mp4\n"
+    )
+    edit_completion.supersede_replaced(root, newer)
+    assert edit_completion.duplicate_deliveries(root) == []
+    assert main(["duplicates", str(root)]) == 0
+    assert capsys.readouterr().out == ""
+
+
 def test_supersede_uses_the_gate_assessments_without_assessing_again(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
