@@ -1003,3 +1003,35 @@ def test_one_matched_character_far_from_its_paging_frame_keeps_that_frame() -> N
         [page], [{"text": "あ", "start": 5.0}], rate=30, frames=400
     )
     assert moved[0]["graphemeFrames"] == [0]
+
+
+def test_a_piece_the_dictionary_cut_out_of_a_contraction_is_not_a_word() -> None:
+    """The dictionary splits "かもしんない" into "かも|しん|ない"; the video never says "かもしん".
+
+    A break there reads as a word split, not a phrase break, so the pager prefers a clause.
+    """
+    words = "かもしんない。かもしんない。それは瞬間的には成立してる。"
+    costs = caption_revision.break_costs(list("成立してるかもしんない。"), words)
+    at = len("成立してるかもしん")
+    assert costs[at] == caption_revision.WORD_COST
+    assert costs[len("成立してるかもしんない。")] == caption_revision.INSIDE_COST
+
+
+def test_a_piece_the_video_also_says_alone_keeps_its_phrase_cost() -> None:
+    """A run the video does say on its own is no contraction ("かもしん。かもしんない。")."""
+    words = "かもしん。かもしんない。かもしんない。"
+    assert not caption_revision.is_fragment("かもしん", "ない", words)
+    costs = caption_revision.break_costs(list("成立してるかもしんない。"), words)
+    assert costs[len("成立してるかもしん")] < caption_revision.WORD_COST
+
+
+def test_one_kana_glued_to_its_successor_is_no_evidence_of_a_contraction() -> None:
+    """A single kana follows anything ("ん|だ"); only a piece of two graphemes or more counts."""
+    words = "んだ。んだ。"
+    assert not caption_revision.is_fragment("ん", "だ", words)
+
+
+def test_a_run_that_includes_a_particle_is_no_contraction() -> None:
+    """Grammar glues particles to words everywhere ("です|よ"); that is no invented word."""
+    words = "ですよねですよねですよね"
+    assert caption_revision.break_costs(list("ですよね"), words) == [40.0, 40.0, 6.0, 6.0, 40.0]

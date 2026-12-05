@@ -82,6 +82,9 @@ LONGEST_PAGE_SECONDS = 7.0  # transcribe app ``MAX_CUE_SECONDS``
 LONGEST_RUN_CHARACTERS = 4000  # well inside ``caption_linguistics.MAX_TEXT_LENGTH``
 SHORTEST_WORD_COUNT = 3  # fewer sightings say nothing about a word the dictionary lacks
 WORD_SHARE = 0.8  # of a piece's sightings that follow the same piece
+FRAGMENT_COUNT = 2  # sightings that show a piece only ever glued to the same morpheme
+FRAGMENT_GRAPHEMES = 2  # a single kana is no evidence of a piece the dictionary invented
+FRAGMENT_MORPHEMES = 3  # a contraction the dictionary splits spans a few morphemes ("かも|しん")
 DEPENDENT_PARTS = frozenset({"助詞", "助動詞"})
 GEMINATES = ("っ", "ッ")  # a sokuon belongs to the kana after it
 MAX_LINES = 2
@@ -724,6 +727,18 @@ def reads_as_one(tail: str, head: str, words: str) -> bool:
     return together >= SHORTEST_WORD_COUNT and together >= WORD_SHARE * words.count(head)
 
 
+def is_fragment(tail: str, head: str, words: str) -> bool:
+    """Whether ``words`` has ``tail`` only ever followed by ``head``: a piece the dictionary cut
+    out of a contraction or compound it does not know ("かもしん|ない": the video says
+    "かもしんない" and never "かもしん"). A piece of two graphemes or more that the video never
+    uses on its own is not a word of its own, however common ``head`` is — which is what
+    ``reads_as_one`` cannot see, since it measures from the head."""
+    if len(graphemes(tail)) < FRAGMENT_GRAPHEMES:
+        return False
+    together = words.count(tail + head)
+    return together >= FRAGMENT_COUNT and together >= WORD_SHARE * words.count(tail)
+
+
 def morpheme_cost(
     tail: tuple[str, list[str]], item: tuple[str, list[str]], *, phrase: bool, words: str
 ) -> float:
@@ -767,11 +782,21 @@ def break_costs(marks: Sequence[str], words: str, terms: Sequence[str] = ()) -> 
         for item in caption_linguistics._tokenizer().tokenize(flat)
     ]
     position = 0
-    for previous, item in zip([None, *tokens], tokens, strict=False):
-        if previous is not None and position in offsets:
-            costs[offsets[position]] = morpheme_cost(
-                previous, item, phrase=position in phrases, words=words
-            )
+    for index, item in enumerate(tokens):
+        if index and position in offsets:
+            previous = tokens[index - 1]
+            cost = morpheme_cost(previous, item, phrase=position in phrases, words=words)
+            # A contraction the dictionary splits leaves a content morpheme that the video never
+            # says apart from the content morpheme after it ("かも|しん|ない"): one word.
+            for back in range(2, FRAGMENT_MORPHEMES + 1):
+                piece = tokens[index - back : index]
+                if index < back or item[1][0] in DEPENDENT_PARTS:
+                    break
+                if piece[-1][1][0] not in DEPENDENT_PARTS and is_fragment(
+                    "".join(token[0] for token in piece), item[0], words
+                ):
+                    cost = max(cost, WORD_COST)
+            costs[offsets[position]] = cost
             # A drawn-out kana ends what is said ("わかるー", "さー"); the dictionary lacks it.
             if (
                 previous[0] == "ー"
