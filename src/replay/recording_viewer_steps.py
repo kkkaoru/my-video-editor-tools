@@ -37,7 +37,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from replay import delivery_offload, r2_fetch, video_config
+from replay import caption_plan, delivery_offload, pipeline_completion, r2_fetch, video_config
 from replay.core import ReplayError
 from replay.edit_completion import (
     completion_report,
@@ -149,10 +149,33 @@ def earlier_delivery(edit_root: Path) -> bool:
     return isinstance(storage, str) and any(Path(storage).glob("revisions/*/delivery/*"))
 
 
+def refresh_sidecar(movie: Path) -> None:
+    """Rewrite the delivery's SRT when a viewer's saved edits changed the drawn captions.
+
+    The caption-plan step writes the SRT once; a viewer saves its corrections beside the delivery
+    afterwards (docs/caption-plan.md, "Caption edits"), so the gate read the older SRT as a
+    mismatch and the recording never completed.
+    """
+    plan_path = movie.with_name(f"{movie.stem}{caption_plan.SUFFIX}")
+    if not plan_path.is_file():
+        return
+    plan = pipeline_completion.read(plan_path)
+    if plan.get("burned") is not False or not pipeline_completion.records(plan.get("titles")):
+        return
+    edits = pipeline_completion.saved_edits(movie)
+    sidecar = movie.with_suffix(".srt")
+    drawn = pipeline_completion.plan_srt(plan, edits)
+    if sidecar.is_file() and sidecar.read_text(encoding="utf-8") == drawn:
+        return
+    pipeline_completion.write_sidecar(movie, plan, edits)
+
+
 def gate(pipeline: Pipeline) -> dict[str, object]:
     """Pass the completion gate, then supersede the incomplete older revisions."""
     root = pipeline.path_of("editRoot")
-    r2_fetch.restore_if_offloaded(delivery(pipeline), root=root)  # the gate decodes the movie
+    movie = delivery(pipeline)
+    r2_fetch.restore_if_offloaded(movie, root=root)  # the gate decodes the movie
+    refresh_sidecar(movie)
     report = completion_report(root)
     saved = pipeline.logs / f"gate-{time.time_ns()}.json"
     saved.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -305,11 +328,22 @@ def _bun() -> str:
 def encode_hls(run: Runner, source: Path, log: Path) -> None:
     """``source``'s HLS ladder encoded for a later ``web_hls``, at a low priority: x264 takes every
     core, and a voice remux beside it ran 3.8x slower (2026-11-05)."""
+    # nice alone let x264 take 11.6 of 15 cores (2026-12-05); background QoS yields.
     run(
-        [NICE, "-n", HLS_NICENESS, _bun(), str(WEB_VIEWER / "src" / "bin" / "hls.ts"), "--encode",
-         str(source), source.name],
+        [
+            TASK_POLICY,
+            "-b",
+            NICE,
+            "-n",
+            HLS_NICENESS,
+            _bun(),
+            str(WEB_VIEWER / "src" / "bin" / "hls.ts"),
+            "--encode",
+            str(source),
+            source.name,
+        ],
         log,
-    )  # fmt: skip
+    )
 
 
 def web_hls(pipeline: Pipeline, run: Runner) -> dict[str, object]:

@@ -11,10 +11,11 @@ from pathlib import Path
 import pytest
 from test_recording_caption_steps import configure
 
-from replay import delivery_offload, r2_fetch
+from replay import caption_plan, delivery_offload, r2_fetch
 from replay import recording_steps as steps
 from replay import recording_viewer_steps as viewer
 from replay.core import ReplayError
+from replay.recording_steps import pin
 
 
 def published(tmp_path: Path) -> steps.Pipeline:
@@ -93,6 +94,57 @@ def gated(tmp_path: Path) -> dict[str, object]:
     (tmp_path / "edit").mkdir(exist_ok=True)
     (tmp_path / "edit/edit-config.json").write_text("{}", encoding="utf-8")
     return {"complete": True, "report": steps.pin(report), "superseded": []}
+
+
+def test_the_sidecar_is_refreshed_when_a_viewer_edited_the_captions_after_publish(
+    tmp_path: Path,
+) -> None:
+    published(tmp_path)
+    movie = (
+        tmp_path
+        / "deliveries/replay-123/revisions/pipeline-abc/delivery"
+        / "2026-10-21_18-30-00_JST_replay-123-review.mp4"
+    )
+    plan = movie.with_name(f"{movie.stem}{caption_plan.SUFFIX}")
+    plan.write_text(
+        json.dumps({"version": 2, "burned": False, "titles": [
+            {"startFrame": 0, "endFrame": 30, "text": "old"},
+        ]}),
+        encoding="utf-8",
+    )  # fmt: skip
+    movie.with_name(f"{movie.stem}.caption-edits.json").write_text(
+        json.dumps({"version": 1, "titles": [
+            {"startFrame": 0, "text": "old", "newText": "new"},
+        ]}),
+        encoding="utf-8",
+    )  # fmt: skip
+    viewer.refresh_sidecar(movie)
+    assert movie.with_suffix(".srt").read_text(encoding="utf-8") == (
+        "1\n00:00:00,000 --> 00:00:01,000\nnew\n"
+    )
+
+
+def test_gate_refreshes_the_sidecar_before_it_assesses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pipeline = published(tmp_path)
+    seen: list[str] = []
+    monkeypatch.setattr(viewer, "refresh_sidecar", lambda movie: seen.append(str(movie)))
+    monkeypatch.setattr(viewer, "completion_report", lambda _root: {"complete": True})
+    monkeypatch.setattr(viewer, "supersede_incomplete", lambda _root, _assessed: [])
+    monkeypatch.setattr(r2_fetch, "restore_if_offloaded", lambda *_a, **_k: None)
+    assert viewer.gate(pipeline) == {
+        "complete": True,
+        "report": pin(next((tmp_path / "steps/logs").glob("gate-*.json"))),
+        "superseded": [],
+    }
+    assert seen == [
+        str(
+            tmp_path
+            / "deliveries/replay-123/revisions/pipeline-abc/delivery"
+            / "2026-10-21_18-30-00_JST_replay-123-review.mp4"
+        )
+    ]
 
 
 def test_summarize_supersedes_then_gates_beside_the_generation_and_keeps_the_gate(
@@ -717,6 +769,8 @@ def test_the_hls_encode_runs_ahead_at_a_low_priority(
     assert commands == [
         (
             [
+                "/usr/sbin/taskpolicy",
+                "-b",
                 "/usr/bin/nice",
                 "-n",
                 "15",
