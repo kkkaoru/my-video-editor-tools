@@ -10,9 +10,12 @@ allocated, mostly allocated rather than sparse (a sparse file would upload its f
 to free almost nothing), and whose mtime and ctime are both older than the quiet period
 (seven days by default). Git
 metadata, the offload manifests and locks, partial downloads and this tool's own directories
-are never candidates. Only rows whose upload was confirmed reach `leaf_retirement`, which
-rechecks identity and open handles immediately before each unlink. A failure leaves that
-directory as it was and the sweep continues with the next one. The default is a dry run.
+are never candidates, and neither is an executable: build products under `edits/work` are
+pinned as tool inputs by live delivery configs (`paging-v1`'s `nativeExecutable`,
+`parakeet_asr.BINARY`), so retiring one breaks a resumable run. Only rows whose upload was
+confirmed reach `leaf_retirement`, which rechecks identity and open handles immediately
+before each unlink. A failure leaves that directory as it was and the sweep continues with
+the next one. The default is a dry run.
 """
 
 from __future__ import annotations
@@ -38,6 +41,7 @@ LOG_DIRECTORY = "work-offload"
 QUIET_PERIOD = timedelta(days=7)
 MIN_BYTES = 1 << 20
 BLOCK_BYTES = 512
+EXECUTABLE_BITS = stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
 JST = ZoneInfo("Asia/Tokyo")
 EXCLUDED_UNITS = frozenset({r2_worker.PROJECT_ROOT.name, LOG_DIRECTORY})
 EXCLUDED_DIRECTORIES = frozenset({".git"})
@@ -100,6 +104,7 @@ def _quiet(info: os.stat_result, cutoff_ns: int, *, small: bool) -> bool:
     return (
         stat.S_ISREG(info.st_mode)
         and info.st_nlink == 1
+        and not info.st_mode & EXECUTABLE_BITS
         and _sized(info, small=small)
         and info.st_mtime_ns < cutoff_ns
         and info.st_ctime_ns < cutoff_ns

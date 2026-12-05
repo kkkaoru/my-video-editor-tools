@@ -76,6 +76,15 @@ def test_scan_takes_only_quiet_single_link_regular_files(tmp_path: Path) -> None
     assert [row.path for row in rows] == [str(kept)]
 
 
+def test_scan_keeps_an_executable_a_delivery_pins(tmp_path: Path) -> None:
+    unit = work_root(tmp_path) / "pilot"
+    pinned = media(unit / "build" / "apple-pro-apps")
+    pinned.chmod(0o755)
+    scratch = media(unit / "build" / "frames.mov")
+    rows = work_offload.scan(unit, int(LATER.timestamp() * 1e9))
+    assert [row.path for row in rows] == [str(scratch)]
+
+
 def test_scan_skips_recent_and_sparse_files(tmp_path: Path) -> None:
     unit = work_root(tmp_path) / "pilot"
     media(unit / "fresh.mov")
