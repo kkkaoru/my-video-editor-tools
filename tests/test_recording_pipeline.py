@@ -1369,3 +1369,19 @@ def test_a_step_runs_at_once_when_every_volume_is_still_there() -> None:
         current=lambda: before,
         wait=lambda _snapshot: pytest.fail("waited although every volume was mounted"),
     )
+
+
+def test_write_captions_applies_a_changed_compose_workers(tmp_path: Path) -> None:
+    """A changed render concurrency is a runtime knob: it applies instead of blocking a relaunch."""
+    path = tmp_path / "captions.json"
+    pipeline.write_captions(path, {"version": 1, "compose": {"server": "s", "workers": 1}})
+    pipeline.write_captions(path, {"version": 1, "compose": {"server": "s", "workers": 3}})
+    assert json.loads(path.read_text(encoding="utf-8"))["compose"]["workers"] == 3
+
+
+def test_write_captions_refuses_another_changed_setting(tmp_path: Path) -> None:
+    """Any other difference still refuses, so a real setup conflict is not silently overwritten."""
+    path = tmp_path / "captions.json"
+    pipeline.write_captions(path, {"version": 1, "placement": {"x": 1}})
+    with pytest.raises(ReplayError):
+        pipeline.write_captions(path, {"version": 1, "placement": {"x": 2}})

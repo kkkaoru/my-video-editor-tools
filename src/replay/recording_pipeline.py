@@ -597,6 +597,15 @@ def write_pipeline(path: Path, config: dict[str, object]) -> None:
     write_once(path, config)
 
 
+def without_compose_workers(value: dict[str, object]) -> dict[str, object]:
+    """``value`` without the compose render concurrency: it is a runtime knob, not a recording
+    setting, so a changed default applies instead of blocking the relaunch."""
+    compose = value.get("compose")
+    if not isinstance(compose, dict):
+        return value
+    return {**value, "compose": {key: item for key, item in compose.items() if key != "workers"}}
+
+
 def write_captions(path: Path, settings: dict[str, object]) -> None:
     """``write_once``, except that an existing captions.json lacking optional keys the defaults
     gained later (``captions.DEFAULT_OPTIONAL``) is kept as it is: a recording keeps its settings.
@@ -611,6 +620,11 @@ def write_captions(path: Path, settings: dict[str, object]) -> None:
             if key not in captions.DEFAULT_OPTIONAL or key in existing
         }
         if existing == kept:
+            return
+        if without_compose_workers(existing) == without_compose_workers(kept):
+            path.write_text(
+                json.dumps(settings, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+            )
             return
     write_once(path, settings)
 
