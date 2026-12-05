@@ -22,11 +22,15 @@ def wav(path: Path, *, seconds: float = 1.0, rate: int = 16000, channels: int = 
     return path
 
 
-def stub(path: Path, payload: str, *, code: int = 0) -> Path:
+def stub(path: Path, payload: str, *, code: int = 0, noise: str = "") -> Path:
     script = path / "stub.sh"
     body = path / "payload.json"
     body.write_text(payload, encoding="utf-8")
-    script.write_text(f"#!/bin/sh\ncat {body}\nexit {code}\n", encoding="utf-8")
+    complaint = path / "stderr.txt"
+    complaint.write_text(noise, encoding="utf-8")
+    script.write_text(
+        f"#!/bin/sh\ncat {complaint} >&2\ncat {body}\nexit {code}\n", encoding="utf-8"
+    )
     script.chmod(0o755)
     return script
 
@@ -69,6 +73,14 @@ def test_refuses_failed_inference(tmp_path: Path) -> None:
     source = wav(tmp_path / "a.wav")
     binary = stub(tmp_path, recognition(("はい", 0.1, 0.4)), code=2)
     with pytest.raises(ReplayError, match="Parakeet failed"):
+        parakeet_asr.transcribe(source, tmp_path / "raw.json", binary=binary)
+
+
+def test_keeps_the_tail_of_a_failed_inference(tmp_path: Path) -> None:
+    """The model prints its error last, so a banner-heavy stderr must not hide it."""
+    source = wav(tmp_path / "a.wav")
+    binary = stub(tmp_path, recognition(), code=2, noise="banner\n" * 100 + "model refused")
+    with pytest.raises(ReplayError, match="model refused"):
         parakeet_asr.transcribe(source, tmp_path / "raw.json", binary=binary)
 
 
@@ -213,6 +225,31 @@ def test_tokens_read_whisper_character_times(tmp_path: Path) -> None:
     assert [round(token.start, 2) for token in found] == [0.0, 0.3, 0.6]
 
 
+def dtw_aborting_stub(directory: Path, payload: str) -> Path:
+    """A timing recognizer whose DTW pass aborts, as whisper.cpp does on some chunks."""
+    directory.mkdir(parents=True, exist_ok=True)
+    script = directory / "stub.sh"
+    body = directory / "payload.json"
+    body.write_text(payload, encoding="utf-8")
+    script.write_text(
+        '#!/bin/sh\nout=""\nprev=""\ndtw=0\nfor a in "$@"; do\n'
+        '  if [ "$prev" = "-of" ]; then out="$a"; fi\n'
+        '  if [ "$a" = "-dtw" ]; then dtw=1; fi\n  prev="$a"\ndone\n'
+        f'if [ "$dtw" = "1" ]; then exit 134; fi\ncat {body} > "$out.json"\nexit 0\n',
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    return script
+
+
+def test_tokens_keep_the_own_clock_when_the_dtw_pass_aborts(tmp_path: Path) -> None:
+    binary = dtw_aborting_stub(tmp_path / "whisper", dtw_payload("は", "い"))
+    found = parakeet_asr.tokens(
+        wav(tmp_path / "a.wav"), tmp_path / "a-dtw", binary=binary, model=tmp_path / "m.bin"
+    )
+    assert [token.text for token in found] == ["は", "い"]
+
+
 def test_tokens_refuse_a_failed_timing_recognition(tmp_path: Path) -> None:
     binary = writing_stub(tmp_path / "whisper", dtw_payload("は"), code=2)
     with pytest.raises(ReplayError, match="timing recognition failed"):
@@ -319,6 +356,25 @@ def test_split_clocks_each_word_from_the_tokens() -> None:
     assert [(row["start"], row["end"]) for row in labels] == [(0.0, 0.5), (0.5, 1.0)]
 
 
+def test_split_labels_a_continuous_run_as_one_utterance() -> None:
+    """A per-word label stops the caption planner carrying a page's last words forward."""
+    labels = parakeet_asr.split(
+        "はい そう また",
+        tokens(("はい", 0.0, 0.5), ("そう", 0.5, 1.0), ("また", 2.0, 2.5)),
+        3.0,
+    )
+    assert [row["provenance"] for row in labels] == [
+        "parakeet:0",
+        "parakeet:0",
+        "parakeet:1",
+    ]
+
+
+def test_split_keeps_a_short_pause_inside_the_utterance() -> None:
+    labels = parakeet_asr.split("はい そう", tokens(("はい", 0.0, 0.5), ("そう", 0.9, 1.4)), 2.0)
+    assert [row["provenance"] for row in labels] == ["parakeet:0", "parakeet:0"]
+
+
 def test_split_keeps_a_break_with_its_word() -> None:
     labels = parakeet_asr.split("はい、そう", tokens(("はい、そう", 0.0, 1.0)), 2.0)
     assert [row["text"] for row in labels] == ["はい、", "そう"]
@@ -351,3 +407,47 @@ def test_split_moves_a_chunk_onto_the_source_clock() -> None:
 def test_split_refuses_empty_text() -> None:
     with pytest.raises(ReplayError, match="no characters"):
         parakeet_asr.split("  ", tokens(("はい", 0.0, 1.0)), 2.0)
+
+
+def test_a_quiet_chunk_is_skipped_before_its_timing_clock(tmp_path: Path) -> None:
+    """Silence is not a miss: the chunk leaves before a clock is asked for it (11/5: a quiet
+    first chunk of a live capture stopped ASR on a failed timing recognition)."""
+    mono = long_wav(tmp_path / "quiet.wav", seconds=70)
+    parakeet = stub(tmp_path, recognition())
+    whisper = writing_stub(tmp_path / "whisper", dtw_payload("は"), code=2)
+    with pytest.raises(ReplayError, match="no speech"):
+        parakeet_asr.labels(
+            mono,
+            tmp_path / "out",
+            binary=parakeet,
+            model=tmp_path / "m.bin",
+            whisper_binary=whisper,
+            whisper_model=tmp_path / "w.bin",
+        )
+
+
+def loud_wav(path: Path, *, seconds: float) -> Path:
+    frames = int(seconds * 16000)
+    with wave.open(str(path), "wb") as audio:
+        audio.setnchannels(1)
+        audio.setsampwidth(2)
+        audio.setframerate(16000)
+        audio.writeframes(struct.pack("<" + "h" * frames, *([3000, -3000] * (frames // 2))))
+    return path
+
+
+def test_a_chunk_neither_engine_heard_is_skipped_rather_than_fatal(tmp_path: Path) -> None:
+    """A music-only chunk or a tail fragment is not a timing failure (11/5: a 0.02 s tail
+    chunk of a live capture returned no clock tokens and stopped the whole ASR stage)."""
+    mono = loud_wav(tmp_path / "loud.wav", seconds=70)
+    parakeet = stub(tmp_path, recognition())
+    whisper = writing_stub(tmp_path / "whisper", json.dumps({"transcription": []}))
+    with pytest.raises(ReplayError, match="no speech"):
+        parakeet_asr.labels(
+            mono,
+            tmp_path / "out",
+            binary=parakeet,
+            model=tmp_path / "m.bin",
+            whisper_binary=whisper,
+            whisper_model=tmp_path / "w.bin",
+        )

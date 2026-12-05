@@ -39,9 +39,14 @@ RATE: Final = 16000
 MAX_SAMPLES: Final = 60 * RATE
 # Below this the chunk holds nothing to caption; above it an empty recognition is a miss.
 SILENCE_RMS: Final = 200
+# A live capture's tail can be a few milliseconds; the model exits non-zero on such a chunk.
+MINIMUM_SECONDS: Final = 0.1
 TIMEOUT_SECONDS: Final = 600
 BREAKS: Final = "。、！？…!?,"
 SHORTEST_LABEL_SECONDS: Final = 0.01
+# A pause this long ends the utterance: the caption planner groups and carries a page's last
+# words only within one utterance, so a per-word label would stop every page from carrying.
+UTTERANCE_GAP_SECONDS: Final = 0.5
 
 
 def _number(value: object, name: str) -> float:
@@ -167,10 +172,13 @@ def split(
     times = [_seconds(time_at(index, anchors)) for index in range(len(own))]
     labels: list[dict[str, object]] = []
     latest = 0.0
+    utterance = 0
     for first, last in _word_spans(text):
         begin = max(times[first], latest)
         if begin + SHORTEST_LABEL_SECONDS > duration:
             raise ReplayError("Parakeet text runs past the measured audio")
+        if labels and begin - latest >= UTTERANCE_GAP_SECONDS:
+            utterance += 1
         spoken = begin + (last - first) * LONGEST_SPOKEN_CHARACTER_SECONDS
         following = times[last] if last < len(times) else spoken
         end = min(max(min(following, spoken), begin + SHORTEST_LABEL_SECONDS), duration)
@@ -179,7 +187,7 @@ def split(
                 "text": "".join(own[first:last]),
                 "start": round(offset + begin, 3),
                 "end": round(offset + end, 3),
-                "provenance": f"{source}:{len(labels)}",
+                "provenance": f"{source}:{utterance}",
             }
         )
         latest = end
@@ -251,7 +259,8 @@ def transcribe(
         check=False,
     )
     if finished.returncode != 0:
-        raise ReplayError(f"Parakeet failed: {finished.stderr[:400]!r}")
+        # nemo-speech prints its own error last; the head is only the session banner.
+        raise ReplayError(f"Parakeet failed: {finished.stderr[-400:]!r}")
     document = json.loads(finished.stdout)
     segments = _words(document, measured)
     result = {
@@ -274,38 +283,41 @@ def tokens(
     binary: Path,
     model: Path,
     timeout: int = TIMEOUT_SECONDS,
+    allow_empty: bool = False,
 ) -> list[TimedToken]:
     """The clock for one chunk: whisper.cpp's token times, which parakeet does not provide.
 
     Parakeet's own spans cover whole utterances, so its text is placed on this clock instead of
     on a clock this module would have to invent.
     """
+    arguments = [
+        str(binary), "-m", str(model), "-f", str(source), "-l", "ja",
+        "-ojf", "-pp", "-dtw", "large.v3.turbo", "-of", str(output.with_suffix("")),
+    ]  # fmt: skip
+    produced = output.with_suffix(".json")
     finished = subprocess.run(
-        [
-            str(binary),
-            "-m",
-            str(model),
-            "-f",
-            str(source),
-            "-l",
-            "ja",
-            "-ojf",
-            "-pp",
-            "-dtw",
-            "large.v3.turbo",
-            "-of",
-            str(output.with_suffix("")),
-        ],  # fmt: skip
+        arguments,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         timeout=timeout,
         check=False,
     )
-    produced = output.with_suffix(".json")
+    if finished.returncode != 0 or not produced.is_file():
+        # whisper.cpp's DTW pass aborts on some real chunks (``filter_width < a->ne[2]``); the
+        # same run without ``-dtw`` still returns its own token offsets (c0001, 2026-12-05).
+        # shortcut: coarser token times for such a chunk; upgrade when whisper.cpp fixes the abort.
+        produced.unlink(missing_ok=True)
+        finished = subprocess.run(
+            [argument for argument in arguments if argument not in ("-dtw", "large.v3.turbo")],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
     if finished.returncode != 0 or not produced.is_file():
         raise ReplayError(f"The timing recognition failed: {finished.stderr[:400]!r}")
     found = parse_tokens(produced.read_bytes())
-    if not found:
+    if not found and not allow_empty:
         raise ReplayError("The timing recognition returned no tokens")
     return found
 
@@ -329,6 +341,8 @@ def labels(
     made = chunks(mono, directory / "chunks")
     rows: list[dict[str, object]] = []
     for path, offset in made:
+        if duration(path) < MINIMUM_SECONDS:
+            continue  # a tail this short cannot hold a word, and the model refuses it
         heard = transcribe(
             path,
             directory / f"{path.stem}.json",
@@ -338,17 +352,20 @@ def labels(
             allow_empty=True,
         )
         text = _text(json.loads(heard.read_text(encoding="utf-8")).get("text"), "text")
+        if not text.strip() and energy(path) < SILENCE_RMS:
+            continue  # quiet audio, not a miss: nothing to caption here, and no clock to ask for
         clock = tokens(
             path,
             directory / f"{path.stem}-dtw",
             binary=whisper_binary,
             model=whisper_model,
             timeout=timeout,
+            allow_empty=True,
         )
+        if not text.strip() and not clock:
+            continue  # neither engine heard a word here, so there is nothing to caption
         source = "parakeet"
         if not text.strip():
-            if energy(path) < SILENCE_RMS:
-                continue  # quiet audio, not a miss: nothing to caption here
             # Music-heavy speech the dialogue model drops; the timing clock already heard it.
             text = "".join(token.text for token in clock)
             source = "whisper-fallback"
