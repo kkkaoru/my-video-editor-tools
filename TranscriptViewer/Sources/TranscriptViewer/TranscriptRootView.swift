@@ -707,6 +707,14 @@ struct TranscriptRootView: View {
                                     .foregroundStyle(.secondary)
                                     .accessibilityIdentifier("original-only-note")
                                 Spacer()
+                            } else if !video.hasTranscript {
+                                // A delivery whose captions were removed has nothing to list, but it
+                                // still plays, so it stays selectable (user, 2026-12-06).
+                                Text("字幕のない納品物です。再生のみできます。")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityIdentifier("no-transcript-note")
+                                Spacer()
                             } else {
                                 // The lists below take the room the timeline does not need (10-30, 11-09).
                                 TimelineArea(

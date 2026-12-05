@@ -80,8 +80,9 @@ final class NarrativeSummaryModel {
         generation += 1
         self.video = video
         let current = generation
-        // An unedited original is playback-only: no model may start for it.
-        guard !video.isOriginalOnly else {
+        // Playback-only (an unedited original, or a delivery whose captions were removed):
+        // no model may start for it.
+        guard !video.isPlayableOnly else {
             state = .idle
             return
         }
@@ -139,7 +140,7 @@ final class NarrativeSummaryModel {
         generation += 1
         let run = batchGeneration
         batchFailures.removeAll()
-        let ordered = AppleSummaryService.newestFirst(videos.filter { !$0.isOriginalOnly })
+        let ordered = AppleSummaryService.newestFirst(videos.filter { !$0.isPlayableOnly })
         libraryProgress = LibraryProgress(total: ordered.count)
         defer {
             if run == batchGeneration {

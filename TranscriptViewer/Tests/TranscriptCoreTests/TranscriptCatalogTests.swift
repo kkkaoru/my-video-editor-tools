@@ -162,6 +162,33 @@ struct TranscriptCatalogTests {
         try FileManager.default.removeItem(at: root)
     }
 
+    @Test func deliveryWithoutTranscriptStaysPlayable() throws {
+        let root = try Self.makeRoot("lib-delivery-no-transcript")
+        let folder = root.appending(path: "vrchat-20260901", directoryHint: .isDirectory)
+        let delivery = folder.appending(path: "delivery", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: delivery, withIntermediateDirectories: true)
+        let movie = delivery.appending(path: "2026-09-01_23-30-00_JST_vrchat-20260901.mp4")
+        try Data().write(to: movie)
+
+        let scan = try TranscriptCatalog.scan(in: root)
+
+        // A delivery whose captions were removed is listed, not hidden as "字幕なし".
+        #expect(scan.moviesWithoutTranscript.isEmpty)
+        let video = try #require(scan.videos.first)
+        #expect(scan.videos.count == 1)
+        #expect(video.movieURL.resolvingSymlinksInPath() == movie.resolvingSymlinksInPath())
+        #expect(video.hasTranscript == false)
+        #expect(video.isPlayableOnly)
+        #expect(video.isOriginalOnly == false)
+        #expect(video.cues.isEmpty)
+        #expect(video.broadcastStartJST != nil)
+
+        // The same delivery is listed when its own folder is opened as the library.
+        let direct = try TranscriptCatalog.scan(in: delivery)
+        #expect(direct.videos.map(\.movieURL.lastPathComponent) == [movie.lastPathComponent])
+        try FileManager.default.removeItem(at: root)
+    }
+
     @Test func folderWithoutAnyDeliverableIsReported() throws {
         let root = try Self.makeRoot("lib-empty")
         let done = root.appending(path: "2026-09-14_replay-1", directoryHint: .isDirectory)
@@ -268,8 +295,11 @@ struct TranscriptCatalogTests {
         try Data("1\n00:00:00,000 --> 00:00:01,000\nlegacy subtitle\n".utf8)
             .write(to: root.appending(path: "movie.srt"))
         let scan = try TranscriptCatalog.scan(in: root)
-        #expect(scan.videos.isEmpty)
-        #expect(scan.moviesWithoutTranscript.map(\.lastPathComponent) == ["movie.mov"])
+        // The nested movie is a delivery with no transcript of its own: listed playable-only, and
+        // still not described by the root's subtitle.
+        #expect(scan.videos.map(\.movieURL.lastPathComponent) == ["movie.mov"])
+        #expect(scan.videos.allSatisfy { $0.cues.isEmpty && !$0.hasTranscript })
+        #expect(scan.moviesWithoutTranscript.isEmpty)
         #expect(scan.pendingMovieLabels == ["\(root.lastPathComponent)/movie"])
         try FileManager.default.removeItem(at: root)
     }

@@ -376,12 +376,31 @@ public enum TranscriptCatalog {
                     "\(title)/\(transcript.deletingPathExtension().lastPathComponent)")
             }
             for movieURL in movies {
+                let relative = Array(
+                    movieURL.pathComponents.dropFirst(base(movieURL).pathComponents.count))
+                let revision = zip(relative, relative.dropFirst())
+                    .first { $0.0 == "revisions" }?.1
+                let label = revision.map { "\(title)/\($0)" } ?? title
                 guard
                     let transcript = candidate?.transcript ?? storedTranscripts[movieURL]
                         ?? transcriptURL(
                             for: movieURL, in: folder, fileManager: fileManager)
                 else {
-                    scan.moviesWithoutTranscript.append(movieURL)
+                    // A delivery whose captions were removed has no transcript at all: it stays
+                    // playable instead of disappearing from the list (user, 2026-12-06).
+                    guard isDeliveredMovie(relative, folder: folder) else {
+                        scan.moviesWithoutTranscript.append(movieURL)
+                        continue
+                    }
+                    scan.videos.append(
+                        VideoTranscript(
+                            title: label, movieURL: movieURL,
+                            transcriptURL: URL(fileURLWithPath: "/dev/null"), cues: [],
+                            broadcastStartJST: broadcastStartJST
+                                ?? youtubeStartJST(movie: movieURL, title: title),
+                            hasTranscript: false,
+                            originalMovieURL: originalSource(
+                                of: movieURL, in: folder, config: config)))
                     continue
                 }
                 do {
@@ -389,11 +408,6 @@ public enum TranscriptCatalog {
                         try transcript.pathExtension.lowercased() == "srt"
                         ? TranscriptSRT.cues(contentsOf: transcript)
                         : TranscriptCSV.cues(contentsOf: transcript)
-                    let relative = Array(
-                        movieURL.pathComponents.dropFirst(base(movieURL).pathComponents.count))
-                    let revision = zip(relative, relative.dropFirst())
-                        .first { $0.0 == "revisions" }?.1
-                    let label = revision.map { "\(title)/\($0)" } ?? title
                     scan.videos.append(
                         VideoTranscript(
                             title: candidate == nil ? label : "\(label) [未検証候補]",
@@ -666,6 +680,11 @@ public enum TranscriptCatalog {
         )
         .filter { ["csv", "srt"].contains($0.pathExtension.lowercased()) }
         .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
+    /// A movie published into a `delivery` folder: the edited result, not a render or an original.
+    private static func isDeliveredMovie(_ relative: [String], folder: URL) -> Bool {
+        relative.contains("delivery") || folder.lastPathComponent == "delivery"
     }
 
     private static func transcriptURL(for movie: URL, in root: URL, fileManager: FileManager)

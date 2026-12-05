@@ -226,7 +226,7 @@ public struct SummaryCommand: Sendable {
             guard let library else { throw SummaryCommandError.arguments }
             let catalog = try TranscriptCatalog.scan(in: library)
             return (
-                videos: catalog.videos.filter { !$0.isOriginalOnly },
+                videos: catalog.videos.filter { !$0.isPlayableOnly },
                 issueCount: catalog.issues.count
             )
         }
