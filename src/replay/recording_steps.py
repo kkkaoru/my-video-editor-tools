@@ -1094,11 +1094,7 @@ ADDED_UPSTREAM: dict[str, frozenset[str]] = {
     "cut-plan": frozenset({"voice-repair"}),
     "paging": frozenset({"voice-repair"}),
     "publish": frozenset({"voice-remux"}),
-    "web-hls": frozenset({"web-hls-encode"}),
     "voice-remux": frozenset({"voice-audio"}),
-    # A recording published before web-hls (2026-11-06) has no ladder: the speech edit makes
-    # the edited master's own.
-    "speech-edit": frozenset({"web-hls"}),
 }
 # A step that is not applicable to a published recording (``recording_pipeline``: it was added
 # after the delivery, whose later receipts were computed without it) is marked here instead of

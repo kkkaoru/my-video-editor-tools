@@ -356,9 +356,7 @@ def test_forcing_a_step_redoes_it_and_its_dependents(
         "summary": "completed",
         "clips": "completed",
         "retire-renders": "completed",
-        "web-hls-encode": "completed",
         "youtube-master": "completed",
-        "web-hls": "completed",
         "speech-edit": "completed",
     }
 
@@ -399,8 +397,6 @@ def test_downstream_includes_every_dependent_step() -> None:
         "youtube-encode",
         "caption-plan",
         "youtube-master",
-        "web-hls-encode",
-        "web-hls",
         "excitement",
         "upload",
         "summarize",
@@ -1321,18 +1317,15 @@ def test_the_youtube_encode_starts_before_the_summary_and_the_clips() -> None:
     assert pipeline.SCHEDULE["youtube-master"] == ("youtube-encode", "caption-plan", "summary")
 
 
-def test_a_speech_edit_of_a_recording_published_before_its_ladder_binds_what_exists(
+def test_a_speech_edit_binds_the_clips_it_waits_for(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 11-03's recording predates web-hls; the speech edit makes the edited master's ladder itself.
     path = fake_steps(tmp_path, monkeypatch)
     layout = pipeline.prepare("42", path, checkout=tmp_path)
     pipeline.run("42", path, checkout=tmp_path)
-    (layout.steps / "web-hls.json").unlink()
     loaded = recording_steps.load(layout.pipeline)
     bound = recording_steps.inputs(loaded, "speech-edit", pipeline.graph_of("speech-edit"))
     assert str(layout.steps / "clips.json") in bound
-    assert str(layout.steps / "web-hls.json") not in bound
     (layout.steps / "clips.json").unlink()
     with pytest.raises(ReplayError, match="step has not passed; speech-edit waits for it"):
         recording_steps.inputs(loaded, "speech-edit", pipeline.graph_of("speech-edit"))

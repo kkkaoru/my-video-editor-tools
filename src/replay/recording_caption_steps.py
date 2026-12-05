@@ -1508,15 +1508,15 @@ DEPENDENCIES: dict[str, tuple[str, ...]] = {
     "youtube-encode": ("publish",),
     "caption-plan": ("publish", "caption-parts", "yolo-track"),
     "youtube-master": ("youtube-encode", "caption-plan"),
-    "web-hls-encode": ("youtube-encode",),
-    "web-hls": ("youtube-master", "web-hls-encode"),
+    # No HLS ladder (user: HLS conversion is unnecessary; only the upload is): its x264 encode
+    # cost more than every other stage of a chunk together.
     "excitement": ("publish",),
     "upload": ("publish", "excitement"),
     "summarize": ("publish", "caption-plan"),
     "summary": ("upload",),
     "clips": ("upload", "summary"),
     "retire-renders": ("summary",),
-    "speech-edit": ("web-hls", "clips"),
+    "speech-edit": ("youtube-master", "clips"),
 }
 STEPS: dict[str, front.StepFunction] = {
     "upload-original": viewer.upload_original,

@@ -16,10 +16,9 @@ while its measured utilization leaves room:
         ── summary (the completion gate and supersession, then on-device, then a data sync)
         ; summary ── retire-renders (compose)
         ; publish ── youtube-encode (Compressor's YouTube setting, beside the delivery)
-        ; youtube-encode ── web-hls-encode (the web viewer's HLS ladder of the master-to-be)
         ; youtube-encode + summary ── youtube-master (the verified encode replaces it)
-        ; summary + web-hls-encode ── clips (the clip points, stored once the master is up)
-        ; youtube-master + web-hls-encode ── web-hls (the ladder published)
+        ; upload + summary + youtube-master ── clips (the clip points, stored once the master is up)
+        ; No HLS ladder: the user needs none, and its x264 encode outlasted every other stage.
 
 The caption half (``replay.recording_caption_steps``) reads ``captions.json``, written beside
 ``pipeline.json`` from the defaults' ``captions`` section; changing it marks only caption steps
@@ -121,7 +120,7 @@ ORDER = (
     "voice-remux", "publish", "caption-plan",
     "summarize", "excitement", "upload", "summary", "clips", "retire-renders",
     "youtube-encode",
-    "web-hls-encode", "youtube-master", "web-hls", "speech-edit",
+    "youtube-master", "speech-edit",
 )  # fmt: skip
 DEPENDENCIES = {**steps.DEPENDENCIES, **captions.DEPENDENCIES}
 # Start order only, not receipt inputs: summary reuses what summarize gated and generated, so it
@@ -150,7 +149,7 @@ TIMEOUTS = dict.fromkeys(
         "placement", "onsets", "caption-parts", "compose", "finish",
         "voice-audio", "voice-remux", "publish", "caption-plan",
         "excitement", "upload", "summarize", "summary", "clips", "retire-renders",
-        "youtube-encode", "web-hls-encode", "youtube-master", "web-hls", "speech-edit",
+        "youtube-encode", "youtube-master", "speech-edit",
     ),
     OUTER_CAP,
 )  # fmt: skip
@@ -171,7 +170,7 @@ IDLE_SECONDS = {
     "excitement": HOUR, "upload": 2 * HOUR, "summarize": 2 * HOUR, "summary": 2 * HOUR,
     "clips": 2 * HOUR, "retire-renders": HOUR,
     "youtube-encode": 2 * HOUR,
-    "web-hls-encode": 2 * HOUR, "youtube-master": 2 * HOUR, "web-hls": 2 * HOUR,
+    "youtube-master": 2 * HOUR,
     "speech-edit": 2 * HOUR,
 }  # fmt: skip
 # youtube-encode only waits on Compressor, which renders one job at a time machine-wide: it
@@ -191,8 +190,6 @@ SERIAL_STEPS = {
     "compose": "compose-leases",
     "finish": "compose-leases",
     "youtube-encode": "compressor-leases",
-    # x264 takes every CPU core: two recordings' ladders at once would only slow both.
-    "web-hls-encode": "web-hls-leases",
 }
 SERIAL_SETTINGS = '{"capacity": 1}\n'
 
