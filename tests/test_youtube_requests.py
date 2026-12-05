@@ -75,7 +75,12 @@ def test_a_stopped_runner_restarts_over_its_previous_job_files(project: Path) ->
 
 
 def test_a_ticking_runner_and_relief_are_left_alone(project: Path) -> None:
-    tool(project / ".venv/bin/pgrep", "exit 0")
+    # Pattern-aware: a ticking runner and relief, but no intake yet for this URL. A blanket
+    # "exit 0" also satisfies the per-URL intake guard, which would drop the request.
+    tool(
+        project / ".venv/bin/pgrep",
+        'case "$*" in *replay.youtube_intake*) exit 1 ;; esac\nexit 0',
+    )
     result = request(project)
     assert (result.returncode, result.stderr) == (0, "")
     assert result.stdout.splitlines()[0] == "runner already ticking"
