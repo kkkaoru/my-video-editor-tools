@@ -202,7 +202,7 @@ class Graph:
 
     steps: Mapping[str, StepFunction]
     dependencies: Mapping[str, tuple[str, ...]]
-    configurations: Callable[["Pipeline"], tuple[Path, ...]]
+    configurations: Callable[["Pipeline", str], tuple[Path, ...]]
     outputs: Callable[["Pipeline", str], tuple[Path, ...]]
 
 
@@ -1161,7 +1161,7 @@ def step_outputs(pipeline: Pipeline, step: str) -> tuple[Path, ...]:
     return owned[step]
 
 
-def pipeline_configuration(pipeline: Pipeline) -> tuple[Path, ...]:
+def pipeline_configuration(pipeline: Pipeline, _step: str) -> tuple[Path, ...]:
     return (pipeline.path,)
 
 
@@ -1184,7 +1184,10 @@ def inputs(pipeline: Pipeline, step: str, graph: Graph = FRONT) -> dict[str, str
     for name in upstream:
         if not (pipeline.steps / f"{name}.json").is_file():
             raise ReplayError(f"The {name} step has not passed; {step} waits for it")
-    paths = [*graph.configurations(pipeline), *(pipeline.steps / f"{n}.json" for n in upstream)]
+    paths = [
+        *graph.configurations(pipeline, step),
+        *(pipeline.steps / f"{n}.json" for n in upstream),
+    ]
     return {str(path): sha256(path) for path in paths}
 
 
@@ -1206,9 +1209,18 @@ def finished(pipeline: Pipeline, step: str, graph: Graph = FRONT) -> bool:
         and recorded == inputs(pipeline, step, replace(graph, dependencies={step: legacy}))
     ):
         return True
-    if recorded != inputs(pipeline, step, graph):
-        raise ReplayError(f"The {step} receipt predates its inputs; force the step to redo it")
-    return True
+    current = inputs(pipeline, step, graph)
+    if recorded == current:
+        return True
+    # A receipt recorded while the step bound more configuration stays valid: the dropped paths
+    # are ones it never read, and narrowing a binding must not force a re-render.
+    if (
+        isinstance(recorded, dict)
+        and set(current) < set(recorded)
+        and all(recorded.get(path) == digest for path, digest in current.items())
+    ):
+        return True
+    raise ReplayError(f"The {step} receipt predates its inputs; force the step to redo it")
 
 
 def execute(step: str, path: Path, *, run: Runner, graph: Graph = FRONT) -> Path:

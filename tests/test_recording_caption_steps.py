@@ -2125,3 +2125,17 @@ def test_one_speaker_keeps_the_single_speaker_plan_without_diarizing(
     monkeypatch.setattr(speaker_caption_plan, "recoloured", recoloured)
     plan = {"version": 1, "titles": [], "burned": False}
     assert captions.speaker_plan(pipeline, lambda _c, _l: None, plan) == plan
+
+
+def test_only_the_steps_that_read_captions_bind_them(tmp_path: Path) -> None:
+    """A caption pin change must not invalidate the steps that never read the settings: binding
+    captions.json for all of them re-rendered the whole movie as a second revision."""
+    pipeline = steps.load(configure(tmp_path))
+    plan = captions.captions_path(pipeline)
+    bound = {step: plan in captions.configurations(pipeline, step) for step in captions.STEPS}
+    for step in ("publish", "upload-original", "youtube-encode", "youtube-master", "upload"):
+        assert bound[step] is False, step
+    for step in ("compose", "caption-parts", "caption-plan", "finish"):
+        assert bound[step] is True, step
+    assert set(captions.STEPS) >= captions.CAPTION_READERS
+    assert all(bound[step] for step in captions.CAPTION_READERS)

@@ -1588,8 +1588,30 @@ def step_outputs(pipeline: Pipeline, step: str) -> tuple[Path, ...]:
     return owned[step]
 
 
-def configurations(pipeline: Pipeline) -> tuple[Path, ...]:
-    return (pipeline.path, captions_path(pipeline))
+# The steps that read captions.json. Binding it for every step invalidated publish, upload and
+# youtube-encode on a caption pin change, which re-rendered the whole movie as a second revision.
+CAPTION_READERS = frozenset(
+    {
+        "cut-plan",
+        "voice-repair",
+        "paging",
+        "placement",
+        "onsets",
+        "caption-parts",
+        "compose",
+        "finish",
+        "voice-audio",
+        "voice-remux",
+        "caption-plan",
+        "excitement",
+        "retire-renders",
+        "speech-edit",
+    }
+)
+
+
+def configurations(pipeline: Pipeline, step: str) -> tuple[Path, ...]:
+    return (pipeline.path, *((captions_path(pipeline),) if step in CAPTION_READERS else ()))
 
 
 BACK = Graph(STEPS, DEPENDENCIES, configurations, step_outputs)
