@@ -832,7 +832,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     rendered.add_argument("requests", type=Path)
     rendered.add_argument("--server", type=Path, required=True)
     rendered.add_argument("--server-sha256", required=True)
-    rendered.add_argument("--workers", type=int, default=3)
+    # One at a time: three concurrent renders starve the encoder (2 MB in 300 s each) and are
+    # killed at the native deadline; the same group alone writes 149 MB in 50 s.
+    rendered.add_argument("--workers", type=int, default=1)
     rendered.add_argument("--tempo", type=Path, help="tempo audio to encode beside the render")
     rendered.add_argument("--audio", type=Path, help="where the encoded tempo audio goes")
     rendered.add_argument("--ffmpeg", default="ffmpeg")
