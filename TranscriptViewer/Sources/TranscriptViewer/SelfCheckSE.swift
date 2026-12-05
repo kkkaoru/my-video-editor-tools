@@ -620,7 +620,7 @@ extension SelfCheck {
             "count=\(moviePlaced.count)")
         let bed = GroupBed.track(pieces.first, library: tracks)
         report(
-            "playback-bed", bed?.0 == bedTrack.audioURL && bed?.1 == 0.3,
+            "playback-bed", bed?.0 == bedTrack.audioURL && (bed?.1 ?? -1).matchesBedGain(0.3),
             "track=\(bed?.0.lastPathComponent ?? "none") gain=\(bed?.1 ?? -1)")
         let offGroup = ExportGroup(
             name: "1", items: [.range(ExportRange(start: 0, end: 4))],
@@ -651,7 +651,7 @@ extension SelfCheck {
         let linkedBed = GroupBed.track(linkedPiece, library: tracks)
         report(
             "playback-link-bed",
-            linkedPiece?.bgm.track == bedTrack.id && linkedBed?.1 == 0.7,
+            linkedPiece?.bgm.track == bedTrack.id && (linkedBed?.1 ?? -1).matchesBedGain(0.7),
             "track=\(linkedBed?.0.lastPathComponent ?? "none") gain=\(linkedBed?.1 ?? -1)")
         print("self-check-playback \(failures == 0 ? "PASS" : "FAIL") failures=\(failures)")
         return failures == 0 ? 0 : 1

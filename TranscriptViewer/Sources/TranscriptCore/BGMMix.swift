@@ -2,6 +2,15 @@ import AVFoundation
 import CryptoKit
 import Foundation
 
+extension Double {
+    /// A bed gain measured against its setting. `VideoBGMSetting.volume` is a `Float`, so a 0.3
+    /// setting arrives here as 0.30000001192092896 and an exact comparison with the literal never
+    /// holds: compare within Float precision instead (Viewer bed checks, 2026-12-04).
+    public func matchesBedGain(_ setting: Float) -> Bool {
+        abs(self - Double(setting)) < 1e-6
+    }
+}
+
 /// The BGM saved for one video and how loud it plays under that video.
 public struct VideoBGMSetting: Codable, Equatable, Sendable {
     public enum Selection: Codable, Hashable, Sendable {
