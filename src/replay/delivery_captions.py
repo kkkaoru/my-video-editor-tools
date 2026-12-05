@@ -160,6 +160,31 @@ def read_cuts(path: Path) -> tuple[Cut, ...]:
     return tuple(cuts)
 
 
+def read_holes(path: Path, *, rate: int) -> tuple[tuple[float, float], ...]:
+    """`audioSupport.removedFrames` in source seconds: audio the source itself lacks.
+
+    The recognizer ran on the joined decoded PCM, so a label over one of these keeps its
+    speech when the cut plan joins the two sides; the shared projection may bridge it.
+    """
+    support = record(_json(path)).get("audioSupport")
+    if support is None:
+        return ()
+    rows = record(support).get("removedFrames")
+    if rows is None:
+        return ()
+    if not isinstance(rows, list):
+        raise ReplayError("Removed frames must be a list")
+    holes: list[tuple[float, float]] = []
+    for raw in rows:
+        if not isinstance(raw, list) or len(raw) != 2:
+            raise ReplayError("A removed frame span needs two frames")
+        low, high = raw
+        if type(low) is not int or type(high) is not int or not 0 <= low < high:
+            raise ReplayError("Invalid removed frame span")
+        holes.append((low / rate, high / rate))
+    return tuple(holes)
+
+
 def read_tokens(path: Path) -> tuple[Token, ...]:
     """Read output-clock `tokens` rows; their order and clocks are kept unchanged."""
     rows = record(_json(path)).get("tokens")
@@ -821,6 +846,52 @@ def read_labels(path: Path) -> tuple[tuple[SpokenToken, ...], list[dict[str, obj
     return tuple(labels), instant
 
 
+REPEAT_SHARE = Fraction(3, 4)
+REPEAT_ENDINGS = "、。，．！？!?…・ \n"
+
+
+def _spoken_text(text: str) -> str:
+    return text.rstrip(REPEAT_ENDINGS)
+
+
+def collapse_repeats(
+    labels: Sequence[SpokenToken],
+) -> tuple[tuple[SpokenToken, ...], list[dict[str, object]]]:
+    """Drop a label the recognizer emitted twice: the same words, begun before the first attempt
+    had finished, in a fraction of its time. A genuine second saying starts after the first ends
+    and takes about as long as it did.
+
+    Measured on the c0004 transcript: '両方大事、' 546.220..546.700 preceded '両方大事。'
+    546.700..547.653 (0.48 s against 0.95 s) and 'ありがとうございます。' 597.180..597.880 preceded
+    the same words in 597.880..600.007 (0.70 s against 2.13 s). The words stay once, at the time
+    that can hold them; the dropped attempt is kept with the rule that removed it.
+    """
+    kept: list[SpokenToken] = []
+    repeated: list[dict[str, object]] = []
+    for token in labels:
+        previous = kept[-1] if kept else None
+        if (
+            previous is not None
+            and _spoken_text(previous.text) == _spoken_text(token.text)
+            and token.start <= previous.end
+            and previous.end - previous.start < REPEAT_SHARE * (token.end - token.start)
+        ):
+            repeated.append(
+                {
+                    "text": previous.text,
+                    "start": previous.start,
+                    "end": previous.end,
+                    "kept": {"start": token.start, "end": token.end},
+                    "rule": "the same words begin before the first attempt ends, "
+                    "in a fraction of its time",
+                }
+            )
+            kept[-1] = token
+            continue
+        kept.append(token)
+    return tuple(kept), repeated
+
+
 def project(labels: Path, cuts: Path, output: Path, *, rate: int) -> Path:
     """Project source-clock labels through a frame cut plan with the shared rule.
 
@@ -831,7 +902,8 @@ def project(labels: Path, cuts: Path, output: Path, *, rate: int) -> Path:
         CutSpan(cut.source_start, cut.source_end, cut.output_start) for cut in read_cuts(cuts)
     )
     tokens, instant = read_labels(labels)
-    result = project_tokens(tokens, spans, fps=rate)
+    tokens, repeated = collapse_repeats(tokens)
+    result = project_tokens(tokens, spans, fps=rate, holes=read_holes(cuts, rate=rate))
     _write_new(
         output,
         {
@@ -843,6 +915,7 @@ def project(labels: Path, cuts: Path, output: Path, *, rate: int) -> Path:
             "omitted": [_spoken(token) for token in result.omitted],
             "boundaryConflicts": [_spoken(token) for token in result.boundary_conflicts],
             "zeroLengthLabels": instant,
+            "repeatedLabels": repeated,
         },
     )
     return output

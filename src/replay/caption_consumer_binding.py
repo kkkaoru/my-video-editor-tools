@@ -98,11 +98,14 @@ def _projected(document: dict[str, object], cuts: Path, pins: dict[Path, str]) -
     if label_ref != _ref(labels) or _read(labels).get("clock") != "source-presentation":
         raise ReplayError("Projected recognition label identity/clock changed")
     tokens, points = delivery_captions.read_labels(labels)
+    tokens, repeated = delivery_captions.collapse_repeats(tokens)
     spans = tuple(
         CutSpan(cut.source_start, cut.source_end, cut.output_start)
         for cut in delivery_captions.read_cuts(cuts)
     )
-    projected = project_tokens(tokens, spans, fps=30)
+    projected = project_tokens(
+        tokens, spans, fps=30, holes=delivery_captions.read_holes(cuts, rate=30)
+    )
     if (
         document.get("tokens") != [delivery_captions._spoken(token) for token in projected.tokens]
         or document.get("omitted")
@@ -110,6 +113,7 @@ def _projected(document: dict[str, object], cuts: Path, pins: dict[Path, str]) -
         or document.get("boundaryConflicts")
         != [delivery_captions._spoken(token) for token in projected.boundary_conflicts]
         or document.get("zeroLengthLabels") != points
+        or document.get("repeatedLabels") != repeated
     ):
         raise ReplayError("Projected recognition text/clock differs from source labels")
     pins[labels] = file_digest(labels)

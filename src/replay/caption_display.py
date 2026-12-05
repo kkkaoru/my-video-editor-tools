@@ -113,6 +113,8 @@ def owned_captions(
         if all(character in PUNCTUATION for character in token.text):
             continue
         owners = token.utterance.rpartition(":quiet-cuts-")
+        if not owners[1]:
+            owners = token.utterance.rpartition(":hole-cuts-")
         first, separator, last = owners[2].partition("-")
         if not owners[1] or not separator or not first.isdigit() or not last.isdigit():
             raise ValueError("Missing retained-cut ownership")

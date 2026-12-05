@@ -172,3 +172,29 @@ def test_quiet_projection_bounds_intersection_work() -> None:
                 MeasuredQuietSpan(9, 10),
             ),
         )
+
+
+def test_a_label_bridged_over_a_source_audio_hole_keeps_its_speech() -> None:
+    """A hole in the source is not measured quiet: the recognizer heard the joined PCM."""
+    token = SpokenToken("hole bridged", 0.5, 3.4, "a")
+    cuts = (CutSpan(0, 60, 0), CutSpan(90, 120, 60))
+    assert project_tokens((token,), cuts) == TokenProjection((), (), (token,))
+    assert project_tokens((token,), cuts, holes=((2.0, 3.0),)) == TokenProjection(
+        (SpokenToken("hole bridged", 0.5, 2.4, "a:hole-cuts-0-1"),), (), ()
+    )
+
+
+def test_a_hole_that_does_not_cover_the_removed_gap_stays_a_conflict() -> None:
+    token = SpokenToken("partial", 0.5, 3.4, "a")
+    cuts = (CutSpan(0, 60, 0), CutSpan(90, 120, 60))
+    assert project_tokens((token,), cuts, holes=((2.0, 2.9),)) == TokenProjection((), (), (token,))
+    assert project_tokens((token,), cuts, holes=((2.1, 3.0),)) == TokenProjection((), (), (token,))
+
+
+def test_overlapping_or_negative_holes_are_rejected() -> None:
+    cuts = (CutSpan(0, 60, 0), CutSpan(90, 120, 60))
+    token = SpokenToken("x", 0.5, 3.4, "a")
+    with pytest.raises(ValueError, match="quiet interval"):
+        project_tokens((token,), cuts, holes=((3.0, 2.0),))
+    with pytest.raises(ValueError, match="ordered"):
+        project_tokens((token,), cuts, holes=((2.0, 2.5), (2.2, 3.0)))

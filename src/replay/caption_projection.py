@@ -48,7 +48,11 @@ class TokenProjection:
 
 
 def project_tokens(
-    tokens: tuple[SpokenToken, ...], cuts: tuple[CutSpan, ...], *, fps: int = 30
+    tokens: tuple[SpokenToken, ...],
+    cuts: tuple[CutSpan, ...],
+    *,
+    fps: int = 30,
+    holes: tuple[tuple[float, float], ...] = (),
 ) -> TokenProjection:
     """Never duplicate a complete old phrase on either side of a jump cut.
 
@@ -56,14 +60,22 @@ def project_tokens(
     than one quantization frame outside that span is reported as a boundary
     conflict and not displayed. No text or word times are proportionally split.
     Raw/omitted/conflicting tokens must remain available for review.
+
+    ``holes`` are the source seconds the cut plan dropped for lack of decoded audio:
+    a gap in the source itself, not a measured silence. The recognizer heard the two
+    sides joined, so a label bridged over one keeps its speech: it is mapped once
+    across the join and tagged ``hole-cuts``. Anything else under it stays a conflict.
     """
     if not 1 <= fps <= 120 or len(cuts) > MAXIMUM_CUTS or len(tokens) > MAXIMUM_TOKENS:
         raise ValueError("Caption projection budget exceeded")
     starts = _cut_starts(cuts, fps=fps)
+    gaps = _quiet_ranges(tuple(MeasuredQuietSpan(start, end) for start, end in holes))
+    gap_starts = [span.start for span in gaps]
     projected: list[SpokenToken] = []
     omitted: list[SpokenToken] = []
     conflicts: list[SpokenToken] = []
     previous_start = 0.0
+    remaining = 500_000
     for token in tokens:
         if token.start < previous_start:
             raise ValueError("Source tokens must be ordered")
@@ -78,7 +90,23 @@ def project_tokens(
         source_end = selected.source_end_frame / fps
         tolerance = 1 / fps + 1e-9
         if token.start < source_start - tolerance or token.end > source_end + tolerance:
-            conflicts.append(token)
+            if not gaps:
+                conflicts.append(token)
+                continue
+            bridged, work = _quiet_token(
+                token,
+                cuts=cuts,
+                starts=starts,
+                quiet=gaps,
+                quiet_starts=gap_starts,
+                fps=fps,
+                remaining=remaining,
+                tag="hole-cuts",
+            )
+            remaining -= work
+            projected.extend(bridged.tokens)
+            omitted.extend(bridged.omitted)
+            conflicts.extend(bridged.boundary_conflicts)
             continue
         start = max(source_start, token.start)
         end = min(source_end, token.end)
@@ -183,6 +211,7 @@ def _quiet_token(
     quiet_starts: list[float],
     fps: int,
     remaining: int,
+    tag: str = "quiet-cuts",
 ) -> tuple[TokenProjection, int]:
     index = max(0, bisect_right(starts, token.start) - 1)
     cursor = token.start
@@ -214,6 +243,6 @@ def _quiet_token(
     if first is None or last is None:
         return TokenProjection((), (token,), ()), work
     mapped = SpokenToken(
-        token.text, first, last, f"{token.utterance}:quiet-cuts-{first_index}-{last_index}"
+        token.text, first, last, f"{token.utterance}:{tag}-{first_index}-{last_index}"
     )
     return TokenProjection((mapped,), (), ()), work

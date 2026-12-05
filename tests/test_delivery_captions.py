@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from replay import delivery_captions as captions
+from replay.caption_timing import SpokenToken
 from replay.core import ReplayError
 
 RATE = 30
@@ -547,3 +548,42 @@ def test_a_cut_of_one_voice_is_segmented_inside_the_export_bound() -> None:
     assert len(segments) > 1
     assert max(segment.frames for segment in segments) <= captions.SEGMENT_LIMIT_SECONDS * rate
     assert sum(len(job.tokens) for segment in segments for job in segment.jobs) == len(tokens)
+
+
+def test_a_label_emitted_twice_is_kept_once_at_the_time_that_holds_it() -> None:
+    """The recognizer re-emits the same words in a fraction of their time; the slow one stays."""
+    twice = (
+        SpokenToken("両方大事、", 546.220, 546.700, "parakeet:0"),
+        SpokenToken("両方大事。", 546.700, 547.653, "parakeet:0"),
+    )
+    kept, repeated = captions.collapse_repeats(twice)
+    assert [(token.text, token.start, token.end) for token in kept] == [
+        ("両方大事。", 546.700, 547.653)
+    ]
+    assert repeated == [
+        {
+            "text": "両方大事、",
+            "start": 546.220,
+            "end": 546.700,
+            "kept": {"start": 546.700, "end": 547.653},
+            "rule": "the same words begin before the first attempt ends, in a fraction of its time",
+        }
+    ]
+
+
+def test_a_second_saying_of_the_same_words_is_kept() -> None:
+    """Words said again after the first attempt ended took their own time, so both stay."""
+    said = (
+        SpokenToken("ありがとう。", 10.0, 11.0, "u"),
+        SpokenToken("ありがとう。", 11.4, 12.4, "u"),
+    )
+    assert captions.collapse_repeats(said) == (said, [])
+
+
+def test_a_different_word_that_starts_before_the_last_ends_is_kept() -> None:
+    """Overlapping speech is not a re-emission: only the same words collapse."""
+    said = (
+        SpokenToken("そうですね。", 20.0, 20.4, "u"),
+        SpokenToken("そうでした。", 20.3, 21.4, "u"),
+    )
+    assert captions.collapse_repeats(said) == (said, [])
