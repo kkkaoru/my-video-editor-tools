@@ -190,6 +190,8 @@ export const esMessages: Messages = {
     "Define el ancho de los bordes izquierdo y derecho donde no se colocan subtítulos. La vista previa los muestra como bandas oscuras.",
   safeLeft: "Zona segura izquierda (porcentaje del ancho)",
   safeRight: "Zona segura derecha (porcentaje del ancho)",
+  safeTop: "Zona segura superior (porcentaje del alto)",
+  safeBottom: "Zona segura inferior (porcentaje del alto)",
   faceModel: "Modelo de detección de caras",
   speechLanguage: "Idioma hablado",
   languageAuto: "Detectar automáticamente",

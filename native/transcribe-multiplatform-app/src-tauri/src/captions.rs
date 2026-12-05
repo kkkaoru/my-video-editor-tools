@@ -190,8 +190,9 @@ struct FacePlacer {
     frame_h: f64,
     safe_left: f64,
     safe_right: f64,
+    safe_top: f64,
+    safe_bottom: f64,
     margin: f64,
-    padding: f64,
     gap: f64,
     tallest: f64,
     clean: Vec<FaceSample>,
@@ -1463,8 +1464,12 @@ impl FacePlacer {
             frame_h: f64::from(info.height),
             safe_left: f64::from(info.width) * settings.safe_left_percent / PERCENT,
             safe_right: f64::from(info.width) * settings.safe_right_percent / PERCENT,
+            // The plain padding stays the floor, so a zero setting keeps captions where they were.
+            safe_top: (PADDING_PX * scale)
+                .max(f64::from(info.height) * settings.safe_top_percent / PERCENT),
+            safe_bottom: (PADDING_PX * scale)
+                .max(f64::from(info.height) * settings.safe_bottom_percent / PERCENT),
             margin: MARGIN_PX * scale,
-            padding: PADDING_PX * scale,
             gap: FACE_GAP_PX * scale,
             tallest: block_height(MAX_LINES, metrics, settings),
             zones: face_zones(&clean, drift),
@@ -1500,7 +1505,7 @@ impl FacePlacer {
 
     /// The side in use or asked for, the other side, then the same inside the padding.
     fn vertical_spot(&self, zone: &FaceZone) -> Option<Spot> {
-        let (margin, padding) = (self.margin, self.padding);
+        let (margin, top, bottom) = (self.margin, self.safe_top, self.safe_bottom);
         let above = |margin| self.above(zone.head_top, margin);
         let below = |margin| self.below(zone, margin);
         let prefers_below = match self.current {
@@ -1511,13 +1516,13 @@ impl FacePlacer {
         if prefers_below {
             below(margin)
                 .or_else(|| above(margin))
-                .or_else(|| below(padding))
-                .or_else(|| above(padding))
+                .or_else(|| below(bottom))
+                .or_else(|| above(top))
         } else {
             above(margin)
                 .or_else(|| below(margin))
-                .or_else(|| above(padding))
-                .or_else(|| below(padding))
+                .or_else(|| above(top))
+                .or_else(|| below(bottom))
         }
     }
 
@@ -1536,7 +1541,7 @@ impl FacePlacer {
     /// over the face box at the top, under the hair the head estimate protects.
     fn free_center(&self, zone: &FaceZone, block: (f64, f64)) -> Option<(f64, f64)> {
         let (width, height) = block;
-        let low = self.frame_h - self.padding - height / 2.0;
+        let low = self.frame_h - self.safe_bottom - height / 2.0;
         if low - height / 2.0 >= zone.bottom {
             return Some((self.frame_w / 2.0, low));
         }
@@ -1549,7 +1554,7 @@ impl FacePlacer {
             return Some((self.frame_w - self.safe_right - free_right / 2.0, low));
         }
         let high = zone.top - self.gap - height;
-        (high >= self.padding).then_some((self.frame_w / 2.0, high + height / 2.0))
+        (high >= self.safe_top).then_some((self.frame_w / 2.0, high + height / 2.0))
     }
 
     /// Whether a block of this size can avoid the faces of a span without moving past the frame.
@@ -1594,7 +1599,7 @@ impl FacePlacer {
             .and_then(|span| self.free_center(&span, block));
         Some(self.free_center(&zone, block).or(narrow).unwrap_or((
             self.frame_w / 2.0,
-            self.frame_h - self.padding - block.1 / 2.0,
+            self.frame_h - self.safe_bottom - block.1 / 2.0,
         )))
     }
 }

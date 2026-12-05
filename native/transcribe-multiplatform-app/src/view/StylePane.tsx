@@ -245,6 +245,22 @@ export function StylePane({ store, settings, profiles, faceOptions }: StylePaneP
                 step={OFFSET_STEP}
                 onChange={(safe_right_percent: number): void => update({ safe_right_percent })}
               />
+              <AdjustField
+                label={messages.safeTop}
+                value={settings.safe_top_percent ?? 0}
+                min={0}
+                max={SAFE_ZONE_LIMIT}
+                step={OFFSET_STEP}
+                onChange={(safe_top_percent: number): void => update({ safe_top_percent })}
+              />
+              <AdjustField
+                label={messages.safeBottom}
+                value={settings.safe_bottom_percent ?? 0}
+                min={0}
+                max={SAFE_ZONE_LIMIT}
+                step={OFFSET_STEP}
+                onChange={(safe_bottom_percent: number): void => update({ safe_bottom_percent })}
+              />
               <SelectField
                 label={messages.faceModel}
                 value={settings.face_model}

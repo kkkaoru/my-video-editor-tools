@@ -183,6 +183,8 @@ export const enMessages: Messages = {
     "The strip at each side of the video where subtitles are not placed. The preview shows it as a dark band.",
   safeLeft: "Left safe zone (percent of width)",
   safeRight: "Right safe zone (percent of width)",
+  safeTop: "Top safe zone (percent of height)",
+  safeBottom: "Bottom safe zone (percent of height)",
   faceModel: "Face detection model",
   speechLanguage: "Spoken language",
   languageAuto: "Detect automatically",

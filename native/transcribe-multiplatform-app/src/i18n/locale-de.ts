@@ -189,6 +189,8 @@ export const deMessages: Messages = {
     "Hier legst du fest, wie breit die Ränder links und rechts sind, auf denen keine Untertitel stehen. Die Vorschau zeigt sie als dunkle Streifen.",
   safeLeft: "Sicherheitszone links (Prozent der Breite)",
   safeRight: "Sicherheitszone rechts (Prozent der Breite)",
+  safeTop: "Sicherheitszone oben (Prozent der Höhe)",
+  safeBottom: "Sicherheitszone unten (Prozent der Höhe)",
   faceModel: "Modell für die Gesichtserkennung",
   speechLanguage: "Gesprochene Sprache",
   languageAuto: "Automatisch erkennen",

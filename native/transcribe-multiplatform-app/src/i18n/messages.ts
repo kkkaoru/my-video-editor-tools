@@ -243,6 +243,8 @@ export interface Messages {
   safeZoneHint: string;
   safeLeft: string;
   safeRight: string;
+  safeTop: string;
+  safeBottom: string;
   faceModel: string;
   speechLanguage: string;
   languageAuto: string;

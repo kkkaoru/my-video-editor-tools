@@ -390,6 +390,18 @@ it("saves the left and right safe zones", () => {
   expect(lastSaved(store)?.safe_right_percent).toBe(7.5);
 });
 
+it("saves the top and bottom safe zones", () => {
+  const store: AppStore = show(SETTINGS);
+  fireEvent.input(screen.getByRole("spinbutton", { name: "Top safe zone (percent of height)" }), {
+    target: { value: "10" },
+  });
+  expect(lastSaved(store)?.safe_top_percent).toBe(10);
+  fireEvent.input(screen.getByRole("spinbutton", { name: "Bottom safe zone (percent of height)" }), {
+    target: { value: "20" },
+  });
+  expect(lastSaved(store)?.safe_bottom_percent).toBe(20);
+});
+
 it("marks both safe zones on the preview", () => {
   const { container } = render(
     <StylePane store={storeOf()} settings={SETTINGS} profiles={[]} faceOptions={[]} />,

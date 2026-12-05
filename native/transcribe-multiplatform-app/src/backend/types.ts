@@ -62,6 +62,9 @@ export interface CaptionLook {
   /** Strips at the sides of the width that captions keep out of. */
   safe_left_percent: number;
   safe_right_percent: number;
+  /** Strips at the top and bottom of the height that captions keep out of. */
+  safe_top_percent?: number;
+  safe_bottom_percent?: number;
   placement: Placement;
 }
 

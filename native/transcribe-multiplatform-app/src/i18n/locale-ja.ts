@@ -180,6 +180,8 @@ export const jaMessages: Messages = {
   safeZoneHint: "動画の左右の端に、字幕を置かない幅を決めます。プレビューでは暗い帯で出ます。",
   safeLeft: "左のセーフゾーン (動画の横はばに対する %)",
   safeRight: "右のセーフゾーン (動画の横はばに対する %)",
+  safeTop: "上のセーフゾーン (動画の高さに対する %)",
+  safeBottom: "下のセーフゾーン (動画の高さに対する %)",
   faceModel: "顔を見つけるモデル",
   speechLanguage: "話している言葉",
   languageAuto: "自動で決める",

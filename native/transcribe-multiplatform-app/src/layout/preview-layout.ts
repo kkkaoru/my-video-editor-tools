@@ -25,6 +25,8 @@ export interface PreviewLayout {
   y: number;
   safeLeftPx: number;
   safeRightPx: number;
+  safeTopPx: number;
+  safeBottomPx: number;
   face: FaceBox | null;
 }
 
@@ -327,6 +329,8 @@ export function previewLayout(text: string, frame: FrameSize, settings: Settings
   const { anchor, offset_x_percent: offsetX, offset_y_percent: offsetY } = settings.placement;
   const safeLeftPx: number = (settings.safe_left_percent / PERCENT) * frame.width;
   const safeRightPx: number = (settings.safe_right_percent / PERCENT) * frame.width;
+  const safeTopPx: number = ((settings.safe_top_percent ?? 0) / PERCENT) * frame.height;
+  const safeBottomPx: number = ((settings.safe_bottom_percent ?? 0) / PERCENT) * frame.height;
   return {
     fontPx,
     renderedFontPx: fontPx * scale,
@@ -342,11 +346,13 @@ export function previewLayout(text: string, frame: FrameSize, settings: Settings
     y: clampCenter({
       center: anchorY(anchor, block, frame) + (offsetY / PERCENT) * frame.height,
       block: block.height,
-      start: 0,
-      end: frame.height,
+      start: safeTopPx,
+      end: frame.height - safeBottomPx,
     }),
     safeLeftPx,
     safeRightPx,
+    safeTopPx,
+    safeBottomPx,
     face: FACE_ANCHORS.has(anchor) ? sampleFace(frame) : null,
   };
 }

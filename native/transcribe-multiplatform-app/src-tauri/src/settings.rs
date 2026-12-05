@@ -44,6 +44,11 @@ const DEFAULT_ROW_SPACING: f64 = 1.45;
 const DEFAULT_RIM_RATIO: f64 = 3.0 / 88.0;
 const DEFAULT_WIDTH_RATIO: f64 = 0.9;
 const DEFAULT_SAFE_PERCENT: f64 = 5.0;
+/// Vertical margins start at none, so captions stay where they were until someone asks otherwise.
+const DEFAULT_SAFE_VERTICAL_PERCENT: f64 = 0.0;
+fn default_safe_vertical_percent() -> f64 {
+    DEFAULT_SAFE_VERTICAL_PERCENT
+}
 const MAX_SAFE_PERCENT: f64 = 40.0;
 const MAX_SAFE_TOTAL_PERCENT: f64 = 80.0;
 /// Whisper detects the language itself unless the user picks one.
@@ -224,6 +229,11 @@ pub struct Settings {
     /// Left and right margins captions keep clear of, as percent of the frame width.
     pub safe_left_percent: f64,
     pub safe_right_percent: f64,
+    /// Top and bottom margins captions keep clear of, as percent of the frame height.
+    #[serde(default = "default_safe_vertical_percent")]
+    pub safe_top_percent: f64,
+    #[serde(default = "default_safe_vertical_percent")]
+    pub safe_bottom_percent: f64,
     pub placement: Placement,
     pub subtitle_format: SubtitleFormat,
     pub language: String,
@@ -275,6 +285,8 @@ impl Default for Settings {
             width_ratio: DEFAULT_WIDTH_RATIO,
             safe_left_percent: DEFAULT_SAFE_PERCENT,
             safe_right_percent: DEFAULT_SAFE_PERCENT,
+            safe_top_percent: DEFAULT_SAFE_VERTICAL_PERCENT,
+            safe_bottom_percent: DEFAULT_SAFE_VERTICAL_PERCENT,
             placement: Placement::default(),
             subtitle_format: SubtitleFormat::default(),
             language: DEFAULT_LANGUAGE.to_owned(),
@@ -561,6 +573,24 @@ impl Settings {
         validate_ratio(
             "safe_left_percent + safe_right_percent",
             self.safe_left_percent + self.safe_right_percent,
+            0.0,
+            MAX_SAFE_TOTAL_PERCENT,
+        )?;
+        validate_ratio(
+            "safe_top_percent",
+            self.safe_top_percent,
+            0.0,
+            MAX_SAFE_PERCENT,
+        )?;
+        validate_ratio(
+            "safe_bottom_percent",
+            self.safe_bottom_percent,
+            0.0,
+            MAX_SAFE_PERCENT,
+        )?;
+        validate_ratio(
+            "safe_top_percent + safe_bottom_percent",
+            self.safe_top_percent + self.safe_bottom_percent,
             0.0,
             MAX_SAFE_TOTAL_PERCENT,
         )?;

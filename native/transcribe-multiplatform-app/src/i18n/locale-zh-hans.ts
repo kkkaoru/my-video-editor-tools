@@ -173,6 +173,8 @@ export const zhHansMessages: Messages = {
   safeZoneHint: "设置视频左右两端不放字幕的宽度。预览中以深色带显示。",
   safeLeft: "左侧安全区（占宽度的百分比）",
   safeRight: "右侧安全区（占宽度的百分比）",
+  safeTop: "上侧安全区（占高度的百分比）",
+  safeBottom: "下侧安全区（占高度的百分比）",
   faceModel: "人脸检测模型",
   speechLanguage: "语音语言",
   languageAuto: "自动检测",

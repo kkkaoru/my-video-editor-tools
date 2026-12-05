@@ -178,6 +178,8 @@ export const koMessages: Messages = {
   safeZoneHint: "동영상 좌우 끝에 자막을 두지 않을 폭을 정합니다. 미리 보기에 어두운 띠로 표시됩니다.",
   safeLeft: "왼쪽 안전 영역 (너비 대비 퍼센트)",
   safeRight: "오른쪽 안전 영역 (너비 대비 퍼센트)",
+  safeTop: "위쪽 안전 영역 (높이 대비 퍼센트)",
+  safeBottom: "아래쪽 안전 영역 (높이 대비 퍼센트)",
   faceModel: "얼굴 감지 모델",
   speechLanguage: "말하는 언어",
   languageAuto: "자동 감지",

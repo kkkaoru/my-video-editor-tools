@@ -191,6 +191,8 @@ export const frMessages: Messages = {
     "Définit la largeur des bords gauche et droit où aucun sous-titre n'est placé. L'aperçu les montre en bandes sombres.",
   safeLeft: "Zone de sécurité gauche (pourcentage de la largeur)",
   safeRight: "Zone de sécurité droite (pourcentage de la largeur)",
+  safeTop: "Zone de sécurité haute (pourcentage de la hauteur)",
+  safeBottom: "Zone de sécurité basse (pourcentage de la hauteur)",
   faceModel: "Modèle de détection des visages",
   speechLanguage: "Langue parlée",
   languageAuto: "Détecter automatiquement",
