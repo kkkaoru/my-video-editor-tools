@@ -867,7 +867,7 @@ def test_the_masks_stop_at_the_sources_last_frame(tmp_path: Path) -> None:
     shape = busted.placement(
         (0, 0, 480, 270), (480, 270), (300, 60, 160, 200), box=(0, 0, 160, 200)
     )
-    stream = {"time_base": "1/15360", "r_frame_rate": "30/1"}
+    stream: dict[str, object] = {"time_base": "1/15360", "r_frame_rate": "30/1"}
     pts = video_pts(source, ffprobe)
     copy = tmp_path / "copy.mp4"
     command = busted.render_command(
