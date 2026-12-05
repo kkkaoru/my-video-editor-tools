@@ -116,6 +116,24 @@ def test_a_cpu_only_runtime_is_replaced_instead_of_reused(
     assert ran[-1][1:] == ["new", "-s", "replay-gpu2", "--gpu", "L4"]
 
 
+def test_a_new_session_waits_for_its_accelerator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    colab = tmp_path / "colab"
+    colab.write_text("", encoding="utf-8")
+    waits: list[object] = []
+
+    def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        waits.append(kwargs.get("timeout"))
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(colab_remote, "sessions", lambda _colab: {})
+    colab_remote.ensure_session(colab, "replay-gpu2", gpu="L4")
+    # An L4 assignment queues for minutes: a 120 s cap killed a real start (2026-12-05).
+    assert waits[-1] == colab_remote.SESSION_START_SECONDS
+
+
 def test_ssh_config_block_is_idempotent_and_preserves_other_hosts(tmp_path: Path) -> None:
     cfg = tmp_path / "ssh_config"
     cfg.write_text("Host existing\n    HostName example.com\n", encoding="utf-8")

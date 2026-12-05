@@ -39,6 +39,8 @@ MAX_COLAB_HOSTS = 2  # this account's working limit (a further assignment is ref
 MINIMUM_HOST_CU = 1.0  # a runtime bills per hour, so below one unit none is worth starting
 ALLOWED_GPUS = ("T4", "L4", "G4", "A100", "H100")
 SESSION_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+# An L4 assignment queues for minutes; a 120 s cap killed a real start (2026-12-05).
+SESSION_START_SECONDS = 900.0
 STTN_MODEL_DIR = Path("edits/models/sttn-det/e109b9ddc1d0e8f153199dfa05c1d767546906d8")
 REMOTE_CODE = (*remote.CODE, "sttn_remote.py")
 
@@ -145,7 +147,7 @@ def ensure_session(colab: Path, session: str, *, gpu: str, high_mem: bool = Fals
     cmd = [str(colab), "new", "-s", session, "--gpu", gpu]
     if high_mem:
         cmd.append("--high-mem")
-    subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL, timeout=120)
+    subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL, timeout=SESSION_START_SECONDS)
 
 
 def prepare(
