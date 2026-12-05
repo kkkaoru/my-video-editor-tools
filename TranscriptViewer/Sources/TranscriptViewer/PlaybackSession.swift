@@ -90,6 +90,12 @@ final class PlaybackSession {
             applyLoop()
         }
     }
+    /// The sidebar's own order, so a movie that ends starts the next one in it: a delivery split
+    /// into chunks plays through as one stream (user, 2026-12-05).
+    var listedOrder: [URL] = []
+    /// The movie the previous one's end asked to start, played once its item is ready.
+    private var pendingAutoPlay: URL?
+    private var advanceObserver: NSObjectProtocol?
     /// The joined order the export panel's 順に再生 plays: this movie's ranges and the movies
     /// its saved groups link to, in the order the join export writes (user, 2026-11-19).
     private(set) var joinPlaying: (movie: URL, ranges: [ClipRange], piece: Int)?
@@ -929,6 +935,7 @@ final class PlaybackSession {
         }
         player.automaticallyWaitsToMinimizeStalling = true
         player.replaceCurrentItem(with: item)
+        applyAdvance()
         // A separated delivery plays its layers stacked once they are composed; until then the
         // flat copy plays, and it is the same picture.
         stackLayers(of: video.movieURL, identity: video.id)
@@ -991,6 +998,7 @@ final class PlaybackSession {
                 saved: positions[PlaybackResume.key(for: movie)], duration: duration)
         guard start > 0 else {
             playPendingJoin()
+            playPendingAutoPlay(movie)
             return
         }
         // A join piece settles its cursor on the seek's own report: announcing the target here
@@ -1010,6 +1018,7 @@ final class PlaybackSession {
             to: CMTime(seconds: start, preferredTimescale: 600), toleranceBefore: .zero,
             toleranceAfter: .zero)
         playPendingJoin()
+        playPendingAutoPlay(movie)
     }
 
     /// Starts a join piece that switched movies once its seek has landed (see `pendingJoinPlay`).
@@ -1463,6 +1472,57 @@ final class PlaybackSession {
         updateCue(at: 0)
     }
 
+    /// Watches the opened movie's end and starts the next listed one, in the sidebar's order
+    /// (user, 2026-12-05). A loop keeps replaying the one movie instead.
+    private func applyAdvance() {
+        if let advanceObserver {
+            NotificationCenter.default.removeObserver(advanceObserver)
+        }
+        advanceObserver = nil
+        guard let item = player.currentItem else { return }
+        advanceObserver = NotificationCenter.default.addObserver(
+            forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.playNextListed() }
+        }
+    }
+
+    /// Opens the movie after the one that just ended: the next chunk of its own stream first,
+    /// then the next one the sidebar lists.
+    func playNextListed() {
+        guard !loopsVideo, joinPlaying == nil, let current = openedVideoID else { return }
+        let next =
+            nextChunk(after: current)
+            ?? listedOrder.firstIndex(of: current).flatMap {
+                $0 + 1 < listedOrder.count ? listedOrder[$0 + 1] : nil
+            }
+        guard let next, videos.contains(where: { $0.id == next }) else { return }
+        pendingAutoPlay = next
+        selectedVideoID = next
+        openSelection(startingAt: 0)
+    }
+
+    /// The chunk after this one in its own stream, in capture order: the sidebar lists the newest
+    /// first, so a live capture played from its oldest chunk would otherwise stop there
+    /// (user, 2026-12-05).
+    private func nextChunk(after id: URL) -> URL? {
+        guard let current = videos.first(where: { $0.id == id }) else { return nil }
+        let chunks = videos.filter { $0.sourceKey == current.sourceKey }.sorted {
+            ($0.recordingID ?? $0.title) < ($1.recordingID ?? $1.title)
+        }
+        guard let index = chunks.firstIndex(where: { $0.id == id }), index + 1 < chunks.count
+        else { return nil }
+        return chunks[index + 1].id
+    }
+
+    /// Starts the movie an ended one handed over to, once its item can play.
+    private func playPendingAutoPlay(_ movie: URL) {
+        guard pendingAutoPlay == movie else { return }
+        pendingAutoPlay = nil
+        player.play()
+        player.rate = playbackSpeed.rawValue
+    }
+
     func stopObserving() {
         legibleSelection?.cancel()
         for observer in [timeObserver, clockObserver].compactMap(\.self) {
@@ -1470,6 +1530,10 @@ final class PlaybackSession {
         }
         timeObserver = nil
         clockObserver = nil
+        if let advanceObserver {
+            NotificationCenter.default.removeObserver(advanceObserver)
+        }
+        advanceObserver = nil
     }
 
 }

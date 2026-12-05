@@ -508,6 +508,10 @@ struct TranscriptRootView: View {
                 .task(id: session.videos.map(\.title)) {
                     await session.channels.load(titles: session.videos.map(\.title))
                 }
+                // The order this list shows is the order playback follows when a movie ends.
+                .task(id: listedVideos.map(\.id)) {
+                    session.listedOrder = listedVideos.map(\.id)
+                }
                 // A sidebar still scanning and a library holding no movie used to draw the same
                 // blank list, so neither could be told from a list that never loaded (user,
                 // 2026-11-23).
