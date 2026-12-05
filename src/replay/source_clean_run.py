@@ -876,10 +876,14 @@ def describe(bootstrap: Path, defaults: Path, *, root: Path, revision: str = "v1
         "profileDirectory": str(prepared / "profile"),
         "settings": str(prepared / "settings.json"),
         "work": str(root.resolve() / "edits/work" / f"clean-{bootstrap.name}-{revision}"),
+    }
+    # Only a pipeline with a yolo-track stage produces boxes; naming a directory nobody writes
+    # would stall the first chunk for BOXES_START_SECONDS (found 2026-12-05 on an unbound source).
+    boxes = bootstrap / YOLO_BOXES
+    if boxes.is_dir():
         # Where yolo-track streams the caption boxes its own pass detected (yolo_boxes); with
         # chunk-aligned batches they equal each chunk's own detection (parity 5/5, 2026-10-24).
-        "yoloBoxes": str(bootstrap / YOLO_BOXES),
-    }
+        data["yoloBoxes"] = str(boxes)
     destination = (
         root.resolve() / "edits/work" / f"clean-{bootstrap.name}-{revision}.description.json"
     )

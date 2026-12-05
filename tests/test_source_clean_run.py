@@ -376,7 +376,9 @@ def test_describe_derives_a_valid_description_from_bootstrap_and_defaults(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(runner, "canvas", lambda _ffprobe, _source: (1080, 1920))
-    destination = runner.describe(bootstrap(tmp_path), machine(tmp_path), root=tmp_path)
+    boot = bootstrap(tmp_path)
+    (boot / runner.YOLO_BOXES).mkdir()
+    destination = runner.describe(boot, machine(tmp_path), root=tmp_path)
     loaded = runner.load(destination, root=tmp_path)
     assert loaded.text("recording") == "replay-9-v1"
     assert loaded.media == tmp_path / "media/replay-9-v1"
@@ -384,7 +386,17 @@ def test_describe_derives_a_valid_description_from_bootstrap_and_defaults(
     assert (loaded.number("width"), loaded.number("height")) == (1080, 1920)
     assert loaded.text("clock").endswith("replay-9/cleanup-bootstrap-v1/physical-clock.json")
     assert loaded.work == tmp_path / "edits/work/clean-replay-9-v1"
-    assert loaded.text("yoloBoxes").endswith("replay-9/yolo-boxes-v1")
+    assert loaded.text("yoloBoxes") == str(boot / runner.YOLO_BOXES)
+
+
+def test_describe_omits_boxes_no_stage_produces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A pipeline without a yolo-track stage publishes no boxes: naming the directory would stall
+    # the first chunk for BOXES_START_SECONDS (found 2026-12-05 on an unbound source).
+    monkeypatch.setattr(runner, "canvas", lambda _ffprobe, _source: (1080, 1920))
+    destination = runner.describe(bootstrap(tmp_path), machine(tmp_path), root=tmp_path)
+    assert "yoloBoxes" not in json.loads(destination.read_text(encoding="utf-8"))
 
 
 def test_describe_carries_a_yolo_region_detector_from_the_defaults(
