@@ -789,6 +789,13 @@ def _pin(path: Path) -> dict[str, str]:
 def assemble(recording: Recording) -> Path:
     """Adapt validated chunks, join the media, and write the pinned cleanup configuration."""
     output = recording.work / "consumer"
+    destination = recording.media / "assembly"
+    # Only the published .mov is a result: an interrupted run's staging is derived, so a retry
+    # clears it instead of wedging on the exclusive writes below.
+    if (destination / "source.mov").exists():
+        raise ReplayError("Assembly output is already published")
+    shutil.rmtree(output, ignore_errors=True)
+    shutil.rmtree(destination, ignore_errors=True)
     plan = consumer.adapt(
         consumer.Adaptation(
             configs=recording.work / "configs",

@@ -319,6 +319,49 @@ def test_assemble_adapts_prepares_joins_and_pins_the_cleanup(
     assert set(pins) == {"assemblyManifest", "assemblyReceipt", "cleanIndex"}
 
 
+def test_assemble_clears_an_interrupted_run_but_keeps_a_published_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recording = make(tmp_path)
+    stale = recording.work / "consumer/stale.json"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("{}", encoding="utf-8")
+    pending = recording.media / "assembly/source.mov.assembly"
+    pending.mkdir(parents=True)
+    adapted: list[bool] = []
+
+    def adapt(adaptation: consumer.Adaptation) -> Path:
+        adapted.append(adaptation.output.exists())
+        adaptation.output.mkdir(parents=True)
+        plan = adaptation.output / "plan.json"
+        plan.write_text("{}", encoding="utf-8")
+        return plan
+
+    def prepare(plan: Path, output: Path) -> Path:
+        manifest = output / "manifest.json"
+        manifest.write_text('{"m": 1}', encoding="utf-8")
+        return manifest
+
+    def join(manifest: Path, **keywords: object) -> Path:
+        evidence = Path(str(keywords["evidence"]))
+        evidence.mkdir()
+        (evidence / "receipt.json").write_text('{"r": 1}', encoding="utf-8")
+        (evidence / "single-source-index.json").write_text('{"i": 1}', encoding="utf-8")
+        return evidence / "receipt.json"
+
+    monkeypatch.setattr(consumer, "adapt", adapt)
+    monkeypatch.setattr(preparation, "prepare", prepare)
+    monkeypatch.setattr(assembly_runner, "assemble_parallel", join)
+    assert runner.assemble(recording).is_file()
+    assert adapted == [False]
+    assert not pending.exists()
+    published = recording.media / "assembly/source.mov"
+    published.write_text("published", encoding="utf-8")
+    with pytest.raises(ReplayError):
+        runner.assemble(recording)
+    assert published.read_text(encoding="utf-8") == "published"
+
+
 def test_main_runs_the_configs_step(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     recording = make(tmp_path)
     monkeypatch.chdir(tmp_path)
