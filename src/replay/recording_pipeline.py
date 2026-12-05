@@ -422,6 +422,7 @@ def zero_origin_source(defaults: dict[str, object], edit_root: Path) -> Path:
             bust,
             **tools,
             native=str(defaults["native"]),
+            fitted=busted.fits(edit_root),
         )
     elif aspect is not None:
         framed = vertical.prepared(

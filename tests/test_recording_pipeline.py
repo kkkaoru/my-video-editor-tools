@@ -796,12 +796,19 @@ def test_a_bust_orientation_is_cut_out_between_the_decodable_and_lead_in_copies(
         }),
         encoding="utf-8",
     )  # fmt: skip
-    calls: list[tuple[Path, Path, object, str]] = []
+    calls: list[tuple[Path, Path, object, str, bool]] = []
 
     def prepared(
-        source: Path, directory: Path, inset: object, *, ffmpeg: str, ffprobe: str, native: str
+        source: Path,
+        directory: Path,
+        inset: object,
+        *,
+        ffmpeg: str,
+        ffprobe: str,
+        native: str,
+        fitted: bool,
     ) -> Path:
-        calls.append((source, directory, inset, native))
+        calls.append((source, directory, inset, native, fitted))
         return directory / source.name
 
     class Config:
@@ -827,8 +834,58 @@ def test_a_bust_orientation_is_cut_out_between_the_decodable_and_lead_in_copies(
             tmp_path / "deliveries/source-bust/replay-42",
             (1400, 540, 520, 520),
             "/n",
+            False,
         )
     ]
+
+
+def test_a_screen_orientation_reaches_the_copy_as_a_fitted_picture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The screen pattern must be the copy ``prepare`` makes, not a 9:16 crop of it."""
+    root = edit_root(tmp_path)
+    monkeypatch.undo()
+    (root / "video-config.json").write_text(
+        json.dumps({
+            "version": 1,
+            "orientation": {
+                "aspect": [9, 16], "follow": "bust", "inset": [1400, 540, 520, 520],
+                "picture": "screen",
+            },
+        }),
+        encoding="utf-8",
+    )  # fmt: skip
+    seen: list[bool] = []
+
+    def prepared(
+        source: Path,
+        directory: Path,
+        inset: object,
+        *,
+        ffmpeg: str,
+        ffprobe: str,
+        native: str,
+        fitted: bool,
+    ) -> Path:
+        seen.append(fitted)
+        return directory / source.name
+
+    class Config:
+        source = tmp_path / "source.mp4"
+        storage_root: Path | None = tmp_path / "deliveries/youtube-x"
+
+    monkeypatch.setattr(
+        "replay.source_decodable.prepared", lambda source, directory, **_k: directory / source.name
+    )
+    monkeypatch.setattr("replay.source_bust.prepared", prepared)
+    monkeypatch.setattr("replay.source_stack.prepared", lambda *_a, **_k: pytest.fail("stack"))
+    monkeypatch.setattr("replay.source_vertical.prepared", lambda *_a, **_k: pytest.fail("crop"))
+    monkeypatch.setattr("replay.source_lead_in.prepared", lambda source, *_a, **_k: source)
+    monkeypatch.setattr(pipeline, "load_config", lambda _root: Config)
+    monkeypatch.setattr(pipeline, "bind_source", lambda _r, _s: pytest.fail("rebound"))
+    data: dict[str, object] = {"ffmpeg": "/ffmpeg", "ffprobe": "/ffprobe", "native": "/n"}
+    pipeline.zero_origin_source(data, root)
+    assert seen == [True]
 
 
 def test_named_overlays_are_filled_in_the_decodable_copy_before_the_lead_in(
