@@ -84,6 +84,14 @@ from replay.recordings import JST, record
 from replay.stages import Stage, StageError, execution_lock
 from replay.workflow_parallel import Children, Result, StageSlots, run_selected
 
+
+class Tools(TypedDict):
+    """The ffmpeg tools every prepared source copy needs, passed on as ``**tools``."""
+
+    ffmpeg: str
+    ffprobe: str
+
+
 DEFAULT_KEYS = frozenset(
     {
         "version",
@@ -385,7 +393,7 @@ def zero_origin_source(defaults: dict[str, object], edit_root: Path) -> Path:
     config = load_config(edit_root)
     if config.storage_root is None:
         raise ReplayError("The recording has no bound storage for a lead-in copy")
-    tools = {"ffmpeg": str(defaults["ffmpeg"]), "ffprobe": str(defaults["ffprobe"])}
+    tools: Tools = {"ffmpeg": str(defaults["ffmpeg"]), "ffprobe": str(defaults["ffprobe"])}
     readable = decodable.prepared(
         config.source, config.storage_root.parent / decodable.DIRECTORY / edit_root.name, **tools
     )
