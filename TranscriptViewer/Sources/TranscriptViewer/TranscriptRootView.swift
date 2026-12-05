@@ -316,6 +316,116 @@ struct TranscriptRootView: View {
             created: session.movieCreationDates)
     }
 
+    /// One row per source: the chunks of a live capture are one movie to a person, and two
+    /// deliveries of one stream are one item (user, 2026-12-05).
+    /// The chunks of a source whose nested rows are open; closed by default, so a live capture
+    /// stays one item until it is asked for (user, 2026-12-05).
+    @State private var expandedChunks: Set<String> = []
+
+    /// One row of the list: the platform's mark and the date on one line, since the sidebar
+    /// carries no platform text (user, 2026-12-05).
+    @ViewBuilder
+    private func chunkRow(_ video: VideoTranscript, index: Int, count: Int) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                platformMark(video.platform)
+                Text(
+                    (video.broadcastStartJST ?? "配信日時不明")
+                        + (count > 1 ? "　\(index + 1)/\(count)" : "")
+                )
+                .font(.system(size: 22))
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                // The date keeps its room; only the toggle yields (user, 2026-12-05).
+                .layoutPriority(1)
+                Spacer(minLength: 0)
+                // The chunks toggle rides on the first line, so an item stays two lines tall
+                // instead of adding a row of its own (user, 2026-12-05).
+                if index == 0, count > 1 {
+                    let key = video.sourceKey
+                    Button {
+                        if expandedChunks.contains(key) {
+                            expandedChunks.remove(key)
+                        } else {
+                            expandedChunks.insert(key)
+                        }
+                    } label: {
+                        HStack(spacing: 2) {
+                            Image(
+                                systemName: expandedChunks.contains(key)
+                                    ? "chevron.down" : "chevron.right")
+                            Text(expandedChunks.contains(key) ? "閉じる" : "\(count)本")
+                        }
+                        .font(.system(size: 12))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("この配信の\(count)本を表示します")
+                }
+            }
+            // The runner's own numbers, only for a video the queues still hold.
+            if let job = intake?.job(forMovie: video.movieURL) {
+                PipelineProgressRow(job: job)
+            }
+        }
+        .padding(.vertical, 1)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .listRowInsets(EdgeInsets(top: 1, leading: 8, bottom: 1, trailing: 8))
+        .contentShape(Rectangle())
+        .tag(video.id)
+        .contextMenu { fileMenu(for: video) }
+        .accessibilityLabel(
+            (["動画", video.platform, video.broadcastStartJST ?? "配信日時不明"]
+                + [
+                    session.durations.label(for: video.movieURL).map { "長さ \($0)" },
+                    session.channels.label(for: video), video.title,
+                ].compactMap { $0 })
+                .joined(separator: " "))
+    }
+
+    /// The platform as a mark: YouTube's red play and TikTok's cyan/red note, drawn here
+    /// because the checkout ships no platform images (user, 2026-12-05).
+    @ViewBuilder
+    private func platformMark(_ platform: String) -> some View {
+        if platform.localizedCaseInsensitiveContains("tiktok") {
+            ZStack {
+                Image(systemName: "music.note").offset(x: 1.5).foregroundStyle(.cyan)
+                Image(systemName: "music.note").offset(x: -1.5).foregroundStyle(.red)
+                Image(systemName: "music.note").foregroundStyle(.white)
+            }
+            .font(.system(size: 15, weight: .bold))
+            .frame(width: 22, height: 22)
+            .accessibilityHidden(true)
+        } else {
+            ZStack {
+                RoundedRectangle(cornerRadius: 4)
+                    .fill(.red)
+                    .frame(width: 24, height: 17)
+                Image(systemName: "play.fill")
+                    .font(.system(size: 8))
+                    .foregroundStyle(.white)
+            }
+            .frame(width: 24, height: 22)
+            .accessibilityHidden(true)
+        }
+    }
+
+    var listedSources: [(video: VideoTranscript, chunks: [VideoTranscript])] {
+        var order: [String] = []
+        var grouped: [String: [VideoTranscript]] = [:]
+        for video in listedVideos {
+            if grouped[video.sourceKey] == nil { order.append(video.sourceKey) }
+            grouped[video.sourceKey, default: []].append(video)
+        }
+        return order.map { key in
+            // The earliest chunk is what a source row opens, so the rest follow it in order.
+            let videos = (grouped[key] ?? []).sorted {
+                ($0.recordingID ?? $0.title) < ($1.recordingID ?? $1.title)
+            }
+            return (videos[0], videos)
+        }
+    }
+
     /// The queues' recordings this list holds no movie for yet, so a fetch in progress is visible.
     var pendingJobs: [VideoIntakeModel.Job] {
         // A source download has no `-review` identity, so its own row claims the job by filename.
@@ -362,46 +472,26 @@ struct TranscriptRootView: View {
                 .padding(.vertical, 4)
                 VideoOrderControls(key: $videoOrder, newestFirst: $videoNewestFirst)
                 List(selection: $session.selectedVideoID) {
-                    ForEach(listedVideos) { video in
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text(video.broadcastStartJST ?? "配信日時不明")
-                                    .font(.callout.monospacedDigit())
-                                // The movie's own length, measured once per launch.
-                                if let length = session.durations.label(for: video.movieURL) {
-                                    Text(length)
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                        .accessibilityLabel("長さ \(length)")
+                    ForEach(listedSources, id: \.video.id) { source in
+                        Section {
+                            // One row per URL, with its chunks nested and closed by default: the
+                            // chunks of a live capture are one item to a person, and opening them
+                            // must not need a second list (user, 2026-12-05).
+                            chunkRow(source.chunks[0], index: 0, count: source.chunks.count)
+                            if source.chunks.count > 1,
+                                expandedChunks.contains(source.video.sourceKey)
+                            {
+                                ForEach(
+                                    Array(source.chunks.enumerated().dropFirst()),
+                                    id: \.element.id
+                                ) { index, video in
+                                    chunkRow(video, index: index, count: source.chunks.count)
                                 }
                             }
-                            if let streamer = session.channels.label(for: video) {
-                                Text(streamer)
-                                    .font(.caption)
-                                    .foregroundStyle(.tint)
-                            }
-                            Text(video.title)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                                // A narrow list cuts a title with no break in it short.
-                                .help(video.title)
-                            // The runner's own numbers, only for a video the queues still hold.
-                            if let job = intake?.job(forMovie: video.movieURL) {
-                                PipelineProgressRow(job: job)
-                            }
+                            // A drawn rule, because a sidebar list draws no separators of its own
+                            // (user, 2026-12-05): each item's boundary stays visible.
+                            Divider()
                         }
-                        .frame(maxWidth: .infinity, minHeight: Chrome.hit, alignment: .leading)
-                        .contentShape(Rectangle())
-                        .tag(video.id)
-                        .contextMenu { fileMenu(for: video) }
-                        .accessibilityLabel(
-                            (["動画", video.broadcastStartJST ?? "配信日時不明"]
-                                + [
-                                    session.durations.label(for: video.movieURL).map { "長さ \($0)" },
-                                    session.channels.label(for: video), video.title,
-                                ].compactMap { $0 })
-                                .joined(separator: " "))
                     }
                     // A fetched video has no movie until its pipeline delivers one, so without
                     // these rows the newest video shows no progress in this list (user, 2026-11-26).

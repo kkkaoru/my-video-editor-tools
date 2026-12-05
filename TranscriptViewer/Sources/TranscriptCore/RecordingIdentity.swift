@@ -12,7 +12,7 @@ public struct RecordingIdentity: Equatable {
 
     public static func isRecordingID(_ value: String) -> Bool {
         value.range(
-            of: #"^(replay-[0-9]{1,32}|youtube-[A-Za-z0-9_-]{11})$"#,
+            of: #"^(replay-[0-9]{1,32}|youtube-[A-Za-z0-9_-]{11}(?:-c[0-9]{4})?)$"#,
             options: .regularExpression) == value.startIndex..<value.endIndex
     }
 

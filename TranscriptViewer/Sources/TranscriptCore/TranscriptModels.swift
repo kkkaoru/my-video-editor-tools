@@ -39,6 +39,32 @@ public struct VideoTranscript: Equatable, Sendable, Identifiable {
     /// The unedited source movie of a delivery, when its record names one that is on disk.
     public let originalMovieURL: URL?
     public var recordingID: String? { RecordingIdentity(movie: movieURL)?.recordingID }
+    /// The service this movie came from, read from its identity alone.
+    public var platform: String {
+        // A movie outside a canonical delivery has no recordingID, so its path still names the
+        // service that produced it (user, 2026-12-05).
+        let identity = recordingID ?? movieURL.path
+        if identity.contains("replay-") { return "TikTok" }
+        if identity.contains("youtube-") {
+            // A live capture is chunked: youtube-<id>-c0000.
+            return identity.range(of: #"-c[0-9]{4}"#, options: .regularExpression) == nil
+                ? "YouTube" : "YouTube配信中"
+        }
+        return "不明"
+    }
+    /// The stream a movie belongs to: the chunks of one live capture share a source, so the
+    /// sidebar shows them as one item (user, 2026-12-05). A chunk outside a delivery has no
+    /// recording identity, so its own filename is read the same way: the dated prefix and the
+    /// `-cNNNN` suffix name the stream, not the chunk.
+    public var sourceKey: String {
+        let identity =
+            recordingID ?? movieURL.deletingPathExtension().lastPathComponent
+        let stem = identity.replacingOccurrences(
+            of: #"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_JST_"#, with: "",
+            options: .regularExpression)
+        return stem.replacingOccurrences(
+            of: #"-c[0-9]{4}$"#, with: "", options: .regularExpression)
+    }
     public var cues: [TranscriptCue] {
         didSet { summary = TranscriptSummary(cues: cues, inputKind: summaryInputKind) }
     }
