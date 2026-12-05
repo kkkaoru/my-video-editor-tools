@@ -22,7 +22,7 @@ from replay.stages import file_digest
 
 ROOT = checkout_root()
 MAX_CONFIG_BYTES = 65536
-RECORDING = re.compile(r"(?:replay-[0-9]{1,32}|youtube-[A-Za-z0-9_-]{11})")
+RECORDING = re.compile(r"(?:replay-[0-9]{1,32}|youtube-[A-Za-z0-9_-]{11}(?:-c\d{4})?)")
 STAMP_FORMAT = "%Y-%m-%d_%H-%M-%S"
 REQUEST_FIELDS = frozenset({"version", "editConfig", "wholeMaster", "preset", "outputDirectory"})
 

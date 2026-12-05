@@ -49,7 +49,9 @@ PROXY_NAME = "source-proxy-native-clock.mp4"
 DELIVERY_DIRECTORY = "delivery"
 MIN_BYTES = 64 * 1024 * 1024
 MAX_JSON_BYTES = 64 * 1024 * 1024
-OWNER = re.compile(r"(?:replay-\d{15,}|youtube-[A-Za-z0-9_-]{11}|(?<![\d-])\d{16,}(?!\d))")
+OWNER = re.compile(
+    r"(?:replay-\d{15,}|youtube-[A-Za-z0-9_-]{11}(?:-c\d{4})?|(?<![\d-])\d{16,}(?!\d))"
+)
 MEDIA_REFERENCE = re.compile(r'"(/[^"\\]+?\.(?:mov|mp4|m4v|mkv|wav|m4a|aac|flac|pt|ckpt|npy))"')
 SKIPPED_JSON = re.compile(r"^(dispositions|storage-plan)([-.].*)?\.json$")
 

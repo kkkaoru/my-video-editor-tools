@@ -51,6 +51,7 @@ def test_rules_apply_in_order(path: str, size: int, expected: tuple[str, str]) -
         ("/w/replay-7696523254311209729/x.mov", "replay-7696523254311209729"),
         ("/w/7696523254311209729/x.mov", "replay-7696523254311209729"),
         ("/w/youtube-Lp6Wje9ktVs/x.mov", "youtube-Lp6Wje9ktVs"),
+        ("/w/youtube-Lp6Wje9ktVs-c0004/x.mov", "youtube-Lp6Wje9ktVs-c0004"),
         ("/w/clean-replay-7696523254311209729-v1/x.mov", "replay-7696523254311209729"),
         ("/w/other/x.mov", None),
     ],

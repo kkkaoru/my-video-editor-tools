@@ -21,8 +21,12 @@ BROWSERS = frozenset({"brave", "chrome", "chromium", "edge", "firefox", "safari"
 BROWSER_PROFILE = re.compile(r"[A-Za-z0-9 _-]+")
 
 
-def source_stem(video_id: str, metadata: object) -> str:
-    """Use publication time, never IDs, file times or a date-only approximation."""
+def source_stem(video_id: str, metadata: object, *, suffix: str = "") -> str:
+    """Use publication time, never IDs, file times or a date-only approximation.
+
+    ``suffix`` names the recording's own revision of that publication: a live stream's chunk
+    (``-c0003``) is one recording per chunk of one video, so the stem has to carry the chunk.
+    """
     if len(video_id) != 11 or any(
         c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
         for c in video_id
@@ -45,7 +49,7 @@ def source_stem(video_id: str, metadata: object) -> str:
         date = datetime.fromtimestamp(stamp, JST)
     except (ValueError, OverflowError, OSError) as error:
         raise ReplayError("Invalid YouTube publication timestamp") from error
-    return f"{date:%Y-%m-%d_%H-%M-%S}_JST_youtube-{video_id}"
+    return f"{date:%Y-%m-%d_%H-%M-%S}_JST_youtube-{video_id}{suffix}"
 
 
 def new_edit_directory(root: Path, *, video_id: str, metadata: object) -> Path:

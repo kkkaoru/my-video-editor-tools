@@ -973,6 +973,57 @@ def test_a_step_marked_as_added_after_publication_counts_as_done(tmp_path: Path)
     assert queue.done(pipelines.layout_of("7", defaults(tmp_path), root)) is True
 
 
+def test_one_urls_chunks_launch_oldest_first_into_the_free_slots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = checkout(tmp_path)
+    monkeypatch.setattr(queue, "state", lambda *_a, **_k: ("ready", 0))
+    started: list[str] = []
+    rows = queue.tick(
+        queue_file(
+            tmp_path,
+            "youtube-AAAAAAAAAAA-c0001",
+            "youtube-AAAAAAAAAAA-c0000",
+            "youtube-BBBBBBBBBBB-c0000",
+        ),
+        defaults(tmp_path),
+        checkout=root,
+        launch=recorder(started),
+    )
+    # Oldest first, and the load's own slot count decides how many of one URL run at once:
+    # a chunk is its own delivery, so finishing out of order changes nothing a viewer sees.
+    assert started == ["youtube-AAAAAAAAAAA-c0000", "youtube-AAAAAAAAAAA-c0001"]
+    assert [row["state"] for row in rows] == ["launched", "launched", "ready"]
+
+
+def test_stream_of_names_the_stream_a_chunk_belongs_to() -> None:
+    assert queue.stream_of("youtube-AAAAAAAAAAA-c0007") == "youtube-AAAAAAAAAAA"
+    assert queue.stream_of("youtube-AAAAAAAAAAA") == "youtube-AAAAAAAAAAA"
+    assert queue.stream_of("7691628798801939221") == "7691628798801939221"
+
+
+def test_pausing_a_stream_holds_every_chunk_of_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = checkout(tmp_path)
+    monkeypatch.setattr(queue, "state", lambda *_a, **_k: ("ready", 0))
+    path = queue_file(
+        tmp_path,
+        "youtube-AAAAAAAAAAA-c0000",
+        "youtube-AAAAAAAAAAA-c0001",
+        "youtube-BBBBBBBBBBB-c0000",
+    )
+    queue.set_stream_paused(path, "youtube-AAAAAAAAAAA", True)
+    started: list[str] = []
+    queue.tick(path, defaults(tmp_path), checkout=root, launch=recorder(started))
+    assert started == ["youtube-BBBBBBBBBBB-c0000"]  # only the other stream runs
+
+    queue.set_stream_paused(path, "youtube-AAAAAAAAAAA", False)
+    started.clear()
+    queue.tick(path, defaults(tmp_path), checkout=root, launch=recorder(started))
+    assert started == ["youtube-AAAAAAAAAAA-c0000", "youtube-AAAAAAAAAAA-c0001"]
+
+
 def test_auto_slots_follow_the_measured_load() -> None:
     resources = worker_budget.Resources
     idle = resources(8, 1.2, 4096.0, 0.0)

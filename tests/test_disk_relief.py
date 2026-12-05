@@ -289,10 +289,15 @@ def test_running_recordings_come_from_the_process_list(monkeypatch: pytest.Monke
     listed = (
         "python recording_pipeline run 123 --defaults d\n"
         "x recording_pipeline run youtube-abcdefghijk --d\n"
+        "x recording_pipeline run youtube-abcdefghijk-c0007 --d\n"
         "sh -c 'recording_pipeline run {id} '\n"
     )
     monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: type("R", (), {"stdout": listed})())
-    assert relief.running_recordings() == {"replay-123", "youtube-abcdefghijk"}
+    assert relief.running_recordings() == {
+        "replay-123",
+        "youtube-abcdefghijk",
+        "youtube-abcdefghijk-c0007",
+    }
 
 
 def test_a_movie_of_a_revision_made_lately_stays_local_whatever_its_broadcast_date(

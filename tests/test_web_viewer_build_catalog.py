@@ -565,3 +565,33 @@ def test_a_local_only_folder_stays_off_the_web_catalog(tmp_path: Path) -> None:
     assert [Path(video["localPath"]).parent.parent.name for video in catalog["videos"]] == [
         "youtube-a"
     ]
+
+
+def test_a_live_chunk_original_is_published_under_its_own_folder(tmp_path: Path) -> None:
+    """A live capture writes one original per chunk; each must list so `--only` finds it."""
+    library, originals, out = tmp_path / "lib", tmp_path / "yt", tmp_path / "out"
+    library.mkdir()
+    stem = "2026-12-04_23-25-38_JST_youtube-aaaaaaaaaaa-c0001"
+    original = originals / stem
+    original.mkdir(parents=True)
+    (original / f"{stem}.mp4").write_bytes(b"o")
+    subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--root",
+            str(library),
+            "--out",
+            str(out),
+            "--no-duration",
+            "--streamer",
+            "既定",
+            "--youtube-originals",
+            str(originals),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    catalog = json.loads((out / "catalog.json").read_text(encoding="utf-8"))
+    assert [v["id"] for v in catalog["videos"]] == [stem]
+    assert catalog["videos"][0]["original"]["movie"] == f"{stem}.mp4"

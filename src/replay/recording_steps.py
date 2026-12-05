@@ -127,7 +127,9 @@ PLAN_CLOSURE = ("separation_window_pipeline", "code_dependency_inventory")
 # log keeps the end of its run and verify logs.
 FAILED_TAIL_LINES = 40
 CLEANUP_REVISION = "p1"
-YOUTUBE_RECORDING = re.compile(r"youtube-[A-Za-z0-9_-]{11}")
+# A live stream is one recording per chunk: ``youtube-<id>-c0003`` keeps the stream's id and
+# the chunk's own index, so every chunk is bound, processed and published as its own recording.
+YOUTUBE_RECORDING = re.compile(r"youtube-[A-Za-z0-9_-]{11}(?:-c\d{4})?")
 
 
 def recording_name(recording: str) -> str:

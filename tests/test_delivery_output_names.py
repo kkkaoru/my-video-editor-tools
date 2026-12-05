@@ -79,7 +79,7 @@ def prepared(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Pat
 
 @pytest.mark.parametrize(
     "recording",
-    ["replay-999999999", "youtube-AbCd_123-45"],
+    ["replay-999999999", "youtube-AbCd_123-45", "youtube-AbCd_123-45-c0003"],
 )
 def test_unknown_recordings_keep_original_datetime(recording: str) -> None:
     assert names.delivery_stem(Path(f"2028-02-29_23-59-59_JST_{recording}.mkv"), recording) == (

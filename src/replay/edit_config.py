@@ -118,11 +118,13 @@ def _digest(path: Path) -> str:
 def _youtube_inputs(
     root: Path, source: Path, publication: Path, *, reader: Callable[[Path], object] = _read_json
 ) -> tuple[str, Path]:
-    match = re.fullmatch(r"youtube-([A-Za-z0-9_-]{11})", root.name)
+    # A live stream is one recording per chunk (``youtube-<id>-c0003``): the video id is the
+    # stream's, and the chunk suffix names this recording's own dated original.
+    match = re.fullmatch(r"youtube-([A-Za-z0-9_-]{11})(-c\d{4})?", root.name)
     if match is None:
         raise ReplayError("Expected an edits/youtube-<id> directory")
     video_id = match[1]
-    stem = source_stem(video_id, reader(publication))
+    stem = source_stem(video_id, reader(publication), suffix=match[2] or "")
     media = source.resolve(strict=True)
     if (
         not media.is_file()

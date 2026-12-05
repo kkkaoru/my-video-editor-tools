@@ -31,7 +31,8 @@ from pathlib import Path
 
 RAW = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_JST_replay-(\d+)\.mp4$")
 YOUTUBE_ORIGINAL = re.compile(
-    r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_JST_youtube-([A-Za-z0-9_-]{11})$"
+    # A live capture writes one folder per chunk: the video id keeps its `-c0000` suffix.
+    r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_JST_youtube-([A-Za-z0-9_-]{11}(?:-c\d{4})?)$"
 )
 STAMP = re.compile(r"^(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})_JST_")
 
@@ -579,6 +580,8 @@ def main():
                     seconds = published_duration(a.keep, vid)
                 else:
                     seconds = duration(movie or original)
+                # An acquired but unprocessed chunk has no delivery yet: the viewer plays and
+                # cuts from its original (media-original/), which the catalog lists below.
                 videos.append(
                     {
                         "id": vid,

@@ -285,7 +285,11 @@ def state(
         pipelines.bind(replay_id, str(defaults["python"]), checkout)
     except (ReplayError, OSError, subprocess.CalledProcessError):
         return "unbound", 0
-    broadcast = cached_broadcast(edit_root, checkout)
+    try:
+        broadcast = cached_broadcast(edit_root, checkout)
+    except (ReplayError, OSError, subprocess.CalledProcessError):
+        # A live chunk has no broadcast time of its own; it still queues and runs.
+        broadcast = 0
     layout = pipelines.layout_of(replay_id, defaults, checkout)
     if running(layout):
         return "running", broadcast
@@ -416,6 +420,24 @@ def auto_slots(
     return max(1, min(MAX_SLOTS, resources.cpus - int(resources.load)))
 
 
+def stream_of(recording: str) -> str:
+    """The live stream a chunk belongs to, so one stream's pause covers every chunk of it."""
+    match = re.fullmatch(r"(youtube-[A-Za-z0-9_-]{11})-c\d{4}", recording)
+    return match[1] if match else recording
+
+
+def set_stream_paused(queue: Path, stream: str, paused: bool) -> None:
+    """Hold or release a live stream's chunks, so its capture and its processing pause together."""
+    order = priority.load(queue)
+    held = order.paused
+    if paused and stream not in held:
+        held = (*held, stream)
+    elif not paused:
+        held = tuple(item for item in held if item != stream)
+    if held != order.paused:
+        priority.save(queue, priority.Order(order.mode, order.order, order.urgent, held))
+
+
 def tick(
     queue: Path,
     defaults: dict[str, object],
@@ -453,14 +475,17 @@ def tick(
         free = max(0, auto_slots(admits=admits) - running)
     if free > 0 and (swap_thrashing if thrashing is None else thrashing)():
         free = min(free, 1 - running)
+    held = set(order.paused)
     for row in rows:
         requested = redo.pending(queue, str(row["recording"]))
         if requested is not None and relaunch is not None:
             free -= redone(row, requested, queue, defaults, checkout=checkout,
                            relaunch=relaunch, free=0 if paused else free)  # fmt: skip
             continue
-        if paused or free <= 0 or row["state"] != "ready" or row["recording"] in order.paused:
+        if paused or free <= 0 or row["state"] != "ready":
             continue
+        if row["recording"] in held or stream_of(str(row["recording"])) in held:
+            continue  # this chunk, or its whole stream, is paused
         if priority.drained(gpu_lease.root().parent, str(row["recording"])) is not None:
             row["state"] = "drained"
             continue

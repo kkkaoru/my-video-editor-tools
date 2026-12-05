@@ -2,7 +2,8 @@
 
 The rank lives beside the queue file in ``<queue>.order.json`` (the queue file itself keeps the
 format the running queue runner validates): ``mode`` ``auto`` ranks the queued recordings by
-broadcast time, newest first (the validated ``start_time`` of the dated original); ``pinned``
+broadcast time, newest first (the validated ``start_time`` of the dated original), except that
+one live capture's chunks rank together at its newest broadcast, oldest chunk first; ``pinned``
 keeps a manual ``order`` and places recordings added later after it by date. ``urgent``
 recordings rank above everything, the most recent request first, and leave the list once they are
 done; ``paused`` ones are not launched and rank after every other recording.
@@ -22,6 +23,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import statistics
 import time
 from collections.abc import Callable, Generator, Sequence
@@ -104,12 +106,37 @@ def enqueue(queue: Path, replay_id: str) -> None:
         _write(queue, {**data, "recordings": [*recordings, replay_id]})
 
 
+CHUNK = re.compile(r"^(youtube-[A-Za-z0-9_-]{11})-c\d{4}$")
+
+
 def newest(broadcasts: dict[str, int]) -> Callable[[str], tuple[int, str]]:
-    return lambda replay_id: (-broadcasts.get(replay_id, 0), replay_id)
+    """Newest broadcast first; one capture's chunks rank together, oldest chunk first.
+
+    A chunk carries the start time of its own segment, so ranking the chunks of one capture by
+    that time alone runs the newest segment first. They take their capture's newest broadcast and
+    break the tie by name, which is the capture order (the four-digit index pads evenly).
+    """
+    latest: dict[str, int] = {}
+    for replay_id, ns in broadcasts.items():
+        match = CHUNK.fullmatch(replay_id)
+        if match:
+            latest[match[1]] = max(latest.get(match[1], 0), ns)
+
+    def key(replay_id: str) -> tuple[int, str]:
+        match = CHUNK.fullmatch(replay_id)
+        if match:
+            return (-latest.get(match[1], 0), replay_id)
+        return (-broadcasts.get(replay_id, 0), replay_id)
+
+    return key
 
 
 def ranked(order: Order, broadcasts: dict[str, int]) -> list[str]:
-    """Every queued recording (``broadcasts``' keys) in rank order."""
+    """Every queued recording (``broadcasts``' keys) in rank order.
+
+    Newest broadcast first, and one capture's chunks rank together at that capture's newest
+    broadcast, oldest chunk first by name, so a live stream is processed in capture order.
+    """
     queued = set(broadcasts)
     urgent = [item for item in order.urgent if item in queued]
     rest = sorted(queued - set(urgent), key=newest(broadcasts))

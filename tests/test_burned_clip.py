@@ -493,6 +493,9 @@ def test_a_dated_delivery_finds_the_setting_saved_under_its_recording_id(
     assert burned_clip.viewer_settings(clip, named, library=lib).music == lib / "t1" / "one.m4a"
     clip = tmp_path / "2026-11-12_21-59-42_JST_youtube-rFIx2h_yonE-columns-review.mp4"
     assert burned_clip.setting_keys(clip) == (clip.name,)
+    # A live capture publishes each chunk as its own recording, so its settings follow it too.
+    chunk = tmp_path / "2026-12-04_23-15-32_JST_youtube-rFIx2h_yonE-c0002-review.mp4"
+    assert burned_clip.setting_keys(chunk) == ("youtube-rFIx2h_yonE-c0002", chunk.name)
 
 
 def test_the_viewer_offset_moves_the_gain() -> None:

@@ -69,7 +69,7 @@ REFERENCE_ROOTS = (
 WORK_NAME = re.compile(rb"edits/work/([A-Za-z0-9._-]+)")
 # ``pytest_scratch`` sweeps its own runs, and a running test's old-dated fixtures are not ours.
 ALWAYS_KEPT = frozenset({"recording-pipeline", "recordings", "pytest-default"})
-RECORDING = re.compile(r"(?:replay-\d+|youtube-[A-Za-z0-9_-]{11})")
+RECORDING = re.compile(r"(?:replay-\d+|youtube-[A-Za-z0-9_-]{11}(?:-c\d{4})?)")
 # A file gone mid-walk or R2 out of reach: the watch retries at its next pass.
 FAILURES = (ReplayError, OSError, ValueError, subprocess.SubprocessError)
 
@@ -288,7 +288,9 @@ def offload_oldest(
 
 def running_recordings() -> set[str]:
     listed = subprocess.run(["ps", "-Ao", "command="], capture_output=True, text=True, check=True)
-    found = re.findall(r"recording_pipeline run (\d+|youtube-[\w-]{11})\s", listed.stdout)
+    found = re.findall(
+        r"recording_pipeline run (\d+|youtube-[\w-]{11}(?:-c\d{4})?)\s", listed.stdout
+    )
     return {recording_name(item) for item in found}
 
 
