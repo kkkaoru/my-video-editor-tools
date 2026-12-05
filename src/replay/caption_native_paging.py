@@ -344,6 +344,43 @@ def read_carried(row: dict[str, object], text: str) -> str:
     return carried
 
 
+def _span_seconds(value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ReplayError("Empty caption segment needs finite coverage")
+    return float(value)
+
+
+def empty_recognition_spans(
+    parts: tuple[dict[str, object], ...], captions: list[dict[str, object]]
+) -> list[dict[str, object]]:
+    """Declare only the coverage no neighbouring caption already holds.
+
+    Adjacent segments share a caption hold, so a neighbour's caption can extend into
+    this segment's coverage; claiming that region as token-free would contradict it.
+    """
+    spans: list[dict[str, object]] = []
+    for part in parts:
+        if "emptyRecognition" not in part:
+            continue
+        coverage = record(part.get("coverage"))
+        start = _span_seconds(coverage.get("start"))
+        end = _span_seconds(coverage.get("end"))
+        for caption in captions:
+            cue_start = _span_seconds(caption.get("start"))
+            cue_end = _span_seconds(caption.get("end"))
+            if cue_end <= start or cue_start >= end:
+                continue
+            if cue_start <= start:
+                start = cue_end
+            elif cue_end >= end:
+                end = cue_start
+            else:
+                raise ReplayError("Empty caption segment contains a recognized caption")
+        if start < end:
+            spans.append({"start": start, "end": end} | record(part["emptyRecognition"]))
+    return spans
+
+
 def assemble(parts: tuple[dict[str, object], ...], *, rate: int) -> list[dict[str, object]]:
     """Join only the existing bounded hold overlap; never sum overlapping segment extents."""
     result: list[PositionedCue] = []

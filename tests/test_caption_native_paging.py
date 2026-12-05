@@ -261,6 +261,31 @@ def test_empty_token_span_keeps_ten_frames_without_glyph_requests(
     assert part["recognizedTokens"] == 0
 
 
+def test_empty_span_excludes_neighbour_held_caption() -> None:
+    """A segment's token-free claim must not cover a neighbour's held caption."""
+    empty = {
+        "classification": "no-recognized-caption-tokens",
+        "recognizedTokens": 0,
+        "measuredGlyphs": 0,
+    }
+    parts: tuple[dict[str, object], ...] = (
+        {
+            "captions": [{"text": "a", "start": 24.68, "end": 25.76}],
+            "coverage": {"start": 0.0, "end": 25.766666666666666},
+        },
+        {
+            "captions": [],
+            "coverage": {"start": 25.7, "end": 135.7},
+            "recognizedTokens": 0,
+            "emptyRecognition": empty,
+        },
+    )
+    captions = paging.assemble(parts, rate=30)
+    assert paging.empty_recognition_spans(parts, captions) == [
+        {"start": 25.76, "end": 135.7} | empty
+    ]
+
+
 @pytest.mark.parametrize("change", ["index", "extent", "binding", "empty", "symlink"])
 def test_run_invalid(tmp_path: Path, exact: NativeCaptionLayout, change: str) -> None:
     media = fixture_index(tmp_path)
