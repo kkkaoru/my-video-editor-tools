@@ -359,6 +359,12 @@ def run(
     # comes back (after a reboot, or with its GPU free) still gets work.
     order = remote_orchestra.load_order() if "sttn" in recording.data else (remote_orchestra.LOCAL,)
     remotes = [backend for backend in order if backend != remote_orchestra.LOCAL]
+    # A chunk runs on the named remote hosts; this Mac fills a slot only when the operator
+    # named it or every named host has failed. A host that is merely busy is waited for, so a
+    # run asked to use a GPU host does not quietly fill its remaining slots here (2026-12-06:
+    # a Colab-only removal ran 14 chunks on this Mac while Colab sat at capacity).
+    named_here = remote_orchestra.LOCAL in order or not remotes
+    chunk_pool = tuple(remotes) or (remote_orchestra.LOCAL,)
     offload = [backend for backend in remotes if remote.ready(backend)]
     failed_at: dict[str, float] = {}  # backend -> when its last chunk failed
     failures: dict[str, int] = {}  # backend -> failed chunks in this run, for the backoff
@@ -485,7 +491,17 @@ def run(
                     yielding = memory_queue.yields()
                     if active[0] < 1 or load is not None:
                         with offload_lock:
-                            ready_backends = tuple(order) if offload else (remote_orchestra.LOCAL,)
+                            ready_backends = (
+                                chunk_pool
+                                if offload
+                                else (
+                                    (remote_orchestra.LOCAL,)
+                                    if named_here or all(failures.get(b) for b in remotes)
+                                    else ()
+                                )
+                            )
+                            if not ready_backends:
+                                continue  # no named host is ready yet: wait instead of running here
                         start = next(rotation) % len(ready_backends)
                         # Each candidate is charged only what its own backend costs on this Mac,
                         # in reserved memory and in the free memory it needs to start: a chunk
