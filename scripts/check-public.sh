@@ -15,7 +15,7 @@ check_path() {
         .agents/skills/*/SKILL.md) ;;
         tests/stateful_guard_fixture.py) ;;
         src/replay/*.py|src/replay/py.typed|tests/test_*.py|docs/*.md|scripts/*.sh|.github/workflows/*.yml) ;;
-        scripts/check-bgm-bed.py|scripts/remote-sr-setup.ps1|scripts/replay-resume.plist.in) ;;
+        scripts/check-bgm-bed.py|scripts/remote-sr-setup.ps1|scripts/matte_remote_worker.py|scripts/replay-resume.plist.in) ;;
         scripts/mirrored-text/.gitignore|scripts/mirrored-text/README.md) ;;
         scripts/mirrored-text/*.py|scripts/mirrored-text/ocr.swift) ;;
         TranscriptViewer/scripts/check-join-captions.py) ;;
