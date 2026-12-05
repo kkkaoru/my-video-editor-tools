@@ -51,6 +51,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from types import FrameType
+from typing import TypedDict
 
 from replay import (
     caption_layout,
