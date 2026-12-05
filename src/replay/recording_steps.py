@@ -1116,8 +1116,10 @@ STEPS: dict[str, StepFunction] = {
 
 
 def asr_outputs(work: Path) -> tuple[Path, ...]:
-    """What a forced asr removes. Context streams keep their input-keyed chunk results (and
-    the manifest binding a legacy store), so a re-run decodes only what changed."""
+    """What a forced asr removes. The digest-named chunk store (and the manifest binding a
+    legacy store) survives, so a re-run decodes only what changed; the position-named
+    recognition results do not, because ``transcribe`` refuses an occupied output and their
+    names would carry a previous audio's text into a re-run."""
     root = work / "asr-v1"
     if ASR_METHOD != "context-streams":
         return (root,)
@@ -1126,7 +1128,8 @@ def asr_outputs(work: Path) -> tuple[Path, ...]:
              HALLUCINATION_LABELS, GLOSSARY_LABELS, GLOSSARY_RECEIPT, TIMED_LABELS,
              "dtw-timing")  # fmt: skip
     return (root / "CONFIG-v1.json", *(prepared / name for name in names),
-            prepared / "context-streams" / "labels.json")  # fmt: skip
+            prepared / "context-streams" / "labels.json",
+            prepared / "context-streams" / "parakeet")  # fmt: skip
 
 
 def step_outputs(pipeline: Pipeline, step: str) -> tuple[Path, ...]:

@@ -783,6 +783,9 @@ def test_parakeet_publication_binds_both_engines_weights(tmp_path: Path) -> None
     clock_model = tmp_path / "ggml-large-v3-turbo.bin"
     clock_model.write_bytes(b"c")
     labels, manifest = tmp_path / "labels.json", tmp_path / "inputs.json"
+    # An interrupted attempt leaves scratch behind; it is not a result to keep or to refuse.
+    (tmp_path / "work" / "parakeet").mkdir(parents=True)
+    (tmp_path / "work" / "parakeet" / "chunk-0000.json").write_text("{}", encoding="utf-8")
     summary = streams.publish_parakeet(
         audio, model, tmp_path / "work", labels, manifest,
         clock, clock_model, binary=binary, parakeet_model=gguf,

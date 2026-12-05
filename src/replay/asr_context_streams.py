@@ -759,8 +759,13 @@ def publish_parakeet(
     """
     if labels_path.exists() or manifest.exists():
         raise ReplayError("Refusing to overwrite recognition labels or their manifest")
+    scratch = work / "parakeet"
+    if scratch.exists():
+        # An earlier attempt's scratch, not a verified result; the guard above is what protects
+        # finished work, and recognition refuses to overwrite an output it left behind.
+        shutil.rmtree(scratch)
     document = parakeet_asr.recognition(
-        audio, work / "parakeet", binary=binary, model=parakeet_model,
+        audio, scratch, binary=binary, model=parakeet_model,
         whisper_binary=whisper_binary, whisper_model=whisper_model,
     )  # fmt: skip
     summary = record(document["summary"])

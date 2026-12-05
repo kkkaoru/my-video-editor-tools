@@ -290,6 +290,23 @@ def test_finished_compares_the_receipt_with_its_current_inputs(tmp_path: Path) -
         steps.finished(pipeline, "separation")
 
 
+def test_a_receipt_bound_to_more_configuration_is_reused(tmp_path: Path) -> None:
+    """Narrowing a binding must not force a re-render: a dropped path was never read."""
+    path = configure(tmp_path)
+    pipeline = steps.load(path)
+    steps.execute("audio-clock", path, run=Producers(tmp_path))
+    steps.execute("separation", path, run=Producers(tmp_path))
+    receipt = tmp_path / "steps/separation.json"
+    data = json.loads(receipt.read_text(encoding="utf-8"))
+    data["inputs"][str(tmp_path / "captions.json")] = "0" * 64
+    receipt.write_text(json.dumps(data), encoding="utf-8")
+    assert steps.finished(pipeline, "separation") is True
+    data["inputs"][str(tmp_path / "pipeline.json")] = "1" * 64
+    receipt.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ReplayError, match="predates its inputs"):
+        steps.finished(pipeline, "separation")
+
+
 def test_an_interrupted_sub_stage_is_cleared_and_rerun(tmp_path: Path) -> None:
     plan, state = tmp_path / "plan.json", tmp_path / "state"
     output = tmp_path / "out.txt"
@@ -1530,6 +1547,22 @@ def test_a_forced_asr_keeps_the_keyed_chunk_results_and_the_legacy_manifest(
     ]
     assert (prepared / "context-streams/chunks/000000000000.json").exists() is True
     assert (prepared / "asr/inputs.json").exists() is True
+
+
+def test_a_forced_asr_drops_the_position_named_recognition_so_a_rerun_can_decode(
+    tmp_path: Path,
+) -> None:
+    path = configure(tmp_path)
+    prepared = tmp_path / "replay-123/asr-v1/prepared"
+    results = prepared / "context-streams/parakeet"
+    results.mkdir(parents=True)
+    (results / "chunk-0000.json").write_text("{}", encoding="utf-8")
+    (results / "chunk-0000-dtw.json").write_text("{}", encoding="utf-8")
+    (prepared / "context-streams/chunks").mkdir(parents=True)
+    (prepared / "context-streams/chunks/000000000000.json").write_text("{}", encoding="utf-8")
+    steps.reset(steps.load(path), "asr")
+    assert not results.exists()
+    assert (prepared / "context-streams/chunks/000000000000.json").exists() is True
 
 
 def test_the_windowed_asr_reset_removes_its_whole_namespace(
