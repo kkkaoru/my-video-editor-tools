@@ -1083,7 +1083,6 @@ LEGACY_DEPENDENCIES: dict[str, tuple[str, ...]] = {
     "separation": ("clocks",),
     "paging": ("cut-plan",),
     "publish": ("finish",),  # before ``voice-remux`` (2026-10-29)
-    "web-hls": ("youtube-master",),  # before ``web-hls-encode`` (2026-11-06)
     "voice-remux": ("finish",),  # before ``voice-audio`` (2026-11-06)
 }
 # Upstream steps added after orchestrators were started that never schedule them: a step such an
