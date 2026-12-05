@@ -11,6 +11,7 @@ import json
 import math
 import os
 import shutil
+from collections.abc import Callable
 from dataclasses import asdict, replace
 from fractions import Fraction
 from functools import partial
@@ -123,7 +124,12 @@ def limit_durations(
     return limited, rows
 
 
-def _monotonic_cues(cues: tuple[CaptionCue, ...], *, rate: int) -> tuple[CaptionCue, ...]:
+def _monotonic_cues(
+    cues: tuple[CaptionCue, ...],
+    *,
+    rate: int,
+    spread: Callable[[CaptionCue], tuple[CaptionCue, ...]] | None = None,
+) -> tuple[CaptionCue, ...]:
     """Make caption onsets distinct and keep a cue from outlasting its successor.
 
     A recognizer can invert or crowd neighbouring onsets, and a cue can outlast the one that
@@ -135,16 +141,29 @@ def _monotonic_cues(cues: tuple[CaptionCue, ...], *, rate: int) -> tuple[Caption
     for cue in cues:
         if ordered and display_time(cue.start) - display_time(ordered[-1].start) < 1 / rate:
             last = ordered[-1]
-            if display_time(cue.start) >= display_time(last.start) and cue.text.startswith(
-                last.text.replace("\n", "")
-            ):
+            if cue.text.replace("\n", "").startswith(last.text.replace("\n", "")):
                 # The earlier cue cannot get its own frame, and the page that replaced it already
-                # opens with its text, so only the later page is kept, on its own onset.
-                ordered[-1] = cue
+                # shows its text, so that text is shown once: on its own onset when that is the
+                # later one, otherwise on the earlier onset. Comparing the texts with their line
+                # breaks removed matters: a multi-line page carries them, so a plain startswith()
+                # never matched and the shared text was shown twice.
+                ordered[-1] = cue if cue.start >= last.start else replace(cue, start=last.start)
             else:
                 # A recognizer inverted the onsets: text order is fixed, so the earlier onset
-                # stays and the later cue's text follows it.
-                ordered[-1] = replace(last, text=last.text + cue.text, end=max(last.end, cue.end))
+                # stays and the later cue's text follows it. That joined text was never laid
+                # out, so it is paged over its own interval instead of being published wider
+                # than the measured region.
+                merged = replace(last, text=last.text + cue.text, end=max(last.end, cue.end))
+                try:
+                    paged = (merged,) if spread is None else spread(merged)
+                except (ReplayError, ValueError):
+                    # The joined text cannot be laid out (c0003, 2026-12-05): the recognizer's
+                    # own texts keep their order, the later one on the next display frame, and
+                    # the closing loop trims the earlier cue to it. Publishing the joined text
+                    # instead made the measurement pass list a line it could not size.
+                    ordered.append(replace(cue, start=max(cue.start, last.start + 1 / rate)))
+                else:
+                    ordered[-1:] = paged
             continue
         ordered.append(cue)
     for index in range(len(ordered) - 1):
@@ -195,7 +214,11 @@ def paged_cues(
                 tokens, layout=probe, rate=rate, duration=duration,
                 maximum_height=maximum_height, split_wide=split_wide,
             )  # fmt: skip
-        layout.prepare_lines(probe.measurable())
+        # The prefetch is only a warm-up: a dense chunk records more candidate lines than the
+        # measurement budget holds, and the guard refusing the batch costs nothing because the
+        # real pass measures what it needs on demand.
+        with contextlib.suppress(ReplayError):
+            layout.prepare_lines(probe.measurable())
     fit = IndivisibleFit(
         tokens, layout=layout, maximum_height=maximum_height, wrap_whole=wrap_whole
     )
@@ -212,7 +235,9 @@ def paged_cues(
         maximum_lines=caption_style_defaults.MAX_CAPTION_LINES,
         maximum_characters=80,
     )
-    raw = _monotonic_cues(make_captions(tokens, policy=policy), rate=rate)
+    raw = _monotonic_cues(
+        make_captions(tokens, policy=policy), rate=rate, spread=measured_pages(fit, rate=rate)
+    )
     raw = tuple(
         ScaledCaptionCue(
             cue.text,
@@ -245,7 +270,29 @@ def paged_cues(
         for item in positioned
     ):
         raise ReplayError("Paged caption has no retained display support")
+    # `pages()` can end a wide caption on a suffix the estimated prefetch never listed, so the
+    # final page texts are measured here: the placement stage sizes every published line from
+    # these measurements and must never meet a caption it cannot size.
+    layout.prepare_lines(line for item in positioned for line in item.cue.text.split("\n"))
     return tuple(item.cue for item in positioned), hidden, widened
+
+
+def measured_pages(
+    fit: IndivisibleFit, *, rate: int
+) -> Callable[[CaptionCue], tuple[CaptionCue, ...]]:
+    """Consecutive pages of a cue whose text was assembled without a layout."""
+
+    def pages(cue: CaptionCue) -> tuple[CaptionCue, ...]:
+        spread = split_pages(cue, fit.pages(cue.text), rate=rate)
+        if any(
+            fit.layout.measure(line)[0] > fit.layout.width
+            for page in spread
+            for line in page.text.split("\n")
+        ):
+            raise ReplayError("A merged caption cannot fit the measured region")
+        return spread
+
+    return pages
 
 
 def split_pages(cue: CaptionCue, pages: tuple[str, ...], *, rate: int) -> tuple[CaptionCue, ...]:

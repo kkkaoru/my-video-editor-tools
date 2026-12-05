@@ -1,5 +1,6 @@
 import json
 import sys
+from collections.abc import Iterable
 from fractions import Fraction
 from functools import partial
 from pathlib import Path
@@ -11,6 +12,7 @@ from test_caption_native_reflow import exact as exact
 from replay import caption_ctc_refine, caption_joint_fit, caption_native_layout
 from replay import caption_native_paging as paging
 from replay import reflow_producer_evidence as producer
+from replay.caption_indivisible_fit import IndivisibleFit
 from replay.caption_measure_cache import CachedCaptionLayout, CaptionMeasurer
 from replay.caption_native_layout import NativeCaptionLayout, NativeCaptionStyle
 from replay.caption_timing import CaptionCue, SpokenToken
@@ -876,6 +878,18 @@ def test_crowded_neighbour_onset_keeps_text_on_the_earlier_onset() -> None:
     ]
 
 
+def test_a_crowded_page_that_already_shows_the_earlier_text_shows_it_once() -> None:
+    """The later page repeats the shown text; joining them would show it twice and add a line."""
+    cues = (
+        CaptionCue("あい\nうえ", 10.5, 10.52),
+        CaptionCue("あい\nうえおか", 10.49, 10.9),
+    )
+
+    ordered = paging._monotonic_cues(cues, rate=30)
+
+    assert [(cue.text, cue.start, cue.end) for cue in ordered] == [("あい\nうえおか", 10.5, 10.9)]
+
+
 def test_cue_outlasting_its_successor_stops_when_the_successor_appears() -> None:
     """Splitting a cue that outlasts its successor would start a page after the replacement."""
     cues = (
@@ -889,3 +903,87 @@ def test_cue_outlasting_its_successor_stops_when_the_successor_appears() -> None
         ("て", 84.0, 84.2643333333333),
         ("み", 84.2643333333333, 84.9),
     ]
+
+
+def test_paging_measures_every_line_it_publishes(exact: NativeCaptionLayout) -> None:
+    """Placement sizes each published line from these measurements, so none may be missing."""
+    prepared: set[str] = set()
+
+    class Spy:
+        def __init__(self) -> None:
+            self.width = exact.width
+            self.expected_point_size = exact.expected_point_size
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(exact, name)
+
+        def prepare_lines(self, texts: Iterable[str]) -> None:
+            prepared.update(texts)
+            exact.prepare_lines(texts)
+
+        def measure(self, text: str) -> tuple[float, float]:
+            return exact.measure(text)
+
+    tokens = tuple(
+        SpokenToken(text, index * 1.5, (index + 1) * 1.5, "u")
+        for index, text in enumerate(("あいうえお", "かきくけこ", "さしすせそ"))
+    )
+    cues, _, _ = paging.paged_cues(
+        tokens, layout=Spy(), rate=30, duration=Fraction(5), split_wide=True
+    )
+    published = {line for cue in cues for line in cue.text.split("\n")}
+    assert published
+    assert published <= prepared
+
+
+def test_a_merged_crowded_cue_is_paged_instead_of_published_over_wide() -> None:
+    """Joining two pages makes a line nobody measured, so the merge goes through pages."""
+    cues = (CaptionCue("あい\nうえ", 10.5, 10.6), CaptionCue("おか", 10.53, 10.9))
+
+    def spread(cue: CaptionCue) -> tuple[CaptionCue, ...]:
+        return (
+            CaptionCue("あい\nうえ", cue.start, 10.7),
+            CaptionCue("おか", 10.7, cue.end),
+        )
+
+    ordered = paging._monotonic_cues(cues, rate=30, spread=spread)
+
+    assert [cue.text for cue in ordered] == ["あい\nうえ", "おか"]
+
+
+def test_measured_pages_splits_a_merged_cue_and_refuses_a_line_that_cannot_fit() -> None:
+    """A merged cue is re-paged; a line still wider than the region fails instead of publishing."""
+
+    class Layout:
+        width = 100.0
+        expected_point_size: float | None = None
+
+        def prepare_lines(self, texts: Iterable[str]) -> None: ...
+
+        def measure(self, text: str) -> tuple[float, float]:
+            return 60.0 * len(text), 10.0
+
+    class Fit(IndivisibleFit):
+        """Only ``pages`` and ``layout`` reach the measured paging."""
+
+        layout = Layout()
+
+        def __init__(self) -> None: ...
+
+        def pages(self, text: str) -> tuple[str, ...]:
+            return (text[:1], text[1:])
+
+    cue = CaptionCue("あい", 10.0, 11.0)
+    pages = paging.measured_pages(Fit(), rate=30)(cue)
+
+    assert [page.text for page in pages] == ["あ", "い"]
+
+    class Wide(Layout):
+        def measure(self, text: str) -> tuple[float, float]:
+            return 1000.0, 10.0
+
+    class Refused(Fit):
+        layout = Wide()
+
+    with pytest.raises(ReplayError):
+        paging.measured_pages(Refused(), rate=30)(cue)
