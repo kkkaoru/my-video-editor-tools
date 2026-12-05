@@ -329,6 +329,27 @@ def test_cli_receipt(config: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert receipt["cuts"][0]["filter_applied"] is False
 
 
+def test_run_needs_no_ambient_tmpdir(
+    config: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pipeline stage exports no TMPDIR; the FFmpeg child still gets a repo-local one."""
+    output = tmp_path / "edits/work/out"
+    for name in ("TMPDIR", "TMP", "TEMP"):
+        monkeypatch.delenv(name, raising=False)
+    receipt = json.loads(
+        job.run(
+            config,
+            output,
+            sha256=file_digest(config),
+            ffmpeg=FFMPEG,
+            maximum_rate_change=0.5,
+            policy=job.TempoPolicy(),
+        ).read_text(encoding="utf-8")
+    )
+    assert receipt["outputSamples"] == 32000
+    assert (output.parent / "scratch").is_dir()
+
+
 def test_explicit_external_source_keeps_outputs_local(
     config: Path, tones: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

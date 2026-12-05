@@ -113,6 +113,7 @@ def tempo_cut(
     *,
     ffmpeg: Path,
     policy: TempoPolicy,
+    environment: dict[str, str] | None = None,
 ) -> tuple[bytes, TempoMeasurement]:
     """Keep cut boundaries; reject missing central audio instead of padding it."""
     if len(slot.spans) != 1 or reader.getsampwidth() != 2:
@@ -166,6 +167,7 @@ def tempo_cut(
             capture_output=True,
             check=True,
             timeout=PROCESS_TIMEOUT_SECONDS,
+            env=environment,
         )
         raw = result.stdout
     elapsed = monotonic() - started
@@ -284,6 +286,7 @@ def render(
     policy: TempoPolicy,
     output_start: int = 0,
     output_end: int | None = None,
+    environment: dict[str, str] | None = None,
 ) -> tuple[TempoMeasurement, ...]:
     if not slots or output.exists():
         raise ValueError("Empty slots or existing tempo output")
@@ -323,7 +326,9 @@ def render(
                 if low >= high:
                     continue
                 for piece in pieces(slot, low, high, width):
-                    raw, measured = tempo_cut(reader, piece, ffmpeg=ffmpeg, policy=policy)
+                    raw, measured = tempo_cut(
+                        reader, piece, ffmpeg=ffmpeg, policy=policy, environment=environment
+                    )
                     first, last = max(low, piece.output_start), min(high, piece.output_end)
                     frames = raw[
                         (first - piece.output_start) * width : (last - piece.output_start) * width
@@ -348,11 +353,12 @@ def run(
     source_root: Path | None = None,
 ) -> Path:
     config, output = _local(str(config.absolute())), _local(str(output.absolute()))
-    scratch = _local(os.environ.get("TMPDIR"))
-    if not scratch.is_dir() or not scratch.is_relative_to(Path.cwd() / "edits/work"):
-        raise ValueError("Tempo subprocess scratch must stay under edits/work")
     if output.exists() or not output.is_relative_to(Path.cwd() / "edits/work"):
         raise ValueError("New tempo output must stay under edits/work")
+    # An ambient TMPDIR can be unset or outside the checkout; the FFmpeg child gets its own.
+    scratch = _local(str((output.parent / "scratch").absolute()))
+    scratch.mkdir(mode=0o700, exist_ok=True)
+    environment = {**os.environ, **dict.fromkeys(("TMPDIR", "TMP", "TEMP"), str(scratch))}
     executable = ffmpeg.resolve(strict=True)
     if not executable.is_file() or not os.access(executable, os.X_OK):
         raise ValueError("Invalid FFmpeg executable")
@@ -400,7 +406,14 @@ def run(
     output.mkdir(mode=0o700)
     audio = output / "candidate.wav"
     measurements = render(
-        source, audio, slots, ffmpeg=executable, policy=policy, output_start=first, output_end=last
+        source,
+        audio,
+        slots,
+        ffmpeg=executable,
+        policy=policy,
+        output_start=first,
+        output_end=last,
+        environment=environment,
     )
     for bound_path, bound_hash in bindings.items():
         if file_digest(Path(bound_path)) != bound_hash:
