@@ -686,7 +686,8 @@ def test_a_text_logo_is_drawn_by_the_viewers_and_the_rows_start_below_it(tmp_pat
     found = config(captions=rows)
     assert found.banner == settings.Banner("お泊り", 104.0, "#5A1F7A", "#3B145A")
     assert still.safe_margins(found) == (108, 27)
-    assert round(still.row_width(found), 4) == 705.5418  # 721 less the outline twice
+    assert round(still.row_width(found), 4) == 693.5418  # 721 less the name gap twice, the
+    # outline twice (the rows' ink keeps ``NAME_GAP`` clear of the margins)
     style = still.banner_style(found)
     assert [style["fontSize"], style["gradientTop"], style["gradientBottom"]] == [
         104.0, "#5A1F7A", "#3B145A"]  # fmt: skip
@@ -700,7 +701,7 @@ def test_a_text_logo_is_drawn_by_the_viewers_and_the_rows_start_below_it(tmp_pat
     assert still.row_tops(found, 1077) == {"left": 357, "right": 659}  # halfway below the logo
     assert still.row_tops(found, 830) == {"left": 242, "right": 544}  # under 2 gaps free
     assert {who: round(x, 4) for who, x in still.geometry(found).lanes.items()} == {
-        "left": -200.2709, "right": -200.2709}  # fmt: skip
+        "left": -194.2709, "right": -194.2709}  # fmt: skip
     frame = Image.new("RGB", (160, 90), (200, 230, 250))
     assert still.still(frame, found).getpixel((540, 98)) == (200, 230, 250)  # never in the picture
     movie = tmp_path / "m.mp4"

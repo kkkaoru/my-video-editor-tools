@@ -268,7 +268,7 @@ def geometry(config: Config, floor: int | None = None) -> speaker_caption_plan.G
     if config.rows:
         shift = ink_shift(config.font_size)
         tops = {who: top - shift for who, top in row_tops(config, floor).items()}
-        start = (safe_margins(config)[0] + icon_column(config) + config.gap
+        start = (safe_margins(config)[0] + icon_column(config) + NAME_GAP + config.gap
                  + rim(config.font_size) - CANVAS[0] / 2)  # fmt: skip
         return speaker_caption_plan.Geometry(
             lanes=dict.fromkeys(config.rows, start), font_size=config.font_size,
@@ -315,10 +315,8 @@ def fitted(config: Config, floor: int) -> Config:
     room = (floor - 2 * config.icon_top - (header + config.gap if header else 0)
             - (rows - 1) * config.gap) / rows  # fmt: skip
     tall = room / row_height(1.0)
-    left, right = safe_margins(config)
-    free = CANVAS[0] - left - right - icon_column(config) - config.gap
     # ``row_width`` loses the outline on both sides, which grows with the size it allows
-    wide = ROW_LINES * free / (2 * config.wrap + 2 * ROW_LINES * rim(1.0))
+    wide = ROW_LINES * text_width(config) / (2 * config.wrap + 2 * ROW_LINES * rim(1.0))
     return dataclasses.replace(config, font_size=max(config.font_size, math.floor(min(tall, wide))))
 
 
@@ -333,6 +331,13 @@ def icon_inset(config: Config) -> int:
 def icon_column(config: Config) -> int:
     """A rows icon's column: the icon and its inset on each side."""
     return config.icon_size + 2 * icon_inset(config)
+
+
+def text_width(config: Config) -> float:
+    """A row's glyphs: the frame less the side margins, the icon's column, the gap and the name
+    gap, which keeps the text off both its icon and the margin."""
+    left, right = safe_margins(config)
+    return CANVAS[0] - left - right - icon_column(config) - config.gap - 2 * NAME_GAP
 
 
 def icon_height(config: Config) -> int:
@@ -417,11 +422,9 @@ def scene_top(picture: Image.Image) -> int:
 
 
 def row_width(config: Config) -> float:
-    """A row caption's line width: the width less the side margins, the icon's column and the
-    outline on each side, so the margins and the gap reach the outline, not the glyphs."""
-    left, right = safe_margins(config)
-    return (CANVAS[0] - left - right - (icon_column(config) + config.gap)
-            - 2 * rim(config.font_size))  # fmt: skip
+    """A row caption's line width: ``text_width`` less the outline on each side, so the margins,
+    the gap and the name gap reach the outline, not the glyphs."""
+    return text_width(config) - 2 * rim(config.font_size)
 
 
 def luminance(colour: str) -> float:
@@ -618,7 +621,9 @@ def speaker_table(
     """The plan's speakers; with rows, each one's icon beside ``still_png`` and its box, placed
     as ``row_tops`` places them above ``floor``."""
     tops = row_tops(config, floor) if config.rows else {}
-    left = safe_margins(config)[0] + (icon_inset(config) if config.rows else 0)
+    left = safe_margins(config)[0]
+    if config.rows:  # the icon keeps the name gap off the margin, and its column's inset
+        left += max(NAME_GAP, icon_inset(config))
     found = []
     for person in config.speakers:
         item: dict[str, object] = {"id": person.id, "name": person.name}
