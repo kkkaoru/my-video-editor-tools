@@ -16,6 +16,7 @@ from replay.core import ReplayError
 from replay.edit_completion import REQUIRED_STAGES
 from replay.input_hash_cache import InputHashCache
 from replay.input_hash_snapshot import InputHashSnapshot
+from replay.pipeline_completion import records
 from replay.recordings import record
 from replay.stages import StageError, run_stage
 from replay.workflow import parse_stages, stage_graph
@@ -851,6 +852,60 @@ def test_a_recorded_derivation_of_the_source_is_prepared_and_reloaded(fixture: F
     assert {"path": str(scaled), "sha256": _sha(scaled)} in manifest["inputs"]
     assert planner._load(fixture.work / "preparation.json").source == scaled
     assert path == fixture.work / "workflow.json"
+
+
+def test_a_source_without_a_recording_identity_is_prepared_unbound(fixture: Fixture) -> None:
+    work = fixture.work.parent / "unbound-v1"
+    plan = planner.prepare(None, fixture.settings, work, source=fixture.source)
+    data = record(json.loads((work / "preparation.json").read_bytes()))
+    assert data["editRoot"] is None
+    assert data["source"] == str(fixture.source)
+    assert (data["candidateOnly"], data["deliveryComplete"]) == (True, False)
+    inputs = {row["path"]: row["sha256"] for row in records(data["inputs"])}
+    assert inputs[str(fixture.source)] == _sha(fixture.source)
+    assert str(fixture.edit / "edit-config.json") not in inputs
+    preparation = planner._load(work / "preparation.json")
+    assert preparation.edit_root is None
+    assert preparation.source == fixture.source
+    assert fixture.source in parse_stages(json.loads(plan.read_bytes()))[0].inputs
+
+
+def test_an_edit_root_still_needs_a_recording_id(fixture: Fixture) -> None:
+    unbound = fixture.root / "edits" / "unbound"
+    unbound.mkdir()
+    (unbound / "edit-config.json").write_bytes((fixture.edit / "edit-config.json").read_bytes())
+    with pytest.raises(ReplayError):
+        planner.prepare(unbound, fixture.settings, fixture.work.parent / "other-v1")
+
+
+def test_cli_binds_either_an_edit_root_or_an_unbound_source(fixture: Fixture) -> None:
+    parent = fixture.work.parent
+    assert (
+        planner.main(
+            [
+                "prepare",
+                str(fixture.settings),
+                str(parent / "cli-v1"),
+                "--unbound-source",
+                str(fixture.source),
+            ]
+        )
+        == 0
+    )
+    assert planner.main(["prepare", str(fixture.settings), str(parent / "cli-v2")]) == 1
+    assert (
+        planner.main(
+            [
+                "prepare",
+                str(fixture.edit),
+                str(fixture.settings),
+                str(parent / "cli-v3"),
+                "--unbound-source",
+                str(fixture.source),
+            ]
+        )
+        == 1
+    )
 
 
 def _crop(fixture: Fixture) -> tuple[Path, Path]:

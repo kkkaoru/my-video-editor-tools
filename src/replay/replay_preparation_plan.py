@@ -89,7 +89,7 @@ class Settings:
 
 @dataclass(frozen=True, slots=True)
 class Preparation:
-    edit_root: Path
+    edit_root: Path | None
     settings_path: Path
     work: Path
     settings: Settings
@@ -355,11 +355,20 @@ def _plan_media(path: Path) -> Path:
 
 
 def _expected(
-    edit_root: Path, settings_path: Path, settings: Settings, source: Path | None = None
+    edit_root: Path | None, settings_path: Path, settings: Settings, source: Path | None = None
 ) -> tuple[Path, tuple[Pin, ...]]:
-    _local(_path(str(edit_root)), ROOT / "edits")
-    config = load_config(edit_root)
-    media = config.source if source is None else _derived_source(config.source, source)
+    """The media and its pinned closure; ``edit_root`` None binds a source with no recording."""
+    media: Path
+    config_paths: tuple[Path, ...]
+    if edit_root is None:
+        if source is None:
+            raise ReplayError("An unbound preparation needs its source")
+        media, config_paths = source, ()
+    else:
+        _local(_path(str(edit_root)), ROOT / "edits")
+        config = load_config(edit_root)
+        media = config.source if source is None else _derived_source(config.source, source)
+        config_paths = (edit_root / CONFIG_NAME,)
     references = (
         *(tool.pin for tool in settings.tools.values()),
         *_models(settings),
@@ -373,7 +382,7 @@ def _expected(
         )
         supplied[item.path] = item.sha256
     paths = (
-        edit_root / CONFIG_NAME,
+        *config_paths,
         settings_path,
         media,
         *_code_paths(),
@@ -518,12 +527,14 @@ def _write(path: Path, value: object) -> None:
 
 
 def prepare(
-    edit_root: Path, settings_path: Path, work: Path, *, source: Path | None = None
+    edit_root: Path | None, settings_path: Path, work: Path, *, source: Path | None = None
 ) -> Path:
     """Create a non-overwriting plan only; replay.workflow owns execution and resume.
 
     ``source`` names a recorded derivation of the edit's original (a scaled or lead-in copy) to
-    prepare instead of the original itself.
+    prepare instead of the original itself. ``edit_root`` None prepares ``source`` as a source
+    with no recording identity: the manifest records ``editRoot`` null, so nothing downstream may
+    name a delivery, completion record or filename as if it were a replay.
     """
     _local(_path(str(work)), ROOT / "edits" / "work")
     _require(
@@ -531,7 +542,13 @@ def prepare(
         "Use a new work root with an existing parent; inspect occupied/partial results",
     )
     settings = read_settings(settings_path)
-    with _media_reads(source or load_config(edit_root).source) as reads:
+    if edit_root is None:
+        if source is None:
+            raise ReplayError("An unbound preparation needs its source")
+        chosen = source
+    else:
+        chosen = source or load_config(edit_root).source
+    with _media_reads(chosen) as reads:
         media, pins = _expected(edit_root, settings_path, settings, source)
         snapshot = InputHashSnapshot.capture((item.path, item.sha256) for item in pins)
         preparation = Preparation(edit_root, settings_path, work, settings, media, pins)
@@ -547,13 +564,13 @@ def prepare(
         {
             "version": 1,
             "protocol": PROTOCOL,
-            "editRoot": str(edit_root),
+            "editRoot": None if edit_root is None else str(edit_root),
             "settings": str(settings_path),
             "workRoot": str(work),
             "inputs": [item.data() for item in pins],
             "candidateOnly": True,
             "deliveryComplete": False,
-            **({} if source is None else {"source": str(media)}),
+            **({} if source is None and edit_root is not None else {"source": str(media)}),
         },
     )
     _write(work / "workflow.json", workflow)
@@ -571,11 +588,10 @@ def _load(path: Path) -> Preparation:
         and data["deliveryComplete"] is False,
         "Invalid preparation manifest",
     )
-    edit_root, settings_path, work = (
-        _path(data["editRoot"]),
-        _path(data["settings"]),
-        _path(data["workRoot"]),
-    )
+    raw_edit_root = data["editRoot"]
+    _require(raw_edit_root is None or isinstance(raw_edit_root, str), "Invalid edit root")
+    edit_root = None if raw_edit_root is None else _path(raw_edit_root)
+    settings_path, work = _path(data["settings"]), _path(data["workRoot"])
     _local(work, ROOT / "edits" / "work")
     _require(
         path == work / "preparation.json", "Preparation manifest is not in its original work root"
@@ -609,6 +625,8 @@ def _resolutions(preparation: Preparation) -> None:
         all(item in preparation.pins for item in _models(preparation.settings)),
         "Model cache alias changed",
     )
+    if preparation.edit_root is None:
+        return  # an unbound source has no edit original to re-derive
     original = load_config(preparation.edit_root).source
     _require(
         _derived_source(original, preparation.source) == preparation.source,
@@ -762,7 +780,8 @@ def verify_media_clocks(path: Path, kind: Kind) -> None:
 
 class Arguments(argparse.Namespace):
     action: str
-    edit_root: Path
+    edit_root: Path | None
+    unbound_source: Path | None
     settings: Path
     work: Path
     plan: Path
@@ -774,10 +793,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     plan = commands.add_parser("prepare")
-    plan.add_argument("edit_root", type=Path)
+    plan.add_argument("edit_root", type=Path, nargs="?")
     plan.add_argument("settings", type=Path)
     plan.add_argument("work", type=Path)
     plan.add_argument("--source", type=Path, help="a recorded derivation of the original")
+    plan.add_argument(
+        "--unbound-source", type=Path, help="prepare this source with no recording identity"
+    )
     verify = commands.add_parser("verify-media-clocks")
     verify.add_argument("plan", type=Path)
     verify.add_argument("kind", choices=("video", "audio", "separation"))
@@ -788,7 +810,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.parse_args(argv, namespace=args)
     try:
         if args.action == "prepare":
-            print(prepare(args.edit_root, args.settings, args.work, source=args.source))
+            if args.unbound_source is not None:
+                if args.edit_root is not None:
+                    raise ReplayError("Use either an edit root or --unbound-source")
+                print(prepare(None, args.settings, args.work, source=args.unbound_source))
+            elif args.edit_root is None:
+                raise ReplayError("Use either an edit root or --unbound-source")
+            else:
+                print(prepare(args.edit_root, args.settings, args.work, source=args.source))
         elif args.action == "produce":
             produce(args.plan, args.kind)
         else:
