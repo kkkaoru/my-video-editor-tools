@@ -112,6 +112,22 @@ def published(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str
     return paths | {"delivery": delivery}, index
 
 
+def test_publish_skips_a_receipt_written_after_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``caption-parts`` feeds ``caption-plan``, which runs after publish, so a publish before
+    that step must pin the receipts it has instead of failing (user, 2026-12-05)."""
+    paths = recording(tmp_path, monkeypatch)
+    (paths["steps"] / "caption-parts.json").unlink()
+    _, index = completion.publish(
+        paths["root"], movie=paths["movie"], steps=paths["steps"],
+        candidate=paths["candidate"], revision="pipeline-abc",
+    )  # fmt: skip
+    data = json.loads(index.read_text(encoding="utf-8"))
+    assert "caption-parts" not in data["steps"]
+    assert "compose" in data["steps"]
+
+
 def test_growing_cues_become_one_displayed_caption() -> None:
     assert completion.srt([("あい", 0, 30), ("う", 60, 90)]) == (
         "1\n00:00:00,000 --> 00:00:01,000\nあい\n\n2\n00:00:02,000 --> 00:00:03,000\nう\n"

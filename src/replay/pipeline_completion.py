@@ -309,10 +309,12 @@ def publish(
         "movie": pin(delivery),
         "srt": pin(sidecar),
         "candidate": pin(candidate),
+        # Only a receipt that exists is pinned: ``caption-parts`` feeds ``caption-plan``, which
+        # runs after publish, so requiring it here stopped every publish (user, 2026-12-05).
         "steps": {
             name: pin(steps / f"{name}.json")
             for name in (*STEP_NAMES, LEGACY_RENDER)
-            if name != LEGACY_RENDER or (steps / f"{name}.json").is_file()
+            if (steps / f"{name}.json").is_file()
         },
         "qualityApproved": False,
     }
